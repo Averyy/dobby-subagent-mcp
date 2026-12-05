@@ -239,19 +239,39 @@ def test_an_older_model_is_refused_with_the_current_options() -> None:
         service.choose("codex", "gpt-9-sol", None)
 
 
-def test_only_codex_descriptions_say_what_each_model_is_for() -> None:
-    """agy's description is the model's display name, which adds nothing to its slug."""
+def test_each_model_says_what_it_is_for() -> None:
+    """Codex describes each model itself; agy gives only display names, so Gemini
+    models carry Google's guidance, and one Google has not described carries none."""
     codex = parse_codex_catalog(_versioned_codex_payload()).describe()
-    gemini = parse_gemini_catalog(GEMINI_TEXT).describe()
+    gemini_catalog = parse_gemini_catalog(GEMINI_TEXT + "gemini-4-boron-low\tGemini 4 Boron (Low)\n")
 
     assert codex.startswith(
         "codex: gpt-6.2-sol (suggested) [medium]: Fast, go-to model for coding and everyday work; gpt-6.2-astra [medium]: "
     )
     assert codex.endswith("gpt-6-luna [medium]: Fast and affordable model for easier tasks")
-    assert gemini == "gemini: gemini-4-neon (suggested) [low, high]; gemini-4-carbon [medium]"
-    # A model without a description gets no separator.
-    bare = Catalog(Provider.CODEX, (ModelOption("m", ("low",), ""), ModelOption("n", ("low",), "N.")), "m")
+    assert gemini_catalog.describe() == (
+        "gemini: gemini-4-neon (suggested) [low, high]: Deeper reasoning than Hydrogen and faster than Carbon, for "
+        "complex work such as multi-file refactoring and repository-wide debugging; gemini-4-carbon [medium]: "
+        "Slowest and most thorough, for long, deep work such as security audits and deep research, "
+        "or when Neon gets stuck; gemini-4-boron [low]"
+    )
+    assert [m.description for m in gemini_catalog.models] == ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Boron"]
+    # A model with no purpose gets no separator, whatever its description.
+    bare = Catalog(Provider.CODEX, (ModelOption("m", ("low",), "M"), ModelOption("n", ("low",), "N.", "N.")), "m")
     assert bare.describe() == "codex: m (suggested) [low]; n [low]: N"
+
+
+def test_codex_ultra_is_not_offered() -> None:
+    """`ultra` runs at xhigh and delegates to subagents of the model's own choosing."""
+    levels = [{"effort": e} for e in ("low", "max", "ultra")]
+    payload = json.dumps({"models": [{"slug": "gpt-7-sol", "supported_reasoning_levels": levels}]})
+
+    catalog = parse_codex_catalog(payload)
+
+    assert catalog.models[0].efforts == ("low", "max")
+    service = CatalogService({Provider.CODEX: lambda: catalog})
+    with pytest.raises(InvocationValidationError, match="does not support reasoning_effort `ultra`"):
+        service.choose("codex", "gpt-7-sol", "ultra")
 
 
 def test_the_configured_codex_model_comes_from_the_users_config_even_through_a_link(
@@ -378,6 +398,19 @@ async def test_list_models_tool_reports_options_and_the_effort_default() -> None
     assert [(p.provider, p.suggested_model) for p in listed.providers] == [(Provider.GEMINI, "gemini-test")]
 
 
+def test_list_models_describes_a_model_by_its_purpose_else_its_name() -> None:
+    catalog = parse_gemini_catalog(GEMINI_TEXT + "gemini-4-boron-low\tGemini 4 Boron (Low)\n")
+    service = CatalogService({Provider.GEMINI: lambda: catalog})
+
+    listed = server_module._list_models(service, (Provider.GEMINI,))
+
+    assert [(m.model, m.description) for m in listed.providers[0].models] == [
+        ("gemini-4-neon", catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-neon"]),
+        ("gemini-4-carbon", catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-carbon"]),
+        ("gemini-4-boron", "Gemini 4 Boron"),
+    ]
+
+
 def test_only_an_advertising_server_puts_options_in_its_instructions() -> None:
     quiet = server_module.create_server()
     loud = server_module.create_server(advertise_catalog=True)
@@ -395,7 +428,12 @@ def test_gemini_catalog_accepts_minimal_and_ultra_efforts() -> None:
     catalog = parse_gemini_catalog(payload)
 
     assert catalog.models == (
-        ModelOption(model="gemini-4-neon", efforts=("minimal", "medium", "ultra"), description="Gemini 4 Neon"),
+        ModelOption(
+            model="gemini-4-neon",
+            efforts=("minimal", "medium", "ultra"),
+            description="Gemini 4 Neon",
+            purpose=catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-neon"],
+        ),
     )
 
 

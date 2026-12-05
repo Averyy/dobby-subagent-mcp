@@ -202,7 +202,10 @@ ModelParam = Annotated[
     Field(
         description=(
             "REQUIRED. A model ID from the chosen provider's live catalog (for gemini, the model family without "
-            "an effort suffix). There is no default. Call list_models for current IDs and the suggested one."
+            "an effort suffix). There is no default. Call list_models for current IDs, the suggested one, and "
+            "what each is for. Start with the suggested model; pick the provider's most capable model for the "
+            "hardest work (tracing a bug across services, security review, deep research) and its fastest for "
+            "routine edits. Only the newest models are offered."
         )
     ),
 ]
@@ -211,9 +214,13 @@ ReasoningEffortParam = Annotated[
     str | None,
     Field(
         description=(
-            f"Optional reasoning effort; defaults to `{DEFAULT_REASONING_EFFORT}`. Supported levels depend on "
-            "the model (see list_models). Lower it for easy, well-scoped work; raise it for hard, "
-            "ambiguous, or high-stakes tasks."
+            f"Optional reasoning effort; defaults to `{DEFAULT_REASONING_EFFORT}`. Each model lists the levels "
+            "it accepts (see list_models). Higher levels reason longer, so they are slower and use more quota. "
+            "Following OpenAI's and Google's guidance: `low` for quick, well-scoped tasks; `medium` for "
+            "everyday work, balancing speed and depth; `high` for multi-step work, tracing logic across files, "
+            "and reviews or security checks (Google's own default for Gemini Neon and Hydrogen); `xhigh` for "
+            "hard problems where `high` falls short; `max` (Codex) for the single hardest task, which most "
+            "tasks do not need."
         )
     ),
 ]
@@ -451,7 +458,7 @@ def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> M
                 provider=provider,
                 suggested_model=catalog.suggested_model,
                 models=[
-                    ModelInfo(model=o.model, reasoning_efforts=list(o.efforts), description=o.description)
+                    ModelInfo(model=o.model, reasoning_efforts=list(o.efforts), description=o.purpose or o.description)
                     for o in catalog.models
                 ],
             )

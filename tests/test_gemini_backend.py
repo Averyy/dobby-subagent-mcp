@@ -201,6 +201,21 @@ def test_read_only_rules_grant_reads_and_deny_repo_writes(tmp_path: Path, user_h
     assert settings["toolPermission"] == "proceed-in-sandbox"
     assert settings["enableTerminalSandbox"] is True
     assert settings["allowNonWorkspaceAccess"] is False
+    # Present and empty means agy's `default` mode. Left out, agy starts in
+    # `auto` mode where available, which runs commands it judges safe
+    # outside the terminal sandbox.
+    assert settings["agentMode"] == ""
+
+
+@pytest.mark.parametrize("tool", list(ToolName))
+def test_every_tool_runs_agy_in_default_mode(tmp_path: Path, user_home: Path, tool: ToolName) -> None:
+    repo = _repo(tmp_path)
+    spec = _spec(repo, tool)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    assert "agentMode" in settings and settings["agentMode"] == ""
 
 
 def test_scratch_is_private_per_run_and_outside_the_repository(tmp_path: Path, user_home: Path) -> None:
@@ -3336,7 +3351,7 @@ async def test_agy_version_check_gets_the_same_filtered_environment(
     [
         "The gemini provider is only supported on macOS",
         "Antigravity CLI not found: agy. Set AGY_BINARY or install `agy`.",
-        "agy 1.5.22 is too old; Dobby needs 1.5.23 or newer",
+        "agy 1.5.23 is too old; Dobby needs 1.5.24 or newer",
     ],
 )
 async def test_ensure_agy_ready_failures_are_not_sandbox_violations(

@@ -6,7 +6,13 @@ All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
 - Require the MCP Python SDK 2.3.0 or newer and pydantic 2.14.4 or newer, the releases every test now runs against. Earlier 2.x SDK releases are no longer tested.
 - Support Python 3.15.
+- **Security:** require `agy` 1.5.24 or newer. Earlier releases let `agy`'s `default` mode, which Dobby runs in, skip its built-in protection of sensitive paths such as `.git` and `.env`, and could resume an unrelated interrupted conversation in the background of a print-mode run.
 - Offer only the newest models. A model the same catalog lists in a newer version (`gpt-6.1-sol` beside `gpt-6.2-sol`), or in an older major version, or that Codex describes as legacy or previous-generation, is no longer offered or suggested, and asking for one fails with the current options. The options in the server instructions and in errors now include Codex's description of what each model is for.
+- **Security:** Codex runs pass `--ignore-rules` and turn hooks off. An `allow` rule in a trusted project's `.codex/rules/` ran its command outside the sandbox without asking, whatever the approval policy, and hooks from your config or a trusted project's `.codex/hooks.json` ran commands of their own and could rewrite a tool call's input or a reviewer's context.
+- **Security:** require `codex-cli` 0.170.0 or newer, the first release whose spawned child threads keep the parent's sandbox restrictions, such as Dobby's read-only `.git`.
+- **Security:** Codex's `stderr.log` no longer records MCP transport-worker failures, which can quote an HTTP MCP server's URL with its credentials. Dobby sets `RUST_LOG`, which drops the filter `codex exec` normally applies to them.
+- Codex's `ultra` effort is no longer offered: it runs at `xhigh` and hands parts of the task to subagents of the model's own choosing, which a multi-agent review's evidence check rejects.
+- Each model option says what it is for, including Google's guidance for each Gemini model, and the `model` and `reasoning_effort` descriptions say how to choose, following OpenAI's and Google's guidance.
 
 ## 0.2.0 - 2026-12-05
 

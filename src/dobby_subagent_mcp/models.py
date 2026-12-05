@@ -446,7 +446,9 @@ class RunListResponse(BaseModel):
 class ModelInfo(BaseModel):
     model: str = Field(description="The value to pass as model.")
     reasoning_efforts: list[str] = Field(description="The reasoning_effort values this model accepts.")
-    description: str = ""
+    description: str = Field(
+        default="", description="What the model is for, when the provider or its maker says; else its name."
+    )
 
 
 class ProviderModels(BaseModel):

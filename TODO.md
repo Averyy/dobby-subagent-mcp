@@ -25,6 +25,9 @@ Open:
 - One child shell write was refused by an unexplained "pre-tool hook" security policy that ended the child's turn.
 - No `live_agy` CI lane. Gemini live tests are `live_auth` and run only locally with `DOBBY_RUN_LIVE_GEMINI=1`.
 - No captured `agy` stream or transcript corpus is checked in; Gemini tests use hand-built streams.
+- `agy` 1.5.24 quarantines a 0-byte or truncated JSON file left by an interrupted write. Where the quarantined copy goes is unverified: if it lands in `brain/`, a review interrupted mid-write would fail its "unexpected `brain/` entry" check and lose every finding.
+- `--print-timeout` could end a run that reaches its deadline with a clean `result` event (status, usage, conversation id) before Dobby's own kill. Untested with `--input-format stream-json`.
+- The `init` event names the run's `permission_mode`, `model` and `tools`, and `result.usage` its token counts. Dobby reads none of them: it could refuse a run whose mode is not the one it set or whose tools include an MCP server it turned off, and report token use.
 - The protected-path spellings cover letter case and every single code point APFS treats as ASCII text (`ſ`, the Kelvin sign, `ß`, `ẞ`, the Latin ligatures, U+037E and U+1FEF; probed on macOS 26 over every assigned code point, and no code point APFS ignores). HFS+ volumes also ignore some code points in names, such as U+200C, so a name holding one can reach a protected path past every rule there. A future APFS with newer Unicode tables could fold more.
 
 Related, not Gemini-specific:
@@ -69,6 +72,12 @@ Codex 0.165+ gives every review child the full collaboration toolset and a promp
 Every rollout check assumes the read-only-sandboxed parent Codex process cannot write under the private `CODEX_HOME/sessions`. That is Codex/Seatbelt sandbox behaviour, not something this repo controls, and Codex writes its own root rollout there. If a future Codex ever made `CODEX_HOME` agent-writable, a prompt-injected parent could fabricate a child rollout and defeat every check at once. Re-check the sandbox policy against each Codex baseline (currently `codex-cli 0.174.0`).
 
 ### Smaller open items
+
+- `-c`/`--config` is deprecated in the codex-cli 0.176 alphas (#65357): unknown keys are rejected even inside inline tables, and new keys will not be accepted through `-c` at all. Every key Dobby passes today is on the frozen allowlist (`codex-rs/utils/cli/src/legacy_fields.rs`). Before Dobby needs a new one, move its overrides into the private `config.toml` or a `-p` profile, after checking how those rank against a trusted project's config, which `-c` beats today.
+- A non-review worker can still spawn subagents through the `multi_agent` feature, on by default though deprecated; since 0.170 they keep the parent's sandbox. Turning it off (`features.multi_agent=false`) for every other role is untested live.
+- A saved Fast speed (`service_tier`) carries into every worker, since Dobby copies your config, and costs more usage per run. Dobby neither pins nor reports it.
+- `sandbox_mode`, `agents.enabled` and `features.multi_agent_v2` in Dobby's review child agent files probably do nothing: Codex's subagent docs say custom agent files cannot override `sandbox_mode`, `approval_policy`, `model_provider` or `mcp_servers`, and list only a few feature keys. Harmless while the parent runs read-only and the rollout checks reject nested sessions.
+- The catalog gives each model a `default_reasoning_level` (`low` for gpt-6.2-sol and astra, `medium` for gpt-6-luna) that Dobby ignores in favour of its flat `medium`.
 
 - Capture a codex-cli 0.171 multi-agent review with a partial failure. The
   sanitized capture in `tests/fixtures/codex-0.171-v2-review` is a fully

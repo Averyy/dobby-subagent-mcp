@@ -36,6 +36,7 @@ class CodexCommand:
 # hosted codex_apps MCP server and `plugins` loads plugin MCP servers, neither
 # of which an mcp_servers override reaches.
 CONNECTORS_OFF_OVERRIDES = ("features.apps=false", "features.plugins=false")
+HOOKS_OFF_OVERRIDE = "features.hooks=false"
 
 
 def build_codex_command(
@@ -65,10 +66,20 @@ def build_codex_command(
         str(spec.artifacts.last_message_txt),
         "-m",
         spec.model,
+        # An `allow` decision in an execpolicy `.rules` file runs the command
+        # outside the sandbox without asking, whatever the approval policy,
+        # and a trusted project's `.codex/rules/` loads. Rules from the user
+        # layer stay out only because Dobby's private home has none.
+        "--ignore-rules",
         "-c",
         reasoning_override,
         "-c",
         approval_override,
+        # Hooks run commands of their own and can rewrite a tool call's input
+        # or a reviewer's context, from the user's config or a trusted
+        # project's `.codex/hooks.json`. Codex turns them on by default.
+        "-c",
+        HOOKS_OFF_OVERRIDE,
     ]
     for override in _mcp_disable_overrides(
         spec.repo_root,

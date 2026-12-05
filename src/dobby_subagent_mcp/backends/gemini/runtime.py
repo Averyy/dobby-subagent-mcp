@@ -28,7 +28,7 @@ from dobby_subagent_mcp.paths import private_runtime_root, read_user_config
 from dobby_subagent_mcp.safeguards import looks_like_dobby_server
 
 
-MINIMUM_AGY_VERSION = (1, 5, 23)
+MINIMUM_AGY_VERSION = (1, 5, 24)
 # Per-run package caches inside the scratch directory, as (variable, name).
 # A worker may fill these freely: nothing it writes reaches a cache that is
 # used outside this run. They start empty and shell commands have no network,

@@ -30,8 +30,8 @@ A local stdio MCP server that lets Claude, or any MCP client, hand one scoped ta
 - Python 3.12+ and `uv`.
 - A git worktree for the target repository.
 - The CLI of each provider you use; the other is not needed:
-  - **Codex:** `codex-cli` 0.169.0 or newer (live-tested on 0.174.0), signed in with file-based credentials (`cli_auth_credentials_store = "file"`, the default) or `CODEX_API_KEY`. Codex keys keyring credentials by the `CODEX_HOME` path, which Dobby's private per-run home does not share, so credentials kept in the keyring or in memory (`"keyring"`, `"auto"` or `"ephemeral"`, set by your `config.toml`, `/etc/codex/config.toml`, `/etc/codex/requirements.toml` or a managed profile) fail before launch with that explanation.
-  - **Gemini:** macOS and `agy` 1.5.23 or newer, signed in.
+  - **Codex:** `codex-cli` 0.170.0 or newer (live-tested on 0.174.0), signed in with file-based credentials (`cli_auth_credentials_store = "file"`, the default) or `CODEX_API_KEY`. Codex keys keyring credentials by the `CODEX_HOME` path, which Dobby's private per-run home does not share, so credentials kept in the keyring or in memory (`"keyring"`, `"auto"` or `"ephemeral"`, set by your `config.toml`, `/etc/codex/config.toml`, `/etc/codex/requirements.toml` or a managed profile) fail before launch with that explanation.
+  - **Gemini:** macOS and `agy` 1.5.24 or newer (live-tested on 1.5.24), signed in. 1.5.24 fixed `agy`'s `default` mode, which Dobby uses, skipping its built-in protection of paths such as `.git`.
 
 Dobby checks the CLI's version before every run, from the run's private scratch directory, never the repository. For Codex it then runs `codex login status` and `codex mcp list --json` the same way; see [Codex workers](#codex-workers).
 
@@ -48,11 +48,13 @@ Dobby finds them in the provider's MCP config: `$CODEX_HOME/config.toml` and the
 
 ## Install
 
-`dobby-subagent-mcp` is not published to PyPI yet. Install it from a checkout:
+Install it from PyPI:
 
 ```bash
-uv tool install .
+uv tool install dobby-subagent-mcp
 ```
+
+or run it without installing, with `uvx dobby-subagent-mcp`.
 
 Register it with your MCP client under the key `dobby`:
 
@@ -64,7 +66,7 @@ Register it with your MCP client under the key `dobby`:
 }
 ```
 
-To run from the checkout instead, use `"command": "uv"` with `"args": ["--project", "/ABSOLUTE/PATH/TO/dobby-subagent-mcp", "run", "dobby-subagent-mcp"]`. Remove any registration of the server's pre-0.2.0 name first: that server does not honour Dobby's recursion guard.
+To run from a checkout instead, use `"command": "uv"` with `"args": ["--project", "/ABSOLUTE/PATH/TO/dobby-subagent-mcp", "run", "dobby-subagent-mcp"]`. Remove any registration of the server's pre-0.2.0 name first: that server does not honour Dobby's recursion guard.
 
 ### Recommended Claude Code setup
 
@@ -128,17 +130,21 @@ Dobby carries no model list. Options are read live, cached for 10 minutes, and r
 | --- | --- | --- |
 | Source | `codex debug models` | `agy models` |
 | `model` | catalog slug | family, such as `gemini-4-neon` (the effort suffix is `reasoning_effort`) |
-| Not offered | hidden entries and older models | non-Gemini models, orchestrators and older models |
+| Not offered | hidden entries, older models and the `ultra` effort | non-Gemini models, orchestrators and older models |
 | Suggested | the model in your Codex config, else the catalog's first | the model in your `agy` settings, else the first listed |
 
-Only the newest models are offered. A model is older when the same catalog lists a newer version of it (`gpt-6.1-sol` beside `gpt-6.2-sol`), or a newer major version under the same prefix (`gpt-5.6-luna` beside any `gpt-6`), or when Codex itself describes it as legacy or previous-generation. Asking for an older model fails with the current options, and an older model in your own settings is never suggested. Codex's description of each model, which says what it is for, appears in the options.
+Only the newest models are offered. A model is older when the same catalog lists a newer version of it (`gpt-6.1-sol` beside `gpt-6.2-sol`), or a newer major version under the same prefix (`gpt-5.6-luna` beside any `gpt-6`), or when Codex itself describes it as legacy or previous-generation. Asking for an older model fails with the current options, and an older model in your own settings is never suggested. Each option says what the model is for: Codex's own description, or for Gemini, whose catalog gives only names, a one-line note from Google's model guide. A Gemini model the guide does not cover is listed without one.
+
+Codex's `ultra` effort is not offered. It runs at `xhigh` and hands parts of the task to subagents of the model's own choosing, which a multi-agent review's evidence check rejects as unexpected children; `max` gives one worker the most reasoning.
 
 A missing or invalid choice fails before any worker starts, and the error lists the valid options. The server instructions list the options as of startup; a catalog not loaded within 10 seconds is named as still loading.
 
 Which to pick, as of December 2026, following OpenAI's and Google's own guidance:
 
 - **Codex:** `gpt-6.2-sol` for everyday coding, pull request review and revising code after feedback; `gpt-6.2-astra` for the hardest work, such as tracing a bug across services or a research question across sources.
-- **Gemini:** `gemini-4-neon` for most work, which Google positions as better, cheaper and faster than `gemini-4-carbon`; `gemini-4-hydrogen` for fast, simple tasks.
+- **Gemini:** `gemini-4-hydrogen`, the fastest and cheapest, for everyday coding and routine edits; `gemini-4-neon` for complex work such as multi-file refactoring and repository-wide debugging; `gemini-4-carbon`, the slowest, for long, deep work such as security audits and deep research, or when Neon gets stuck.
+
+Which effort level: higher levels reason longer, so they are slower and use more quota. `low` suits quick, well-scoped tasks; `medium`, Dobby's default, balances speed and depth for everyday work; `high` suits multi-step work, tracing logic across files, and reviews or security checks (OpenAI recommends it for reviewer agents, and it is Google's default for Neon and Hydrogen); `xhigh` is for hard problems where `high` falls short; Codex's `max` gives the single hardest task the most reasoning, which most tasks do not need.
 
 ### Defaults
 

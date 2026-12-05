@@ -25,9 +25,11 @@ from dobby_subagent_mcp.paths import (
 )
 
 
-# The oldest codex-cli Dobby runs: project trust (0.169) and the multi-agent
-# v2 rollout shapes the review validator reads (child sessions in v2 mode).
-MINIMUM_CODEX_VERSION = (0, 169, 0)
+# The oldest codex-cli Dobby runs: project trust (0.169), the multi-agent v2
+# rollout shapes the review validator reads (child sessions in v2 mode), and
+# a spawned child thread keeping its parent's sandbox restrictions, such as
+# the permission profile's read-only .git (0.170, #60936 and #61134).
+MINIMUM_CODEX_VERSION = (0, 170, 0)
 
 
 _GLOBAL_CLAUDE_DIR = Path("~/.claude").expanduser()
@@ -37,8 +39,15 @@ _CONFIG_PATH_TRAILING_PUNCTUATION = ",.;:)]}>"
 # EXEC_DEFAULT_LOG_FILTER in codex-rs/exec/src/lib.rs, used when RUST_LOG is
 # unset, as of codex-cli 0.174. Its codex_mcp_startup=warn directive keeps the
 # "MCP server unavailable" warnings; the target does not exist before 0.174,
-# where the directive matches nothing and the filter is 0.169's.
-_CODEX_EXEC_DEFAULT_LOG_FILTER = "error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off"
+# where the directive matches nothing and the filter is 0.170's. Setting
+# RUST_LOG also drops the McpWorkerFilter codex exec adds to its default
+# (exec_stderr_env_filter), which hides rmcp transport-worker failures that
+# can quote an HTTP MCP server's URL, credentials included, and that the
+# server's own startup and tool-call errors already report. stderr.log lives
+# in the repository's .dobby/runs, so the target is turned off instead.
+_CODEX_EXEC_DEFAULT_LOG_FILTER = (
+    "error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off,rmcp::transport::worker=off"
+)
 
 
 @dataclass(frozen=True)

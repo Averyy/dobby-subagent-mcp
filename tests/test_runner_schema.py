@@ -5875,7 +5875,7 @@ async def test_a_too_old_codex_cli_is_not_a_sandbox_violation(
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
         review_agents_root=review_agent_assets_root(assets_root),
     )
-    message = "codex-cli 0.168.0 is too old; Dobby needs 0.169.0 or newer"
+    message = "codex-cli 0.169.0 is too old; Dobby needs 0.170.0 or newer"
 
     async def unsupported(*_args, **_kwargs) -> None:
         raise RunnerError(message)

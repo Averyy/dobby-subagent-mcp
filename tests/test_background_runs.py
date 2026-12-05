@@ -896,7 +896,7 @@ async def test_a_run_stopped_before_its_worker_launched_reports_a_prelaunch_fail
 
     async def check_cli(*_args, **_kwargs) -> None:
         if stop == "cli_refused":
-            raise RunnerError("codex-cli 0.168.0 is too old; Dobby needs 0.169.0 or newer")
+            raise RunnerError("codex-cli 0.169.0 is too old; Dobby needs 0.170.0 or newer")
         if stop == "cli_timed_out":
             raise asyncio.TimeoutError
 

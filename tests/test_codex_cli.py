@@ -1016,6 +1016,25 @@ def test_every_role_turns_off_the_apps_and_plugins_connectors(tmp_path: Path, to
     assert "features.plugins=false" in config_values
 
 
+@pytest.mark.parametrize("tool", list(ToolName))
+@pytest.mark.parametrize("danger", [False, True])
+def test_every_role_ignores_execpolicy_rules_and_hooks(tmp_path: Path, tool: ToolName, danger: bool) -> None:
+    """A trusted project's `.codex/rules/` can mark a command `allow`, which runs
+    it outside the sandbox without asking, and its `.codex/hooks.json` runs
+    commands of its own; Codex turns hooks on by default."""
+    if danger and tool not in {ToolName.BUILD, ToolName.REVERSE_ENGINEER}:
+        pytest.skip("danger applies only to build and reverse_engineer")
+    spec = make_spec(tmp_path, tool, danger=danger)
+
+    argv = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT).argv
+    config_values = [argv[index + 1] for index, value in enumerate(argv) if value == "-c"]
+
+    assert argv.count("--ignore-rules") == 1
+    # A global flag of `codex exec`, so before the prompt's `-`.
+    assert argv.index("--ignore-rules") < argv.index("-")
+    assert config_values.count("features.hooks=false") == 1
+
+
 def test_review_command_applies_empty_mcp_allowlist(tmp_path: Path) -> None:
     home_config = tmp_path / "config.toml"
     home_config.write_text(

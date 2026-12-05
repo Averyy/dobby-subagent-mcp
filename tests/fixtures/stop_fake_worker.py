@@ -41,7 +41,7 @@ def _probe_pause() -> None:
 
 if NAME == "agy":
     if ARGS[:1] == ["--version"]:
-        print("agy 1.5.23")
+        print("agy 1.5.24")
         sys.exit(0)
     if ARGS[:1] == ["models"]:
         _probe_pause()
@@ -61,7 +61,7 @@ else:
         print("multi_agent_v2                     experimental       true")
         sys.exit(0)
     if ARGS[:1] == ["--version"]:
-        print("codex-cli 0.169.0")
+        print("codex-cli 0.170.0")
         sys.exit(0)
     if ARGS[:2] == ["login", "status"]:
         print("Logged in using ChatGPT", file=sys.stderr)

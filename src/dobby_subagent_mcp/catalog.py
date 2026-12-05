@@ -41,6 +41,27 @@ _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 _VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)-(?P<line>[a-z][a-z0-9-]*)$")
 # How `codex debug models` describes a model a newer one replaces.
 _OLDER_MODEL_DESCRIPTIONS = ("legacy", "previous generation")
+# Codex levels Dobby does not offer. `ultra` is "Maximum reasoning with
+# automatic task delegation": it runs at the catalog's multi-agent effort
+# (xhigh, below max) and lets the model spawn subagents of its own, which a
+# multi-agent review's evidence check rejects as unexpected children.
+_UNOFFERED_CODEX_EFFORTS = frozenset({"ultra"})
+# What each Gemini model is for, from Google's "Choosing a model" guide
+# (aistudio.google.com/docs/choosing-a-model, December 2026). `agy models`
+# gives only display names. A note never decides what is offered: a model
+# without one is listed as usual, and a note for a model agy no longer lists
+# is never shown.
+_GEMINI_MODEL_PURPOSES = {
+    "gemini-4-hydrogen": "Fastest and cheapest, Google's choice for everyday coding and routine edits",
+    "gemini-4-neon": (
+        "Deeper reasoning than Hydrogen and faster than Carbon, for complex work such as multi-file "
+        "refactoring and repository-wide debugging"
+    ),
+    "gemini-4-carbon": (
+        "Slowest and most thorough, for long, deep work such as security audits and "
+        "deep research, or when Neon gets stuck"
+    ),
+}
 
 
 class CatalogError(RuntimeError):
@@ -52,6 +73,9 @@ class ModelOption:
     model: str
     efforts: tuple[str, ...]
     description: str
+    # What the model is for, when anything says: Codex's own description, or
+    # Google's guidance for a Gemini model. Empty when nothing does.
+    purpose: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,11 +93,7 @@ class Catalog:
         parts = []
         for option in self.models:
             marker = " (suggested)" if option.model == self.suggested_model else ""
-            # Codex describes what each model is for; agy's description is
-            # only the model's display name.
-            purpose = (
-                f": {option.description.rstrip('.')}" if self.provider == Provider.CODEX and option.description else ""
-            )
+            purpose = f": {option.purpose.rstrip('.')}" if option.purpose else ""
             parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]{purpose}")
         return f"{self.provider.value}: " + "; ".join(parts)
 
@@ -142,8 +162,15 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
         options = tuple(
             ModelOption(
                 model=str(entry["slug"]),
-                efforts=_ordered_efforts([str(level["effort"]) for level in entry["supported_reasoning_levels"]]),
+                efforts=_ordered_efforts(
+                    [
+                        effort
+                        for level in entry["supported_reasoning_levels"]
+                        if (effort := str(level["effort"])) not in _UNOFFERED_CODEX_EFFORTS
+                    ]
+                ),
                 description=str(entry.get("description") or ""),
+                purpose=str(entry.get("description") or ""),
             )
             for entry in listed
         )
@@ -191,7 +218,12 @@ def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> C
         raise CatalogError("`agy models` listed no Gemini models with effort levels")
     options, older_models = _newest(
         tuple(
-            ModelOption(model=family, efforts=_ordered_efforts(levels), description=labels[family])
+            ModelOption(
+                model=family,
+                efforts=_ordered_efforts(levels),
+                description=labels[family],
+                purpose=_GEMINI_MODEL_PURPOSES.get(family, ""),
+            )
             for family, levels in efforts.items()
         ),
         _replaced_by_newer(efforts),

@@ -128,7 +128,7 @@ async def _snapshot_probe(binary: Path, cwd: Path, deadline: float) -> object:
 
 _PROBES = {
     "codex_version": (_codex_probe, asyncio.TimeoutError, 'echo "codex-cli 0.171.0"'),
-    "agy_version": (_agy_probe, asyncio.TimeoutError, 'echo "agy 1.5.23"'),
+    "agy_version": (_agy_probe, asyncio.TimeoutError, 'echo "agy 1.5.24"'),
     "repo_snapshot": (
         _snapshot_probe,
         asyncio.TimeoutError,

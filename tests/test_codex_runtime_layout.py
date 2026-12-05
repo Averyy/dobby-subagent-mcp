@@ -330,7 +330,10 @@ def test_rust_log_keeps_codex_exec_default_filter_and_adds_the_sse_trace(
     (``error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off``
     in 0.174's exec/src/lib.rs), which silences Codex's own ERROR lines that
     Dobby's summaries read. The codex_mcp_startup target does not exist before
-    0.174, where that directive matches nothing."""
+    0.174, where that directive matches nothing. Any RUST_LOG also drops the
+    McpWorkerFilter codex exec adds to its default, whose rmcp transport-worker
+    failures can quote an MCP server's URL with its credentials, so that target
+    is turned off."""
     # The server's own environment is not the caller's.
     monkeypatch.setenv("RUST_LOG", "ignored")
     artifacts = create_run_artifacts(_repo(tmp_path))
@@ -338,7 +341,7 @@ def test_rust_log_keeps_codex_exec_default_filter_and_adds_the_sse_trace(
     try:
         assert context.env_overrides["RUST_LOG"] == (
             "error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off,"
-            "codex_api::sse::responses=trace"
+            "rmcp::transport::worker=off,codex_api::sse::responses=trace"
         )
     finally:
         ownership.cleanup_private_runtime(context.private_root)
@@ -383,7 +386,7 @@ def test_version_parsing_reads_the_first_semver(text: str, version) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reported, accepted",
-    [("codex-cli 0.168.9", False), ("codex-cli 0.169.0", True), ("codex-cli 0.171.0", True)],
+    [("codex-cli 0.169.9", False), ("codex-cli 0.170.0", True), ("codex-cli 0.174.0", True)],
 )
 async def test_codex_minimum_version_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reported: str, accepted: bool
@@ -395,9 +398,9 @@ async def test_codex_minimum_version_gate(
     if accepted:
         await gate
     else:
-        with pytest.raises(RunnerError, match=r"^codex-cli 0\.168\.9 is too old; Dobby needs 0\.169\.0 or newer$"):
+        with pytest.raises(RunnerError, match=r"^codex-cli 0\.169\.9 is too old; Dobby needs 0\.170\.0 or newer$"):
             await gate
-    assert runtime_module.MINIMUM_CODEX_VERSION == (0, 169, 0)
+    assert runtime_module.MINIMUM_CODEX_VERSION == (0, 170, 0)
     # Never the repository: only the neutral directory the caller names. The
     # sign-in check follows only a CLI new enough to run.
     expected = [(["/opt/codex", "--version"], tmp_path)]
@@ -456,7 +459,7 @@ async def test_codex_runs_gate_the_cli_version_from_the_private_scratch(
     )
 
     assert response.status == RunStatus.ERROR
-    assert response.summary == "codex-cli 0.164.0 is too old; Dobby needs 0.169.0 or newer"
+    assert response.summary == "codex-cli 0.164.0 is too old; Dobby needs 0.170.0 or newer"
     assert response.sandbox_violations == []
     ((argv, cwd),) = calls
     assert argv[1:] == ["--version"]
