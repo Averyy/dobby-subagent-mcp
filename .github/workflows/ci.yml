@@ -50,6 +50,9 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: "3.12"
+          # The step below runs uv with --no-cache, so there is nothing to
+          # cache, and setup-uv v10 fails a job whose cache path is missing.
+          enable-cache: false
 
       - name: Test against latest allowed dependencies
         # -o pythonpath= drops the repo's src/ from sys.path so this lane

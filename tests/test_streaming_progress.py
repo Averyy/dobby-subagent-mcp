@@ -742,24 +742,34 @@ async def test_drain_event_sink_reraises_the_first_caught_cancellation() -> None
 
 @pytest.mark.asyncio
 async def test_shielded_terminate_reraises_the_first_caught_cancellation() -> None:
-    process = await _spawn_python(
-        "import signal, sys, time\n"
-        "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.2), sys.exit(3)))\n"
-        "print('ready', flush=True)\n"
-        "time.sleep(60)\n"
-    )
-    assert await process.stdout.readline() == b"ready\n"
-    terminator = asyncio.create_task(
-        process_module._shielded_terminate_process(process, timeout=5.0, kill_process_group=False)
-    )
-    await asyncio.sleep(0.02)
-    terminator.cancel("first")
-    await asyncio.sleep(0.02)
-    terminator.cancel("second")
-    with pytest.raises(asyncio.CancelledError) as caught:
-        await terminator
-    assert caught.value.args == ("first",)
-    # The escalation still ran to completion before the cancel surfaced.
+    # A loaded machine can take longer than the grace to run the child's SIGTERM
+    # handler (seen once on a GitHub macOS runner). The escalation then rightly
+    # kills it, which proves nothing either way, so the test tries again with a
+    # longer grace. A kill before the grace ran out is a failure.
+    for grace in (5.0, 30.0):
+        process = await _spawn_python(
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.2), sys.exit(3)))\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        assert await process.stdout.readline() == b"ready\n"
+        started = time.monotonic()
+        terminator = asyncio.create_task(
+            process_module._shielded_terminate_process(process, timeout=grace, kill_process_group=False)
+        )
+        await asyncio.sleep(0.02)
+        terminator.cancel("first")
+        await asyncio.sleep(0.02)
+        terminator.cancel("second")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await terminator
+        elapsed = time.monotonic() - started
+        assert caught.value.args == ("first",)
+        if process.returncode != -signal.SIGKILL:
+            break
+        assert elapsed >= grace, f"killed after {elapsed:.2f}s, before its {grace}s grace ran out"
+    # The escalation still ran to completion, through SIGTERM, before the cancel surfaced.
     assert process.returncode == 3
 
 
