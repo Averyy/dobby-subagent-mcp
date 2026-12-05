@@ -409,6 +409,41 @@ def test_a_dirty_file_is_compared_by_content_not_metadata(tmp_path: Path) -> Non
     assert repo_state_module._changed_status_files(before, snapshot()) == ["tracked.txt"]
 
 
+def test_a_dirty_file_touched_without_a_content_change_is_not_reported(tmp_path: Path) -> None:
+    """Only a submodule is compared by metadata; a touched file with the same bytes is unchanged."""
+    repo = _committed_repo(tmp_path)
+    path = repo / "tracked.txt"
+    path.write_text("two\n", encoding="utf-8")
+
+    def snapshot():  # type: ignore[no-untyped-def]
+        return repo_state_module._build_repo_snapshot(repo, include_head=True, use_metadata_fingerprints=False)
+
+    before = snapshot()
+    info = path.stat()
+    path.write_text("two\n", encoding="utf-8")
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+
+    assert path.stat().st_mtime_ns != info.st_mtime_ns
+    assert repo_state_module._changed_status_files(before, snapshot()) == []
+
+
+def test_directory_entries_are_lstat_and_never_follow_a_link(tmp_path: Path) -> None:
+    directory = tmp_path / "hooks"
+    directory.mkdir()
+    (tmp_path / "target").write_text("#!/bin/sh\n", encoding="utf-8")
+    (directory / "pre-commit").symlink_to(tmp_path / "target")
+    (directory / "post-commit").symlink_to(tmp_path / "missing")
+
+    listed = repo_state_module._directory_entries(directory, directory.lstat(), None)
+
+    assert listed is not None
+    entries, truncated = listed
+    assert not truncated
+    assert [name for name, _ in entries] == ["post-commit", "pre-commit"]
+    for _, info in entries:
+        assert info is not None and stat.S_ISLNK(info.st_mode)
+
+
 def test_git_metadata_fails_closed_on_unexpected_output_or_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -822,6 +857,17 @@ def test_git_worktrees_fails_closed_on_failure_unexpected_output_or_timeout(
     monkeypatch.setattr(git_commands.subprocess, "run", timed_out)
     with pytest.raises(RunnerError, match="Timed out listing the worktrees"):
         git_commands.git_worktrees(tmp_path)
+
+
+def test_git_worktrees_reports_a_real_git_failure_as_a_runner_error(tmp_path: Path) -> None:
+    # A guaranteed missing path: mutation runs put tmp_path inside a real worktree.
+    missing = tmp_path / "missing"
+
+    with pytest.raises(RunnerError) as raised:
+        git_commands.git_worktrees(missing)
+
+    assert str(raised.value).startswith(f"Unable to list the worktrees of {missing}: ")
+    assert "cannot change to" in str(raised.value)
 
 
 @pytest.mark.parametrize(

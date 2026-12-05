@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import suppress
+import errno
 import json
 import os
 from pathlib import Path
@@ -282,12 +283,17 @@ def test_a_run_directory_swapped_for_a_symlink_is_never_written_through(tmp_path
     shutil.rmtree(artifacts.run_dir)
     artifacts.run_dir.symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(RunDirectoryError, match="no longer a real directory"):
+    with pytest.raises(RunDirectoryError, match="no longer a real directory") as raised:
         write_run_artifact(artifacts, artifacts.result_json, b"{}")
     read = read_run_artifact(artifacts, artifacts.stderr_log, max_bytes=_MIB)
 
     assert sorted(path.name for path in outside.iterdir()) == ["secret.txt"]
     assert read.data is None and "no longer a real directory" in (read.issue or "")
+    # The reason is the bare system message (macOS reports ENOTDIR, Linux
+    # ELOOP), not the exception's text with its errno and path.
+    reasons = {f"({os.strerror(errno.ENOTDIR)});", f"({os.strerror(errno.ELOOP)});"}
+    assert any(reason in str(raised.value) for reason in reasons), str(raised.value)
+    assert "[Errno" not in str(raised.value)
 
 
 def test_a_run_directory_replaced_by_another_directory_is_refused(tmp_path: Path) -> None:

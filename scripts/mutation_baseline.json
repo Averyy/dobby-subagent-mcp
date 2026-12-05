@@ -1,12 +1,12 @@
 {
- "recorded": "2026-12-04",
- "commit": "d98b33939fbda0a858e6eb360cf68baae2bfcea9",
+ "recorded": "2026-12-05",
+ "commit": "68468e85b1072f4178ed5e662a5df87472ce70f7",
  "tool": "scripts/mutation_test.py",
  "note": "Full-sweep baseline. Survivors listed here are expected and do not fail the CI mutation lane; the subset proven semantically unkillable is documented in TODO.md under 'Known-equivalent mutants'. Refresh with: uv run python scripts/mutation_test.py sweep --update-baseline",
- "mutants": 1525,
- "killed": 1505,
- "survived": 20,
- "score_percent": 98.7,
+ "mutants": 1665,
+ "killed": 1640,
+ "survived": 25,
+ "score_percent": 98.5,
  "per_file": {
   "acp_events.py": {
    "killed": 14,
@@ -17,11 +17,11 @@
    "survived": 4
   },
   "backends/codex/command.py": {
-   "killed": 42,
-   "survived": 1
+   "killed": 55,
+   "survived": 2
   },
   "backends/codex/diagnostics.py": {
-   "killed": 55,
+   "killed": 59,
    "survived": 0
   },
   "backends/codex/events.py": {
@@ -29,19 +29,19 @@
    "survived": 0
   },
   "backends/codex/rollouts.py": {
-   "killed": 206,
+   "killed": 207,
    "survived": 5
   },
   "backends/codex/runtime.py": {
-   "killed": 45,
+   "killed": 62,
    "survived": 1
   },
   "backends/codex/worker.py": {
-   "killed": 31,
+   "killed": 30,
    "survived": 0
   },
   "backends/gemini/command.py": {
-   "killed": 16,
+   "killed": 29,
    "survived": 1
   },
   "backends/gemini/events.py": {
@@ -73,15 +73,15 @@
    "survived": 0
   },
   "catalog.py": {
-   "killed": 39,
-   "survived": 2
+   "killed": 40,
+   "survived": 1
   },
   "collections_util.py": {
    "killed": 1,
    "survived": 0
   },
   "finalize.py": {
-   "killed": 61,
+   "killed": 65,
    "survived": 0
   },
   "fsutil.py": {
@@ -89,8 +89,8 @@
    "survived": 1
   },
   "git_commands.py": {
-   "killed": 7,
-   "survived": 0
+   "killed": 54,
+   "survived": 1
   },
   "gitignore.py": {
    "killed": 16,
@@ -113,8 +113,8 @@
    "survived": 0
   },
   "paths.py": {
-   "killed": 73,
-   "survived": 0
+   "killed": 72,
+   "survived": 1
   },
   "process.py": {
    "killed": 47,
@@ -124,9 +124,13 @@
    "killed": 21,
    "survived": 1
   },
-  "repo_state.py": {
-   "killed": 83,
+  "protected_paths.py": {
+   "killed": 8,
    "survived": 0
+  },
+  "repo_state.py": {
+   "killed": 112,
+   "survived": 3
   },
   "result_contract.py": {
    "killed": 16,
@@ -168,31 +172,37 @@
  "survivors": [
   {
    "file": "backends/base.py",
-   "line": 33,
+   "line": 44,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
    "file": "backends/base.py",
-   "line": 48,
+   "line": 59,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
    "file": "backends/base.py",
-   "line": 65,
+   "line": 76,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
    "file": "backends/base.py",
-   "line": 80,
+   "line": 91,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
    "file": "backends/codex/command.py",
-   "line": 26,
+   "line": 30,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/command.py",
+   "line": 159,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
@@ -216,25 +226,25 @@
   },
   {
    "file": "backends/codex/rollouts.py",
-   "line": 594,
+   "line": 606,
    "op": "And->Or",
    "text": "if isinstance(call_id, str) and isinstance(call_name, str):"
   },
   {
    "file": "backends/codex/rollouts.py",
-   "line": 692,
+   "line": 704,
    "op": "And->Or",
    "text": "if item.get(\"type\") == \"response_item\" and payload.get(\"type\") == \"agent_message\":"
   },
   {
    "file": "backends/codex/runtime.py",
-   "line": 39,
+   "line": 44,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
    "file": "backends/gemini/command.py",
-   "line": 50,
+   "line": 88,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
@@ -257,22 +267,46 @@
    "text": "@dataclass(frozen=True)"
   },
   {
-   "file": "catalog.py",
-   "line": 50,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
    "file": "fsutil.py",
    "line": 37,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
+   "file": "git_commands.py",
+   "line": 188,
+   "op": "False->True",
+   "text": "check=False,"
+  },
+  {
+   "file": "paths.py",
+   "line": 423,
+   "op": "Or->And",
+   "text": "f\"Run directory {run_dir} is no longer a real directory ({exc.strerror or exc}); \""
+  },
+  {
    "file": "prompts.py",
    "line": 275,
    "op": "True->False",
    "text": "sort_keys=True,"
+  },
+  {
+   "file": "repo_state.py",
+   "line": 283,
+   "op": "False->True",
+   "text": "entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))"
+  },
+  {
+   "file": "repo_state.py",
+   "line": 358,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "repo_state.py",
+   "line": 524,
+   "op": "In->NotIn",
+   "text": "path: _tree_metadata_fingerprint(repo_root / path) if path in submodule_labels else fingerprint_fn(repo_root, path)"
   },
   {
    "file": "review_agents.py",
@@ -282,7 +316,7 @@
   },
   {
    "file": "runner.py",
-   "line": 1002,
+   "line": 1013,
    "op": "And->Or",
    "text": "if emitter is not None and event_sink is not None:"
   }
