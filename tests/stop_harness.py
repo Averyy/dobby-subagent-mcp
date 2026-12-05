@@ -186,7 +186,7 @@ class DobbyServer:
             "initialize",
             {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "stoptest", "version": "0"}},
         )
-        self.response(request_id, timeout=60)
+        self.initialize_response = self.response(request_id, timeout=60)
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def call(self, name: str, arguments: dict) -> int:

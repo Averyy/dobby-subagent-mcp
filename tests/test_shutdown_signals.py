@@ -681,12 +681,30 @@ def _children(parent: int, needle: str) -> list[int]:
     return pids
 
 
+def _probe_diagnostics(server: DobbyServer) -> str:
+    """What the server reported and ran, for a catalog probe that never appeared."""
+    pid = server.process.pid
+    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    related = [
+        line.strip()
+        for line in listing.splitlines()
+        if "stop_fake_worker" in line or str(pid) in line.split(None, 2)[:2]
+    ]
+    instructions = server.initialize_response.get("result", {}).get("instructions", "")
+    _, _, options = instructions.partition("Model options when this server started")
+    stderr = server.stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+    return f"server pid {pid}; catalog {options[:600]!r}; processes {related}; stderr {stderr!r}"
+
+
 def _slow_probes_scenario(world: _World) -> dict:
     # The probes outlive every window below, so one seen late is still a live
     # probe for shutdown to leave behind or not. The wait to see them is long
     # because seven other scenarios start servers and fake CLIs at the same time.
     server = world.server(env={"FAKE_PROBE_SLEEP": "60", "DOBBY_TEST_STARTUP_CATALOG_TIMEOUT": "0.2"})
-    probes = wait_for(lambda: _children(server.process.pid, " models"), 20)
+    try:
+        probes = wait_for(lambda: _children(server.process.pid, " models"), 20)
+    except AssertionError as exc:
+        raise AssertionError(f"no catalog probe appeared: {_probe_diagnostics(server)}") from exc
     started = time.monotonic()
     os.kill(server.process.pid, signal.SIGTERM)
     exit_code = server.wait_exit(timeout=shutdown.WATCHDOG_SECONDS + 2)
