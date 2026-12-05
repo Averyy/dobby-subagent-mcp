@@ -113,6 +113,9 @@ class WorkerOutcome:
     # The run's ACP progress events, mapped from its whole stream: what the
     # shared readers (salvage, Ghidra activity) see of the run.
     events: tuple[dict[str, Any], ...] = ()
+    # The worker's own session, a validated Codex thread id, that continue_run
+    # can fork; None when the worker never reported one (and for Gemini).
+    session_id: str | None = None
 
 
 class WorkerBackend(Protocol):

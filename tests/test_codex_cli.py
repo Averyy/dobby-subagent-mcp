@@ -1805,3 +1805,87 @@ def test_dynamic_toml_key_segments_survive_astral_characters(tmp_path: Path) -> 
 
     assert "\U0001f600" in overrides[0]
     assert disabled_mcp_servers(overrides) == {"server-\U0001f600": {"enabled": False, "command": "x"}}
+
+
+# ------------------------------------------------------------------ continue_run follow-ups
+
+FOLLOW_UP_SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+
+@pytest.mark.parametrize("case", ["read-only", "mutating", "direct review"])
+def test_a_follow_up_forks_its_session_after_every_exec_level_option(tmp_path: Path, case: str) -> None:
+    """`-C`, `--color`, `-s` and `--add-dir` belong to `codex exec` and must precede `fork`."""
+    tool = {"read-only": ToolName.PLAN, "mutating": ToolName.BUILD, "direct review": ToolName.REVIEW}[case]
+    spec = make_spec(tmp_path, tool)
+    if case == "direct review":
+        spec.request = InvocationRequest(
+            repo_root=str(spec.repo_root), provider="codex", model="gpt-6.1-sol", prompt="look",
+            agents=[ReviewAgent.CORRECTNESS],
+        )
+
+    command = build_codex_command(
+        spec,
+        "/opt/homebrew/bin/codex",
+        spec.artifacts.output_schema_json,
+        REVIEW_AGENTS_ROOT,
+        scratch_root=tmp_path / "private" / "scratch",
+        fork_session_id=FOLLOW_UP_SESSION,
+    )
+
+    argv = command.argv
+    assert argv[-3:] == ["fork", FOLLOW_UP_SESSION, "-"]
+    assert argv.count("fork") == 1 and argv.count("-") == 1
+    fork = argv.index("fork")
+    for flag in ("-C", "--color", "-s", "--add-dir"):
+        assert all(index < fork for index, value in enumerate(argv) if value == flag), flag
+    assert argv[argv.index("-C") + 1] == str(spec.repo_root) and "--color" in argv
+    if case == "mutating":
+        assert "-s" not in argv and "--add-dir" in argv
+        # The new run's own profile, never the continued run's.
+        assert codex_overrides(command)["default_permissions"] == "dobby_task-1"
+    else:
+        assert argv[argv.index("-s") + 1] == "read-only" and "--add-dir" not in argv
+
+
+@pytest.mark.parametrize("tool", [ToolName.PLAN, ToolName.BUILD])
+def test_a_run_that_is_no_follow_up_never_forks(tmp_path: Path, tool: ToolName) -> None:
+    spec = make_spec(tmp_path, tool)
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+    assert command.argv[-1] == "-" and "fork" not in command.argv
+
+
+@pytest.mark.parametrize("session", ["fake-thread", FOLLOW_UP_SESSION.upper(), f"{FOLLOW_UP_SESSION}\n", "my thread"])
+def test_only_a_codex_thread_id_is_ever_forked(tmp_path: Path, session: str) -> None:
+    """`codex exec fork` also resolves a thread name, which could pick another session."""
+    spec = make_spec(tmp_path, ToolName.PLAN)
+    with pytest.raises(RunnerError, match="is not a Codex session id"):
+        build_codex_command(
+            spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT,
+            fork_session_id=session,
+        )
+
+
+def _thread(thread_id: object) -> str:
+    return json.dumps({"type": "thread.started", "thread_id": thread_id})
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        ([_thread(FOLLOW_UP_SESSION)], FOLLOW_UP_SESSION),
+        (['{"type":"turn.started"}', "not json", _thread(FOLLOW_UP_SESSION)], FOLLOW_UP_SESSION),
+        ([_thread(FOLLOW_UP_SESSION), _thread("00000000-0000-0000-0000-000000000000")], FOLLOW_UP_SESSION),
+        ([_thread("fake-thread"), _thread(FOLLOW_UP_SESSION)], None),
+        ([_thread(FOLLOW_UP_SESSION.upper())], None),
+        ([_thread(7)], None),
+        ([_thread(None)], None),
+        (['{"type":"turn.started"}'], None),
+        ([], None),
+    ],
+)
+def test_the_runs_session_is_the_first_thread_it_reports_when_that_is_a_uuid(
+    lines: list[str], expected: str | None
+) -> None:
+    from dobby_subagent_mcp.backends.codex.events import codex_session_id
+
+    assert codex_session_id("\n".join(lines)) == expected

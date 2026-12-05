@@ -48,7 +48,10 @@ Related, not Gemini-specific:
 - Only a hook itself is protected, not what it runs. A hook that is a symlink to a repository file (`.git/hooks/pre-commit -> ../../scripts/pre-commit`), or that runs repository code (husky's `npx lint-staged` reading `lint-staged.config.js`, a hook calling `./scripts/check.sh`), runs a worker's edit to that file at your next commit. Detection lists a hooks directory's entries without following links, so it misses the change too. Protecting each symlinked hook's target, as `protected_paths.resolved_target` does for protected paths, would close the first case. The second cannot be closed: Dobby cannot tell what a hook will execute.
 - Protected-path false positives: `git push -u`, `gh pr checkout` and `git config` during a run write `.git/config`, and an extra writable root of `$HOME`, the caller's or, for Codex, one in your own `[sandbox_workspace_write]` `writable_roots`, makes `~/.claude`, which Claude Code writes in normal use, a protected path. Each fails a mutating run that is not `danger=true`; a read-only run only warns.
 - The authenticated live tests try writing `.dobby`, `.claude`, `.mcp.json`, `.codex`, `.agents` and `.git` in another letter case, but not `.gemini`, which became a protected name after they last ran.
-- Follow-up or resume for a finished run.
+- continue_run: a Codex follow-up's kept session holds every ancestor's rollout too (the restored ones plus its own fork), so a long chain of follow-ups grows each store; nothing prunes ancestors.
+- continue_run: a user `writable_roots` entry or an extra root that holds the private runtime base makes the kept sessions writable to a mutating worker, as it already does every other run's runtime. Neither is refused.
+- continue_run: Gemini follow-ups need a live probe of `agy --conversation` first: which files it needs from the private runtime, whether a new run's `--settings` (permission rules, MCP servers) apply to a continued conversation, whether `--output-format stream-json` still works with it, and whether the `init` event reports the conversation id to keep.
+- continue_run: a cancelled run cannot be continued, even when its worker had started a session and the cancel came late; start a new run.
 - A git worktree per `build` run.
 - Quota tracking per provider.
 

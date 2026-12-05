@@ -507,14 +507,20 @@ class _Recorder:
             artifact_paths={}, repo_root=request.repo_root,
         )
 
-    def prepare(self, tool, request, *, warnings=()):  # type: ignore[no-untyped-def]
+    def prepare(self, tool, request, *, warnings=(), follow_up=None):  # type: ignore[no-untyped-def]
         self.calls.append((tool, list(warnings)))
         return request
+
+    def active_run(self, task_id):  # type: ignore[no-untyped-def]
+        return None
 
 
 class _Background:
     def __init__(self, runner) -> None:  # type: ignore[no-untyped-def]
         pass
+
+    def is_running(self, repo_root, task_id) -> bool:  # type: ignore[no-untyped-def]
+        return False
 
     def start(self, request: InvocationRequest) -> AsyncRunHandle:
         return AsyncRunHandle(
@@ -534,7 +540,29 @@ def _wired_tools(monkeypatch: pytest.MonkeyPatch, usage: ProviderUsage | None) -
 _WORKER_TOOLS = [tool.value for tool in ToolName]
 
 
-@pytest.mark.parametrize("tool", [*_WORKER_TOOLS, "start_run"])
+def _continue_run_arguments(tmp_path: Path) -> dict:
+    """A repository with a kept plan session to continue (always Codex), and the continue_run call."""
+    from dobby_subagent_mcp import retained_sessions
+    from dobby_subagent_mcp.models import ResolvedInvocation
+    from dobby_subagent_mcp.paths import create_run_artifacts
+
+    repo = init_repo(tmp_path / "repo")
+    spec = ResolvedInvocation(
+        tool=ToolName.PLAN,
+        request=InvocationRequest(prompt="p", repo_root=str(repo), provider="codex", model="test-model"),
+        requested_timeout_seconds=600, repo_root=repo, provider=Provider.CODEX, model="test-model",
+        reasoning_effort="medium", artifacts=create_run_artifacts(repo, task_id="parent"),
+    )
+    home = tmp_path / "runtime" / "codex-home"
+    session = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+    rollout = home / "sessions" / "2026" / "12" / "05" / f"rollout-x-{session}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("{}\n", encoding="utf-8")
+    assert retained_sessions.retain(spec, session, home) is None
+    return {"prompt": "again", "repo_root": str(repo), "task_id": "parent"}
+
+
+@pytest.mark.parametrize("tool", [*_WORKER_TOOLS, "start_run", "continue_run"])
 @pytest.mark.asyncio
 async def test_every_worker_tool_passes_its_usage_warnings_to_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
@@ -546,15 +574,18 @@ async def test_every_worker_tool_passes_its_usage_warnings_to_the_run(
     arguments = {"prompt": "p", "repo_root": str(tmp_path), "provider": "codex", "model": "test-model"}
     if tool == "start_run":
         arguments["tool"] = "plan"
+    if tool == "continue_run":
+        arguments = _continue_run_arguments(tmp_path)
 
     await tools[tool].run(arguments, Context())
 
+    ran = ToolName.PLAN if tool == "continue_run" else ToolName(arguments.get("tool", tool))
     assert recorder.calls == [
-        (ToolName(arguments.get("tool", tool)), ["Codex has 3% of its 5h usage limit left; a long run may stop when it runs out."])
+        (ran, ["Codex has 3% of its 5h usage limit left; a long run may stop when it runs out."])
     ]
 
 
-@pytest.mark.parametrize("tool", [*_WORKER_TOOLS, "start_run"])
+@pytest.mark.parametrize("tool", [*_WORKER_TOOLS, "start_run", "continue_run"])
 @pytest.mark.asyncio
 async def test_every_worker_tool_refuses_a_provider_whose_limit_is_used_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
@@ -566,8 +597,12 @@ async def test_every_worker_tool_refuses_a_provider_whose_limit_is_used_up(
     arguments = {"prompt": "p", "repo_root": str(tmp_path), "provider": "gemini", "model": "gemini-test"}
     if tool == "start_run":
         arguments["tool"] = "plan"
+    if tool == "continue_run":
+        # A follow-up runs on the continued run's provider, which is always Codex.
+        arguments = _continue_run_arguments(tmp_path)
 
-    with pytest.raises(ToolError, match="Gemini's usage limit is used up"):
+    provider = "Codex" if tool == "continue_run" else "Gemini"
+    with pytest.raises(ToolError, match=f"{provider}'s usage limit is used up"):
         await tools[tool].run(arguments, Context())
     assert recorder.calls == []
 

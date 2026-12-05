@@ -1275,6 +1275,143 @@ async def test_background_failure_reports_the_cause_once_and_keeps_duration(
     assert persisted["duration_ms"] is not None
 
 
+# ------------------------------------------------------------------ continue_run follow-ups
+
+_SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+
+def _follow_up(spec: ResolvedInvocation, parent: str = "parent-run") -> ResolvedInvocation:
+    from dobby_subagent_mcp.models import FollowUp
+
+    return spec.model_copy(update={"follow_up": FollowUp(parent_task_id=parent, session_id=_SESSION)})
+
+
+def _keep_session(spec: ResolvedInvocation, tmp_path: Path, *, created: float | None = None) -> None:
+    from dobby_subagent_mcp import retained_sessions
+
+    home = tmp_path / f"runtime-{spec.artifacts.run_dir.name}" / "codex-home"
+    rollout = home / "sessions" / f"rollout-x-{_SESSION}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("{}\n", encoding="utf-8")
+    clock = time.time if created is None else (lambda: created)
+    assert retained_sessions.retain(spec, _SESSION, home, clock=clock) is None
+
+
+@pytest.mark.asyncio
+async def test_a_follow_ups_handle_and_lookups_name_the_run_it_continued(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _follow_up(_spec(repo_root, "follow-task"))
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved).model_copy(update={"parent_task_id": resolved.parent_task_id})
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    handle = manager.start(spec)
+
+    assert handle.parent_task_id == "parent-run"
+    assert handle.summary.startswith(
+        "Started follow-up review run follow-task continuing parent-run. Call wait_run(task_id='follow-task')"
+    )
+    running = manager.get(repo_root, "follow-task")
+    assert (running.state, running.parent_task_id, running.continuable_until) == (
+        AsyncRunState.RUNNING, "parent-run", None
+    )
+    timed_out = await manager.wait(repo_root, task_id="follow-task", task_ids=None, timeout_seconds=0.01)
+    assert (timed_out.state, timed_out.parent_task_id) == (AsyncRunState.RUNNING, "parent-run")
+    release.set()
+    finished = await manager.wait(repo_root, task_id="follow-task", task_ids=None, timeout_seconds=5)
+    assert (finished.state, finished.parent_task_id) == (AsyncRunState.FINISHED, "parent-run")
+    assert manager.is_running(repo_root, "follow-task") is False
+
+
+@pytest.mark.asyncio
+async def test_a_new_runs_handle_continues_nothing(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    handle = manager.start(_spec(repo_root, "new-task"))
+
+    assert handle.parent_task_id is None
+    assert handle.summary.startswith("Started background review run new-task. ")
+    assert manager.is_running(repo_root, "new-task") is True
+    assert manager.is_running(repo_root, "other") is False
+    release.set()
+    await manager.wait(repo_root, task_id="new-task", task_ids=None, timeout_seconds=5)
+
+
+@pytest.mark.parametrize(
+    ("in_result", "in_request", "expected"),
+    [
+        ("from-result", "from-request", "from-result"),
+        (None, "from-request", "from-request"),
+        (None, None, None),
+        (None, 42, None),
+        (None, "", None),
+    ],
+)
+def test_a_finished_runs_parent_comes_from_its_result_then_its_request(
+    tmp_path: Path, in_result: str | None, in_request: object, expected: str | None
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "done-task")
+    write_json(spec.artifacts.result_json, _result(spec).model_copy(update={"parent_task_id": in_result}).model_dump(mode="json"))
+    write_json(spec.artifacts.request_json, {"task_id": "done-task", "parent_task_id": in_request})
+    manager = BackgroundRunManager(object())  # type: ignore[arg-type]
+
+    assert manager.get(repo_root, "done-task").parent_task_id == expected
+    assert manager.list(repo_root).runs[0].parent_task_id == expected
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_a_run_without_a_final_result_still_names_its_parent(tmp_path: Path, placeholder: bool) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _follow_up(_spec(repo_root, "stub-task"), parent="p1")
+    write_json(spec.artifacts.request_json, {"task_id": "stub-task", "parent_task_id": "p1"})
+    if placeholder:
+        DobbyRunner._write_aborted_stub(spec)
+    manager = BackgroundRunManager(object())  # type: ignore[arg-type]
+
+    lookup = manager.get(repo_root, "stub-task")
+
+    assert (lookup.state, lookup.parent_task_id, lookup.continuable_until) == (AsyncRunState.UNKNOWN, "p1", None)
+
+
+@pytest.mark.parametrize("store", ["none", "kept", "expired"])
+def test_continuable_until_is_read_live_from_the_kept_session(tmp_path: Path, store: str) -> None:
+    from dobby_subagent_mcp import retained_sessions
+    from dobby_subagent_mcp.models import RETAINED_SESSION_TTL_SECONDS
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "kept-task")
+    # Never read from result.json: a value there is ignored.
+    write_json(spec.artifacts.result_json, {**_result(spec).model_dump(mode="json"), "continuable_until": "forged"})
+    created = time.time() - (RETAINED_SESSION_TTL_SECONDS + 5 if store == "expired" else 0)
+    if store != "none":
+        _keep_session(spec, tmp_path, created=created)
+    manager = BackgroundRunManager(object())  # type: ignore[arg-type]
+
+    lookup = manager.get(repo_root, "kept-task")
+    listed = manager.list(repo_root).runs[0]
+
+    expected = retained_sessions.utc_iso(created + RETAINED_SESSION_TTL_SECONDS) if store == "kept" else None
+    assert lookup.state == AsyncRunState.FINISHED
+    assert lookup.continuable_until == listed.continuable_until == expected
+
+
 # ------------------------------------------------------------------ cancel_run
 
 

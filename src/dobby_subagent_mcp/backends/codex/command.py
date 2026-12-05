@@ -9,7 +9,13 @@ import tomllib
 
 from dobby_subagent_mcp.backends.base import WriteRoots
 from dobby_subagent_mcp.errors import RunnerError
-from dobby_subagent_mcp.models import READ_ONLY_TOOLS, ResolvedInvocation, ToolName, default_reasoning_effort
+from dobby_subagent_mcp.models import (
+    READ_ONLY_TOOLS,
+    SESSION_ID_PATTERN,
+    ResolvedInvocation,
+    ToolName,
+    default_reasoning_effort,
+)
 from dobby_subagent_mcp.paths import (
     looks_like_live_ghidra_socket_dir,
     parse_toml_config,
@@ -49,8 +55,22 @@ def build_codex_command(
     review_agent_config_dir: Path | None = None,
     scratch_root: Path | None = None,
     listed_mcp_servers: Mapping[str, Mapping[str, object]] | None = None,
+    fork_session_id: str | None = None,
 ) -> CodexCommand:
+    """The ``codex exec`` command for one run.
+
+    With ``fork_session_id`` the run is a continue_run follow-up: it ends
+    ``fork <session id> -`` instead of ``-``, so Codex starts a new thread
+    from that session's history, under this run's own sandbox, profile and
+    overrides. ``-C``, ``--color``, ``-s`` and ``--add-dir`` belong to
+    ``codex exec`` itself and must come before ``fork``; every other option
+    Dobby passes is global, and stays there too.
+    """
     review_uses_multi_agent_v2 = spec.tool == ToolName.REVIEW and review_uses_orchestrator(spec.request.agents)
+    # A thread name would also resolve, so only a Codex thread id is passed.
+    if fork_session_id is not None and not SESSION_ID_PATTERN.fullmatch(fork_session_id):
+        raise RunnerError(f"{fork_session_id!r} is not a Codex session id; Dobby did not start the follow-up.")
+    prompt_source = ["fork", fork_session_id, "-"] if fork_session_id is not None else ["-"]
     reasoning_override = f"model_reasoning_effort={_toml_string(spec.reasoning_effort)}"
     approval_override = f"approval_policy={_toml_string('never')}"
     argv = [
@@ -115,7 +135,7 @@ def build_codex_command(
         # so a read-only sandbox ignores it, and reads are not confined to the
         # repository anyway.
         argv.extend(["-s", "read-only"])
-        return CodexCommand(argv=argv + ["-"])
+        return CodexCommand(argv=argv + prompt_source)
 
     if spec.request.danger:
         argv.extend(["-s", "danger-full-access"])
@@ -144,7 +164,7 @@ def build_codex_command(
     for extra_root in extra_roots:
         argv.extend(["--add-dir", str(extra_root)])
 
-    return CodexCommand(argv=argv + ["-"])
+    return CodexCommand(argv=argv + prompt_source)
 
 
 # Every top-level name a mutating worker must not write in the repository or

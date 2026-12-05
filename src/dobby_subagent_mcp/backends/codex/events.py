@@ -19,7 +19,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from dobby_subagent_mcp.jsonl import parse_jsonl_chunk, tool_kind_from_name, truncate_text
+from dobby_subagent_mcp.jsonl import parse_jsonl_chunk, parse_jsonl_text, tool_kind_from_name, truncate_text
+from dobby_subagent_mcp.models import SESSION_ID_PATTERN
 
 
 def _terminal_status(item: dict[str, Any]) -> str:
@@ -249,3 +250,21 @@ def map_codex_chunk(
     payloads, tail = parse_jsonl_chunk(chunk, carryover=carryover)
     events = [event for event in (map_codex_event(p) for p in payloads) if event is not None]
     return events, tail
+
+
+def codex_session_id(stdout: str) -> str | None:
+    """The run's own Codex thread id: the first ``thread.started`` event's ``thread_id``, when it is a UUID.
+
+    stdout is the worker's, so the value is untrusted: only a lowercase UUID
+    is returned, because ``codex exec fork`` also resolves a thread name.
+    Later ``thread.started`` events (a forked run reports only its own) never
+    replace the first.
+    """
+    for payload in parse_jsonl_text(stdout):
+        if payload.get("type") != "thread.started":
+            continue
+        thread_id = payload.get("thread_id")
+        if isinstance(thread_id, str) and SESSION_ID_PATTERN.fullmatch(thread_id):
+            return thread_id
+        return None
+    return None

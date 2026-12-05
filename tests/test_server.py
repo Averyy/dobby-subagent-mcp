@@ -22,7 +22,7 @@ from dobby_subagent_mcp.server import (
 )
 
 
-def test_server_exposes_exactly_thirteen_tools() -> None:
+def test_server_exposes_exactly_fourteen_tools() -> None:
     server = create_server()
     tools = sorted(server._tool_manager.list_tools(), key=lambda tool: tool.name)
     tool_names = [tool.name for tool in tools]
@@ -31,6 +31,7 @@ def test_server_exposes_exactly_thirteen_tools() -> None:
         "brainstorm",
         "build",
         "cancel_run",
+        "continue_run",
         "get_run",
         "list_models",
         "list_runs",
@@ -44,6 +45,23 @@ def test_server_exposes_exactly_thirteen_tools() -> None:
     ]
     assert all(tool.description for tool in tools)
     assert all(tool.output_schema for tool in tools)
+
+
+def test_continue_run_takes_only_the_follow_up_and_inherits_the_rest() -> None:
+    """A follow-up may change neither its tool, provider, model, roots, lenses nor sandbox."""
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    schema = tools["continue_run"].parameters
+
+    assert set(schema["properties"]) == {
+        "repo_root", "task_id", "prompt", "files", "important_context", "timeout_seconds", "reasoning_effort",
+    }
+    assert set(schema["required"]) == {"repo_root", "task_id", "prompt"}
+    assert schema["additionalProperties"] is False
+    for absent in ("danger", "provider", "model", "tool", "agents", "extra_roots"):
+        assert absent not in schema["properties"], absent
+    assert schema["properties"]["timeout_seconds"].get("default") is None
+    assert tools["continue_run"].output_schema == tools["start_run"].output_schema
 
 
 def test_server_advertises_dobby_distribution_version() -> None:
@@ -262,7 +280,7 @@ def test_gemini_still_rejects_danger(tmp_path: Path, tool: ToolName) -> None:
 @pytest.mark.parametrize(
     "name",
     ["plan", "research", "brainstorm", "build", "validate", "review",
-     "reverse_engineer", "start_run", "get_run", "wait_run", "list_runs", "cancel_run"],
+     "reverse_engineer", "start_run", "get_run", "wait_run", "list_runs", "cancel_run", "continue_run"],
 )
 async def test_every_tool_preserves_repo_validation_errors(name: str, tmp_path: Path) -> None:
     server = create_server()
@@ -277,8 +295,10 @@ async def test_every_tool_preserves_repo_validation_errors(name: str, tmp_path: 
         arguments["tool"] = "plan"
     if "prompt" in arguments:
         arguments.update(provider="codex", model="test-model")
-    if name in {"get_run", "cancel_run"}:
+    if name in {"get_run", "cancel_run", "continue_run"}:
         arguments["task_id"] = "missing"
+    if name == "continue_run":
+        arguments["prompt"] = "follow up"
 
     with pytest.raises(ToolError, match="Repo root does not exist"):
         await tool.run(arguments, Context())
@@ -704,6 +724,29 @@ def test_cancel_run_is_documented_where_callers_look() -> None:
         text = (root / document).read_text(encoding="utf-8")
         assert "cancel_run" in text, document
         assert "no background-run cancellation tool" not in text, document
+
+
+def test_continue_run_is_documented_where_callers_look() -> None:
+    from dobby_subagent_mcp.models import RETAINED_SESSION_TTL_SECONDS
+
+    hours = RETAINED_SESSION_TTL_SECONDS // 3600
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    llms = (root / "llms.txt").read_text(encoding="utf-8")
+    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+
+    assert (
+        "| `continue_run` | Continue a finished Codex run with a follow-up prompt in its own worker session, in the "
+        "background. |"
+    ) in readme
+    assert "### Follow-ups" in readme and readme.index("### Follow-ups") < readme.index("## Results")
+    assert f"within {hours} hours, then `wait_run`" in readme
+    assert f"for {hours} hours after the run ends" in readme
+    assert "A Dobby run takes no further input once started" not in readme
+    assert "A run takes no further input once started" not in llms
+    for document in (readme, llms, agents):
+        assert "continue_run" in document and "continuable_until" in document
+        assert "codex exec fork" in document or "`fork <" in document
 
 
 @pytest.mark.asyncio

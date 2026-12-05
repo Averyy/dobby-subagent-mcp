@@ -555,3 +555,68 @@ def test_shared_rules_name_dobby_the_model_and_every_agent_directory(provider: P
     assert "- Model in effect: gpt-5.5" in rendered
     assert "Model override" not in rendered
     assert "`.claude/`, `.codex/`, `.gemini/`, `.agents/`, `.dobby/`, and similar agent bookkeeping directories" in rendered
+
+
+def _follow_up(tool: ToolName, integrations: dict | None = None, **request: object) -> str:
+    loader = PromptLoader(ASSETS_PROMPTS_ROOT)
+    rendered = loader.render_follow_up(
+        tool=tool,
+        request=_request(prompt="  now fix the second finding  ", timeout_seconds=1200, **request),
+        repo_root=Path("/repo"),
+        sandbox_roots=[Path("/repo"), Path("/extra")],
+        advisory_read_only_roots=[Path("/ro")],
+        model="gpt-x",
+        reasoning_effort="high",
+        parent_task_id="parent-123",
+        worker_name="Codex",
+        **({"fetchaller_available": True} if integrations is None else integrations),
+    )
+    assert rendered.review_subagent_messages == {} and rendered.review_subagent_assignments == {}
+    return rendered.text
+
+
+def test_a_follow_up_prompt_restates_only_what_changed_for_this_turn() -> None:
+    text = _follow_up(ToolName.BUILD, files=["src/a.py", "tests/test_a.py"], important_context="the CI log says X")
+
+    assert "{" not in text and "}" not in text
+    assert "This is a follow-up to your earlier turn in this session, Dobby run parent-123." in text
+    assert "The rules, the role and the output contract of your first message still apply" in text
+    for line in (
+        "- Active tool role: build",
+        "- Code changes allowed: yes",
+        "- Danger mode: false",
+        "- Working root: /repo",
+        "- Writable roots:\n- /repo\n- /extra",
+        "- Advisory read-only roots:\n- /ro",
+        "  - fetchaller: yes",
+        "  - ghidra: no",
+        "- Model in effect: gpt-x",
+        "- Reasoning effort in effect: high",
+        "- Hard timeout budget: 1200 seconds",
+        "- src/a.py\n- tests/test_a.py",
+        "the CI log says X",
+        "Follow-up task:\nnow fix the second finding\n",
+    ):
+        assert line in text, line
+    assert (
+        "The repository may have changed since your last turn, your own earlier edits included unless someone "
+        "reverted them; re-read a file before relying on or editing it."
+    ) in text
+    assert (
+        "Files in your earlier private runtime, such as a review scope file or scratch files, no longer exist; "
+        "re-run git or re-read files yourself."
+    ) in text
+    assert "`files_changed` lists only the files you change or create in this turn" in text
+    for field in ("summary", "completeness", "important_facts", "next_steps", "files_changed", "warnings",
+                  "refused", "file_diffs"):
+        assert f"`{field}`" in text, field
+
+
+def test_a_read_only_follow_up_may_change_nothing_and_has_no_writable_roots() -> None:
+    text = _follow_up(ToolName.REVIEW, integrations={})
+
+    assert "  - fetchaller: no\n  - ghidra: no" in text
+    assert "- Code changes allowed: no" in text
+    assert "- Writable roots:\n(none)" in text
+    assert "Relevant files from Claude for this turn:\n(none)" in text
+    assert "Extra context from Claude:\n(none)" in text

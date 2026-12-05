@@ -716,6 +716,84 @@ def _slow_probes_scenario(world: _World) -> dict:
     return record
 
 
+_SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+
+def _store_hashes(store: Path) -> dict[str, str]:
+    import hashlib
+
+    return {
+        str(path.relative_to(store)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(store.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _finished_parent(world: _World, server: DobbyServer, repo: Path) -> str:
+    """A plan run started and waited for on ``server``; its task id."""
+    arguments = {"prompt": "first", "repo_root": str(repo), "provider": "codex", "model": MODELS["codex"]}
+    parent = server.result(server.call("start_run", {"tool": "plan", **arguments}))["task_id"]
+    done = server.result(
+        server.call("wait_run", {"repo_root": str(repo), "task_id": parent, "timeout_seconds": 60}), timeout=90
+    )
+    state = worker_state(repo / ".dobby" / "runs" / parent)
+    if state is not None:
+        world.groups.append(state["pgid"])
+    assert (done["state"], done["result"]["status"]) == ("finished", "success"), done
+    return parent
+
+
+def _continue_across_servers_scenario(world: _World) -> dict:
+    """A run finished on one server, continued on the next one over the same runtime base."""
+    repo = init_repo(world.root / "repo")
+    env = {"FAKE_SILENCE": "0", "FAKE_SESSION_ID": _SESSION}
+    first = world.server(env=env)
+    parent = _finished_parent(world, first, repo)
+    store = first.runtime_base / ".sessions" / parent
+    first.close_stdin()
+    record: dict = {"first_exit": first.wait_exit(timeout=10), "store_after_first": _store_hashes(store)}
+    second = world.server(env=env)
+    handle = second.result(
+        second.call("continue_run", {"repo_root": str(repo), "task_id": parent, "prompt": "again"})
+    )
+    record["handle"] = handle
+    record["done"] = second.result(
+        second.call("wait_run", {"repo_root": str(repo), "task_id": handle["task_id"], "timeout_seconds": 60}),
+        timeout=90,
+    )
+    state = worker_state(repo / ".dobby" / "runs" / handle["task_id"])
+    if state is not None:
+        world.groups.append(state["pgid"])
+    record.update(
+        parent=parent,
+        state=state,
+        store_after_second=_store_hashes(store),
+        runtime_left=os.path.lexists(second.runtime_base / handle["task_id"]),
+    )
+    second.close_stdin()
+    record["second_exit"] = second.wait_exit(timeout=10)
+    return record
+
+
+def _sigterm_during_follow_up_scenario(world: _World) -> dict:
+    repo = init_repo(world.root / "repo")
+    server = world.server(env={"FAKE_SILENCE": "0", "FAKE_FORK_SILENCE": "60", "FAKE_SESSION_ID": _SESSION})
+    parent = _finished_parent(world, server, repo)
+    store = server.runtime_base / ".sessions" / parent
+    kept = _store_hashes(store)
+    follow_up = server.result(
+        server.call("continue_run", {"repo_root": str(repo), "task_id": parent, "prompt": "again"})
+    )["task_id"]
+    run_dir = repo / ".dobby" / "runs" / follow_up
+    state = wait_for(lambda: worker_state(run_dir), 30)
+    world.groups.append(state["pgid"])
+    os.kill(server.process.pid, signal.SIGTERM)
+    exit_code = server.wait_exit(timeout=shutdown.WATCHDOG_SECONDS + 3)
+    record = _observe_cleanup(server, run_dir, state)
+    record.update(exit_code=exit_code, state=state, kept=kept, store_after=_store_hashes(store), parent=parent)
+    return record
+
+
 _PROVIDERS_HERE = ("codex", "gemini") if sys.platform == "darwin" else ("codex",)
 _SIGNAL_SCENARIOS = [(sig, provider, mode, False) for sig in SIGNALS for provider in ("codex", "gemini") for mode in ("direct", "background")]
 _EOF_SCENARIOS = [("stdin-eof", provider, mode, False) for provider in ("codex", "gemini") for mode in ("direct", "background")]
@@ -741,6 +819,8 @@ def _scenarios() -> dict:
         )
     scenarios[("wait-run-cancel-run",)] = _wait_run_then_cancel_run_scenario
     scenarios[("slow-probes",)] = _slow_probes_scenario
+    scenarios[("continue-across-servers",)] = _continue_across_servers_scenario
+    scenarios[("sigterm-during-follow-up",)] = _sigterm_during_follow_up_scenario
     return scenarios
 
 
@@ -872,6 +952,33 @@ def test_a_sigkilled_servers_orphan_is_swept_by_the_next_server(outcomes: dict, 
     _assert_stopped_cleanly(record, ownership.INTERRUPTED_SUMMARY)
     assert record["second_serving"] is True
     assert record["exit_code"] == 0
+
+
+def test_a_run_finished_on_one_server_is_continued_by_the_next(outcomes: dict) -> None:
+    record = _outcome(outcomes, "continue-across-servers")
+    parent, handle, done = record["parent"], record["handle"], record["done"]
+
+    assert record["first_exit"] == 0 and record["second_exit"] == 0
+    # The first server's shutdown left the kept session alone, and the second
+    # server's startup sweep kept it: it has not expired.
+    assert record["store_after_first"] and record["store_after_second"] == record["store_after_first"]
+    assert handle["parent_task_id"] == parent and handle["task_id"] != parent
+    assert (done["state"], done["result"]["status"], done["result"]["parent_task_id"]) == (
+        "finished", "success", parent,
+    )
+    assert record["state"]["argv"][-3:] == ["fork", _SESSION, "-"]
+    assert record["state"]["fork_rollouts"]
+    assert record["runtime_left"] is False
+
+
+def test_a_follow_up_stopped_by_sigterm_is_cancelled_and_leaves_its_parents_session(outcomes: dict) -> None:
+    record = _outcome(outcomes, "sigterm-during-follow-up")
+
+    assert record["exit_code"] == 143
+    assert record["state"]["fork_id"] == _SESSION
+    _assert_stopped_cleanly(record, "Dobby server stopped (SIGTERM)")
+    assert record["result"]["parent_task_id"] == record["parent"]
+    assert record["kept"] and record["store_after"] == record["kept"]
 
 
 def test_slow_catalog_probes_never_delay_the_exit(outcomes: dict) -> None:

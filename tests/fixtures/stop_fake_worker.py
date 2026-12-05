@@ -11,10 +11,20 @@ seconds before answering.
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
 The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
 used and ``FAKE_GEMINI_REMAINING`` of Gemini's left.
+
+continue_run: ``FAKE_SESSION_ID`` makes a Codex run report that thread id and
+write its rollout under ``$CODEX_HOME/sessions``, as Codex does. A run whose
+argv ends ``fork <id> -`` exits 1 with Codex's "Session not found" unless that
+rollout is in its ``CODEX_HOME``, and otherwise reports and writes a new
+thread of its own. ``FAKE_FORK_SILENCE`` replaces ``FAKE_SILENCE`` for a fork,
+``FAKE_WRITES`` (a JSON object of path to text) writes files relative to the
+worker's working directory, and ``FAKE_EXIT_CODE`` ends the run with that
+status and no answer.
 """
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -22,6 +32,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 NAME = sys.argv[1]
 ARGS = sys.argv[2:]
@@ -123,6 +134,47 @@ def log(message: str) -> None:
         handle.write(f"{time.time():.3f} {message}\n")
 
 
+# ---- continue_run: FAKE_SESSION_ID and `codex exec fork` ----
+FORK_ID = ARGS[-2] if NAME == "codex" and len(ARGS) >= 3 and ARGS[-3] == "fork" else None
+CODEX_HOME_DIR = os.environ.get("CODEX_HOME", "")
+THREAD_ID = "fake-thread"
+
+
+def _rollouts(thread_id: str) -> list[str]:
+    pattern = os.path.join(CODEX_HOME_DIR, "sessions", "**", f"rollout-*-{thread_id}.jsonl")
+    return sorted(glob.glob(pattern, recursive=True))
+
+
+def _write_rollout(thread_id: str) -> None:
+    day = os.path.join(CODEX_HOME_DIR, "sessions", "2026", "12", "05")
+    os.makedirs(day, exist_ok=True)
+    with open(os.path.join(day, f"rollout-2026-12-05T00-00-00-{thread_id}.jsonl"), "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "session_meta", "payload": {"id": thread_id, "forked_from": FORK_ID}}) + "\n")
+    with open(os.path.join(CODEX_HOME_DIR, "session_index.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"id": thread_id}) + "\n")
+
+
+if NAME == "codex":
+    log("argv " + json.dumps(ARGS))
+    if FORK_ID is not None and not _rollouts(FORK_ID):
+        print(f"Error: Session not found: {FORK_ID}", file=sys.stderr)
+        sys.exit(1)
+    if FORK_ID is not None:
+        THREAD_ID = str(uuid.uuid4())
+    elif os.environ.get("FAKE_SESSION_ID"):
+        THREAD_ID = os.environ["FAKE_SESSION_ID"]
+    if THREAD_ID != "fake-thread":
+        _write_rollout(THREAD_ID)
+SILENCE = os.environ.get("FAKE_FORK_SILENCE") if FORK_ID is not None else None
+CONTINUE_STATE = {
+    "thread_id": THREAD_ID,
+    "fork_id": FORK_ID,
+    "fork_rollouts": _rollouts(FORK_ID) if FORK_ID is not None else [],
+    "cwd": os.getcwd(),
+}
+# ---- end of the continue_run block ----
+
+
 IGNORE_TERM = os.environ.get("FAKE_IGNORE_TERM") == "1"
 if IGNORE_TERM:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -150,6 +202,7 @@ state = {
     "home": os.environ.get("HOME"),
     "run_id": os.environ.get("DOBBY_RUN_ID"),
     "prompt_bytes": len(prompt),
+    **CONTINUE_STATE,
 }
 temporary = os.path.join(RUN_DIR, ".fake-worker.json.tmp")
 with open(temporary, "w", encoding="utf-8") as handle:
@@ -168,10 +221,17 @@ if NAME == "agy":
     emit({"event": "step_update", "step_update": {"step_index": 0, "step_type": "agent_response",
                                                    "text_delta": "Looking at the repo."}})
 else:
-    emit({"type": "thread.started", "thread_id": "fake-thread"})
+    emit({"type": "thread.started", "thread_id": THREAD_ID})
     emit({"type": "turn.started"})
 
-time.sleep(float(os.environ.get("FAKE_SILENCE", "60")))
+time.sleep(float(SILENCE or os.environ.get("FAKE_SILENCE", "60")))
+for _path, _text in json.loads(os.environ.get("FAKE_WRITES", "{}")).items():
+    with open(_path, "w", encoding="utf-8") as _handle:
+        _handle.write(_text)
+if os.environ.get("FAKE_EXIT_CODE"):
+    log(f"exit {os.environ['FAKE_EXIT_CODE']}")
+    grandchild.terminate()
+    sys.exit(int(os.environ["FAKE_EXIT_CODE"]))
 if NAME == "agy":
     emit({"event": "result", "result": {"status": "SUCCESS", "structured_output": RESULT}})
 else:

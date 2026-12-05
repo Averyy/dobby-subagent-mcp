@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
+import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -192,6 +193,24 @@ DEFAULT_WAIT_RUN_TIMEOUT_SECONDS = 540
 # caps them server-side, so the clamp, the tool prose, and the README must
 # agree.
 MAX_WAIT_RUN_TIMEOUT_SECONDS = 100_000
+# How long a finished Codex run's session is kept for continue_run, from the
+# moment the run ended. The continue_run description, the server instructions
+# and the README interpolate it rather than restate it.
+RETAINED_SESSION_TTL_SECONDS = 86_400
+# ``<private runtime base>/.sessions/<task id>/``: where a run's session data
+# is kept. A name no task id can take (``private_runtime_root`` refuses it), so
+# the runtime sweep never mistakes the directory for a runtime.
+RETAINED_SESSIONS_DIRNAME = ".sessions"
+# A store larger than this is not kept: real rollouts are a few MB.
+RETAINED_SESSION_MAX_BYTES = 512 * 1024 * 1024
+# A Codex thread id as `thread.started` reports it: a lowercase UUID.
+# `codex exec fork` also takes a thread name, so only this shape is ever passed.
+SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+PARENT_TASK_ID_DESCRIPTION = "For a continue_run follow-up, the task_id of the run it continued; null otherwise."
+CONTINUABLE_UNTIL_DESCRIPTION = (
+    "Until when (ISO 8601 UTC) continue_run can continue this finished run; null when it cannot (still running, "
+    "never kept, expired, or not eligible)."
+)
 
 
 class InvocationRequest(BaseModel):
@@ -395,6 +414,7 @@ class ToolResponse(BaseModel):
     reverse_engineer_details: ReverseEngineerDetails | None = Field(
         default=None, description="reverse_engineer only: whether and how Ghidra was used."
     )
+    parent_task_id: str | None = Field(default=None, description=PARENT_TASK_ID_DESCRIPTION)
 
 
 class AsyncRunHandle(BaseModel):
@@ -407,6 +427,7 @@ class AsyncRunHandle(BaseModel):
     provider: Provider
     model: str
     reasoning_effort: str
+    parent_task_id: str | None = Field(default=None, description=PARENT_TASK_ID_DESCRIPTION)
 
 
 class RunLookupResponse(BaseModel):
@@ -431,6 +452,8 @@ class RunLookupResponse(BaseModel):
         default_factory=list,
         description="wait_run only: runs still unfinished; pass them back as task_ids until this is empty.",
     )
+    parent_task_id: str | None = Field(default=None, description=PARENT_TASK_ID_DESCRIPTION)
+    continuable_until: str | None = Field(default=None, description=CONTINUABLE_UNTIL_DESCRIPTION)
 
 
 class RunSummary(BaseModel):
@@ -443,6 +466,8 @@ class RunSummary(BaseModel):
     status: RunStatus | None = None
     result_state: ResultArtifactState | None = None
     stop_reason: StopReason | None = None
+    parent_task_id: str | None = Field(default=None, description=PARENT_TASK_ID_DESCRIPTION)
+    continuable_until: str | None = Field(default=None, description=CONTINUABLE_UNTIL_DESCRIPTION)
 
 
 class RunListResponse(BaseModel):
@@ -528,6 +553,24 @@ class RunArtifacts(BaseModel):
         }
 
 
+class FollowUp(BaseModel):
+    """What a continue_run follow-up continues: the finished run and its Codex session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parent_task_id: str = Field(..., min_length=1)
+    session_id: str
+
+    @field_validator("session_id")
+    @classmethod
+    def require_uuid(cls, value: str) -> str:
+        # `codex exec fork` also resolves a thread name, so anything but a
+        # Codex thread id could pick another session.
+        if not SESSION_ID_PATTERN.fullmatch(value):
+            raise ValueError("session_id must be a lowercase Codex thread id")
+        return value
+
+
 class ResolvedInvocation(BaseModel):
     tool: ToolName
     request: InvocationRequest
@@ -546,6 +589,12 @@ class ResolvedInvocation(BaseModel):
     # Found before the run started, such as a usage limit running low; every
     # response the run persists carries them.
     launch_warnings: list[str] = Field(default_factory=list)
+    # Set for a continue_run follow-up: the run it continues and that run's session.
+    follow_up: FollowUp | None = None
+
+    @property
+    def parent_task_id(self) -> str | None:
+        return self.follow_up.parent_task_id if self.follow_up is not None else None
 
 
 class RepoSnapshot(BaseModel):

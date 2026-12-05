@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- `continue_run(repo_root, task_id, prompt)` continues a finished Codex run with a follow-up prompt, in the worker's own earlier session (`codex exec fork`), so it keeps the task, findings and context it had instead of starting cold. It starts a new background run and returns its `AsyncRunHandle` at once. The follow-up keeps the continued run's tool, provider, model, extra roots, review lens and MCP servers; its sandbox, protected paths and MCP servers are worked out again for the repository as it is now, and a mutating follow-up's `files_changed` lists only its own changes. `reasoning_effort` defaults to the continued run's and `timeout_seconds` to the tool's default. Gemini runs, cancelled runs, multi-agent reviews, `danger=true` runs and runs that ended in `sandbox_violation` cannot be continued, and the refusal says why.
+- To make that possible, Dobby now keeps a finished Codex run's session data, its `sessions/` rollouts and `session_index.jsonl` and nothing else, for 24 hours in a private store, `<runtime base>/.sessions/<task-id>/`, mode 0700, outside the repository and system temp. Credentials, config and Codex's state databases are never kept: the rest of the run's private runtime is removed as before. Expired stores are swept on startup, after every run that keeps one and on every `continue_run`. Any server can continue a kept run, any number of times.
+- `ToolResponse` and `AsyncRunHandle` gain `parent_task_id`, the run a follow-up continued, and `RunLookupResponse` and `list_runs` entries gain `parent_task_id` and `continuable_until`, until when a finished run can be continued (null when it cannot). `request.json` records `parent_task_id`. Each defaults to null.
+
 ## 0.2.2 - 2026-12-05
 
 - Dobby reads each provider's remaining usage, the 5-hour and weekly limits, from `codex app-server` (ChatGPT sign-in) and `agy usage --json`, and `list_models` reports it as `usage`. A worker call or `start_run` on a provider whose limit is used up is refused before any worker starts, saying when the limit resets; one with under 10% left runs with a warning. A reading that fails never blocks a run.
