@@ -142,6 +142,6 @@ the baseline with `uv run python scripts/mutation_test.py sweep
   and `json.loads` equality ignores key order. The flag stays so that
   reordering the literal does not change the canonical form.
 
-As of the 2026-12-04 sweep every recorded survivor is one of the equivalents
-above: 16 `frozen=True` flips plus the four proofs, 1,505 of 1,525 mutants
+As of the 2026-12-05 sweep every recorded survivor is one of the equivalents
+above: 18 `frozen=True` flips plus the four proofs, 1,643 of 1,665 mutants
 killed (98.7%). Any other survivor is a test gap.
