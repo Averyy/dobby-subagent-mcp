@@ -113,6 +113,28 @@ ImportantContextParam = Annotated[
     ),
 ]
 
+# Exactly ``str`` for the same reason as ImportantContextParam: the SDK's
+# pre-parse would turn base="1234567", an all-digit short commit id, into an
+# int and base="null" into no argument. Published as a nullable string;
+# ``_request_from_params`` maps the "" default back to None.
+BaseParam = Annotated[
+    str,
+    BeforeValidator(_restore_json_pre_parsed_text),
+    WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+    Field(
+        json_schema_extra={"default": None},
+        description=(
+            "Review only what changed. A git revision in this repository, such as `origin/main`, a branch, a tag "
+            "or a commit; Dobby resolves it locally and never fetches. The review covers every change from the "
+            "merge base of `base` and HEAD to the working tree: commits, staged, unstaged and untracked files. "
+            "Pass `HEAD` to review uncommitted changes only. With `files`, only changes under those paths, which "
+            "must be inside repo_root. Dobby lists the changed files and computes a bounded diff itself and gives "
+            "them to every reviewer; review_details.scope reports what was covered and which patches were left "
+            "out. Only for `review`, or `start_run` with tool `review`; omit it to review the whole repository."
+        ),
+    ),
+]
+
 # Every one of these keeps its plain annotation inside Annotated, so the SDK's
 # JSON pre-parse treats it exactly as before; only the published schema gains
 # a description.
@@ -366,6 +388,7 @@ def _request_from_params(
     reasoning_effort: str | None = None,
     agents: list[ReviewAgent] | None = None,
     danger: bool = DEFAULT_DANGER,
+    base: BaseParam = "",
 ) -> InvocationRequest:
     chosen_provider, chosen_model, chosen_effort = catalogs.choose(
         provider, model, reasoning_effort, default_effort=default_reasoning_effort(tool)
@@ -384,6 +407,8 @@ def _request_from_params(
         reasoning_effort=chosen_effort if reasoning_effort else None,
         agents=agents or [],
         danger=danger,
+        # "" is the parameter's stand-in for omitted (see BaseParam).
+        base=base or None,
     )
 
 
@@ -551,7 +576,15 @@ def _build_server(
             "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
             f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
             "Every worker response's cost reports the tokens the run used and the share of each usage window it "
-            "took, in whole percents."
+            "took, in whole percents. "
+            "Pass base to review (a git ref such as origin/main, or HEAD for uncommitted changes only) to review "
+            "only what changed; every reviewer gets the changed files and a bounded diff from Dobby. "
+            # Read-only tools only: two mutating runs in one worktree would
+            # each report the other's edits as their own.
+            "For a second opinion, start_run the same plan, research, brainstorm or review task once per "
+            "provider, each with a model from its own catalog, then wait_run(task_ids=[both task_ids]) until "
+            "pending_task_ids is empty and compare the two results; it spends both providers' usage, and gemini "
+            "runs only on macOS."
         )
         + options,
     )
@@ -755,7 +788,9 @@ def _build_server(
             "manifest_validated proves the evidence is intact and coverage_complete proves every selected lens "
             f"completed. Defaults to {DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.REVIEW]} seconds, "
             f"or {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds for multi-agent review, "
-            "when timeout_seconds is omitted."
+            "when timeout_seconds is omitted. Pass base (a git ref such as origin/main, or HEAD for uncommitted "
+            "changes only) to review only what changed: Dobby lists the changed files and computes a bounded diff "
+            "itself, and every reviewer reads them first."
         ),
     )
     @_report_input_errors
@@ -770,6 +805,7 @@ def _build_server(
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
         agents: ReviewAgentsParam = None,
+        base: BaseParam = "",
         ctx: Context | None = None,
     ) -> ToolResponse:
         # Same default as start_run: a multi-agent fan-out through the same
@@ -788,6 +824,7 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
             agents=agents,
+            base=base,
         )
         return await runner.run(ToolName.REVIEW, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -839,7 +876,10 @@ def _build_server(
             "start_run calls may run in parallel. Then use wait_run(task_id=...) for one run or "
             "wait_run(task_ids=[...]) to be woken by whichever finishes first, get_run or list_runs for a "
             "non-blocking peek, and cancel_run to stop it. An omitted timeout_seconds means the tool's own "
-            f"default. Multi-agent review defaults to {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds."
+            f"default. Multi-agent review defaults to {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds. "
+            "For a second opinion from the other provider, start the same plan, research, brainstorm or review "
+            "task once with each provider and pass both task_ids to wait_run. With tool review, base reviews only "
+            "what changed from a git ref such as origin/main, or uncommitted changes with HEAD."
         ),
     )
     @_report_input_errors
@@ -856,6 +896,7 @@ def _build_server(
         reasoning_effort: ReasoningEffortParam = None,
         agents: ReviewAgentsParam = None,
         danger: DangerParam = DEFAULT_DANGER,
+        base: BaseParam = "",
         ctx: Context | None = None,
     ) -> AsyncRunHandle:
         effective_timeout_seconds = _effective_start_run_timeout(
@@ -876,6 +917,7 @@ def _build_server(
             reasoning_effort=reasoning_effort,
             agents=agents,
             danger=danger,
+            base=base,
         )
         spec = runner.prepare(tool, request, warnings=usage_warnings)
         return background_runs.start(spec)

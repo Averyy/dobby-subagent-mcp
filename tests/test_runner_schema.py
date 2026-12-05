@@ -7387,3 +7387,305 @@ def test_rerun_lens_next_steps_is_empty_without_a_failed_lens_or_manifest() -> N
     assert _rerun_lens_next_steps(all_ok) == []
     assert _rerun_lens_next_steps(ReviewDetails()) == []
     assert _rerun_lens_next_steps(None) == []
+
+
+def test_rerun_lens_next_steps_keep_the_base_of_a_review_with_base() -> None:
+    from dobby_subagent_mcp.models import ReviewScope
+
+    statuses = {
+        ReviewAgent.CORRECTNESS: ReviewAgentExecutionStatus.COMPLETED,
+        ReviewAgent.REGRESSION: ReviewAgentExecutionStatus.FAILED,
+    }
+    scope = ReviewScope(base="main", base_commit="a" * 40, merge_base="a" * 40, head_commit="a" * 40)
+    scoped = _manifest_details(statuses).model_copy(update={"scope": scope})
+
+    assert _rerun_lens_next_steps(scoped) == [
+        'The `regression` lens returned no usable result. Re-run it on its own with `review` and '
+        '`agents=["regression"]`, with the same `base`; a single-lens review runs directly, without multi-agent '
+        "orchestration."
+    ]
+    assert "base" not in _rerun_lens_next_steps(_manifest_details(statuses))[0]
+
+
+# ------------------------------------------------------------ review with base
+
+
+def _scope_runner() -> DobbyRunner:
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    return DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+
+def _scope_git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True, capture_output=True,
+        text=True,
+    ).stdout
+
+
+@pytest.fixture
+def scope_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A committed repository with one modified and one untracked file, under an isolated git config."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _scope_git(repo, "init", "-q")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    _scope_git(repo, "add", "a.txt")
+    _scope_git(repo, "commit", "-qm", "a")
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    (repo / "b.txt").write_text("new\n", encoding="utf-8")
+    return repo.resolve()
+
+
+@pytest.fixture
+def in_process_scope(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The scope helper, run in this process: the mutation sweep sees what it executes."""
+    from dobby_subagent_mcp.review_scope import collect_review_scope
+
+    calls: list = []
+
+    async def capture(repo_root: Path, scope, deadline: float):  # type: ignore[no-untyped-def]
+        calls.append((repo_root, scope, deadline))
+        return collect_review_scope(repo_root, scope.merge_base, scope.paths)
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.capture_review_scope_with_deadline", capture)
+    return calls
+
+
+def _fake_codex_review(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """A Codex worker that answers a review, and what it saw when it started."""
+    seen: dict = {"launched": 0}
+
+    class FakeProcess(StreamingFake):
+        returncode = 0
+
+        async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+    async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
+        seen["launched"] += 1
+        Path(args[args.index("--output-last-message") + 1]).write_text(
+            json.dumps(
+                {"summary": "review complete", "completeness": "full", "important_facts": ["finding"],
+                 "next_steps": [], "files_changed": [], "warnings": [], "refused": False, "file_diffs": []}
+            ),
+            encoding="utf-8",
+        )
+        return FakeProcess()
+
+    async def fake_execute(*args, **kwargs):  # type: ignore[no-untyped-def]
+        prompt = args[1].decode("utf-8")
+        marker = "at the JSON-quoted path "
+        if marker in prompt:
+            quoted = prompt[prompt.index(marker) + len(marker):].split(" ", 1)[0]
+            scope_file = Path(json.loads(quoted))
+            seen["scope_file"] = scope_file
+            seen["scope_mode"] = scope_file.stat().st_mode & 0o777
+            seen["scope_dir_mode"] = scope_file.parent.stat().st_mode & 0o777
+            seen["scope_bytes"] = scope_file.read_bytes()
+        args[2].write_text("", encoding="utf-8")
+        args[3].write_text("", encoding="utf-8")
+        return (0, False, False)
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    return seen
+
+
+def test_base_is_refused_for_every_tool_but_review(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+
+    for tool in ToolName:
+        if tool == ToolName.REVIEW:
+            continue
+        with pytest.raises(InvocationValidationError, match="base is only supported when tool=review"):
+            _scope_runner()._resolve(tool, _request(repo_root=str(tmp_path), base="HEAD"))
+    assert not (tmp_path / ".dobby").exists()
+
+
+def test_a_review_with_base_resolves_its_commits_and_records_them(scope_repo: Path) -> None:
+    runner = _scope_runner()
+    head = _scope_git(scope_repo, "rev-parse", "HEAD").strip()
+
+    spec = runner._resolve(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD", files=["a.txt"]))
+    runner._persist_request(spec)
+
+    assert spec.review_scope is not None
+    assert (spec.review_scope.base, spec.review_scope.merge_base, spec.review_scope.paths) == ("HEAD", head, ["a.txt"])
+    payload = json.loads(spec.artifacts.request_json.read_text(encoding="utf-8"))
+    assert payload["request"]["base"] == "HEAD"
+    assert payload["resolved"]["review_scope"] == {
+        "base": "HEAD",
+        "base_commit": head,
+        "merge_base": head,
+        "head_commit": head,
+        "paths": ["a.txt"],
+        "changed_files": None,
+        "untracked_files": None,
+        "diff_bytes": None,
+        "omitted_patches": [],
+    }
+
+
+def test_a_review_without_base_has_no_scope(scope_repo: Path) -> None:
+    runner = _scope_runner()
+
+    spec = runner._resolve(ToolName.REVIEW, _request(repo_root=str(scope_repo)))
+    runner._persist_request(spec)
+
+    assert spec.review_scope is None
+    payload = json.loads(spec.artifacts.request_json.read_text(encoding="utf-8"))
+    assert payload["request"]["base"] is None
+    assert payload["resolved"]["review_scope"] is None
+
+
+def test_a_base_that_names_no_commit_leaves_no_run_directory(scope_repo: Path) -> None:
+    with pytest.raises(InvocationValidationError, match="base `nope` does not name a commit"):
+        _scope_runner()._resolve(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="nope"))
+    assert not (scope_repo / ".dobby").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_review_with_base_gives_the_worker_a_private_scope_file(
+    scope_repo: Path, monkeypatch: pytest.MonkeyPatch, in_process_scope: list
+) -> None:
+    seen = _fake_codex_review(monkeypatch)
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD"))
+
+    assert result.status == RunStatus.SUCCESS
+    assert len(in_process_scope) == 1
+    record = Path(result.artifact_paths["run_dir"]) / "review-scope.txt"
+    assert "review_scope" not in json.dumps(result.artifact_paths)
+    # The worker read the private copy, owner-only, identical to the run's record.
+    assert seen["scope_mode"] == 0o600 and seen["scope_dir_mode"] == 0o700
+    assert seen["scope_bytes"] == record.read_bytes()
+    assert seen["scope_file"].parent.name == "review-scope"
+    assert not seen["scope_file"].exists()
+    assert scope_repo not in seen["scope_file"].parents
+    digest = hashlib.sha256(record.read_bytes()).hexdigest()
+    prompt = Path(result.artifact_paths["prompt_txt"]).read_text(encoding="utf-8")
+    assert f'"{seen["scope_file"]}" (SHA-256 {digest})' in prompt
+    # The diff is in the file, never the prompt.
+    assert "+two" in record.read_text(encoding="utf-8")
+    assert "+two" not in prompt
+    scope = result.review_details.scope
+    assert (scope.changed_files, scope.untracked_files, scope.omitted_patches) == (2, 1, [])
+    assert scope.diff_bytes == len(record.read_text(encoding="utf-8").split("Diff:\n", 1)[1].encode())
+    assert not any("left out the patches" in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_patch_left_out_of_the_diff_is_a_warning(
+    scope_repo: Path, monkeypatch: pytest.MonkeyPatch, in_process_scope: list
+) -> None:
+    # Over the 32 KiB limit for one file's patch.
+    (scope_repo / "a.txt").write_text("changed line\n" * 3000, encoding="utf-8")
+    _fake_codex_review(monkeypatch)
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD"))
+
+    assert result.status == RunStatus.SUCCESS
+    assert result.review_details.scope.omitted_patches == ["a.txt"]
+    assert result.review_details.scope.diff_bytes == 0
+    assert [warning for warning in result.warnings if "left out the patches" in warning] == [
+        "The review's diff left out the patches of 1 changed files to stay within Dobby's limits (128 KiB in all, "
+        "32 KiB per file); the reviewer was told to read them directly: a.txt"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_nothing_to_review_launches_no_worker(
+    scope_repo: Path, monkeypatch: pytest.MonkeyPatch, in_process_scope: list
+) -> None:
+    seen = _fake_codex_review(monkeypatch)
+    _scope_git(scope_repo, "checkout", "-q", "--", "a.txt")
+    (scope_repo / "b.txt").unlink()
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD"))
+
+    assert seen["launched"] == 0
+    assert (result.status, result.stop_reason, result.completeness) == (
+        RunStatus.ERROR, StopReason.ERROR, Completeness.BLOCKED,
+    )
+    assert result.summary.startswith("Nothing to review: no changes from ")
+    assert result.exit_code is None and result.raw_output_available is False
+    assert result.sandbox_violations == []
+    # What the run resolved, before it found nothing.
+    assert result.review_details.scope.changed_files is None
+    assert not (Path(result.artifact_paths["run_dir"]) / "review-scope.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_scope_capture_past_the_deadline_is_a_timeout(scope_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _fake_codex_review(monkeypatch)
+
+    async def too_slow(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.capture_review_scope_with_deadline", too_slow)
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD"))
+
+    assert seen["launched"] == 0
+    assert (result.status, result.stop_reason) == (RunStatus.ERROR, StopReason.TIMEOUT)
+
+
+@pytest.mark.asyncio
+async def test_a_scope_git_could_not_compute_is_an_error(scope_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _fake_codex_review(monkeypatch)
+
+    async def failing(repo_root: Path, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise RunnerError(f"Could not compute the review scope in {repo_root}: git exited with status 128")
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.capture_review_scope_with_deadline", failing)
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD"))
+
+    assert seen["launched"] == 0
+    assert (result.status, result.stop_reason) == (RunStatus.ERROR, StopReason.ERROR)
+    assert result.summary == f"Could not compute the review scope in {scope_repo}: git exited with status 128"
+
+
+@pytest.mark.asyncio
+async def test_a_review_without_base_never_computes_a_scope(
+    scope_repo: Path, monkeypatch: pytest.MonkeyPatch, in_process_scope: list
+) -> None:
+    seen = _fake_codex_review(monkeypatch)
+
+    result = await _scope_runner().run(ToolName.REVIEW, _request(repo_root=str(scope_repo)))
+
+    assert result.status == RunStatus.SUCCESS
+    assert seen["launched"] == 1
+    assert in_process_scope == []
+    assert "scope_file" not in seen
+    assert result.review_details.scope is None
+    assert not (Path(result.artifact_paths["run_dir"]) / "review-scope.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_multi_agent_review_with_base_reports_its_scope(
+    scope_repo: Path, monkeypatch: pytest.MonkeyPatch, in_process_scope: list
+) -> None:
+    _fake_codex_review(monkeypatch)
+    agents = [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
+    monkeypatch.setattr(
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
+        lambda *_args, **_kwargs: _rollout_evidence(agents, statuses={ReviewAgent.REGRESSION: "failed"}),
+    )
+
+    result = await _scope_runner().run(
+        ToolName.REVIEW, _request(repo_root=str(scope_repo), base="HEAD", agents=agents, timeout_seconds=1200)
+    )
+
+    assert result.review_details.orchestration_protocol == ReviewOrchestrationProtocol.MULTI_AGENT_V2
+    assert result.review_details.scope is not None
+    assert result.review_details.scope.changed_files == 2
+    assert any("with the same `base`" in step for step in result.next_steps)
+    prompt = Path(result.artifact_paths["prompt_txt"]).read_text(encoding="utf-8")
+    assert prompt.count('"scope_sha256":"') == 2

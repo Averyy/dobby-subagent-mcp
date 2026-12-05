@@ -576,6 +576,83 @@ def test_the_parent_may_interrupt_a_lens_and_use_its_own_tools(tmp_path: Path) -
     assert diagnostics.all_completed is True
 
 
+# ---------------------------------------------- a review with base
+
+
+def _scoped_assignments() -> dict:
+    from dobby_subagent_mcp.models import ReviewScope
+    from dobby_subagent_mcp.prompts import PromptLoader, ReviewScopeDelivery
+
+    prompts_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets" / "prompts"
+    scope = ReviewScope(base="main", base_commit="b" * 40, merge_base="d" * 40, head_commit="e" * 40)
+    return PromptLoader(prompts_root).review_subagent_assignments(
+        request=InvocationRequest(
+            repo_root="/repo", provider="codex", model="m", prompt="Inspect the change", agents=AGENTS, base="main"
+        ),
+        repo_root=Path("/repo"),
+        sandbox_roots=[Path("/repo")],
+        advisory_read_only_roots=[],
+        fetchaller_available=False,
+        ghidra_available=False,
+        review_scope=ReviewScopeDelivery(scope, Path("/cache/task/review-scope/scope.txt"), "c" * 64),
+    )
+
+
+def test_a_review_with_base_validates_and_a_substituted_scope_fails_only_its_lens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import test_runner_schema
+    from dobby_subagent_mcp.backends.codex.rollouts import _review_rollout_evidence as review_rollout_evidence
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
+
+    assignments = _scoped_assignments()
+    messages = {name: assignment.message for name, assignment in assignments.items()}
+    # Each child attests the scoped assignment it was given.
+    monkeypatch.setattr(
+        test_runner_schema,
+        "_fixture_assignment_digest",
+        lambda agent: assignments[f"dobby_review_{agent.value}"].digest,
+    )
+    codex_home = tmp_path / "codex-home"
+    _write_review_rollouts(codex_home, BOTH_FULL)
+
+    verified = _review_execution_diagnostics(AGENTS, review_rollout_evidence(codex_home, AGENTS, messages))
+    assert verified.manifest_validated is True
+    assert verified.all_completed is True
+
+    # A parent that relays, in plain text, the assignment with another scope file's hash.
+    root_rollout = codex_home / "sessions" / "2026" / "08" / "12" / "root.jsonl"
+    items = [json.loads(line) for line in root_rollout.read_text(encoding="utf-8").splitlines()]
+    for item in items:
+        payload = item.get("payload", {})
+        if payload.get("name") != "spawn_agent":
+            continue
+        arguments = json.loads(payload["arguments"])
+        if arguments["task_name"] != "dobby_review_correctness":
+            continue
+        lines = messages["dobby_review_correctness"].splitlines()
+        canonical = json.loads(lines[2].split(": ", 1)[1])
+        canonical["review_scope"]["scope_sha256"] = "f" * 64
+        lines[2] = "Canonical assignment JSON: " + json.dumps(canonical, separators=(",", ":"), sort_keys=True)
+        arguments["message"] = "\n".join(lines)
+        payload["arguments"] = json.dumps(arguments)
+        payload["encrypted_function_args"] = []
+    root_rollout.write_text("\n".join(json.dumps(item) for item in items) + "\n", encoding="utf-8")
+
+    evidence = review_rollout_evidence(codex_home, AGENTS, messages)
+    substituted = _review_execution_diagnostics(AGENTS, evidence)
+
+    assert evidence.agents[0].spawn_contract_issues == (
+        "dobby_review_correctness spawn message did not match its canonical assignment",
+    )
+    assert _rollout_validation_issues(evidence.agents[0]).integrity != []
+    assert substituted.manifest_validated is False
+    assert [entry.status for entry in substituted.manifest.agents] == [
+        ReviewAgentExecutionStatus.FAILED,
+        ReviewAgentExecutionStatus.COMPLETED,
+    ]
+
+
 # ---------------------------------------------- reading a finished review run
 
 

@@ -73,6 +73,7 @@ def review_details_for_spec(
             requested_review_agents=requested,
             effective_review_agents=effective,
             execution_evidence=ReviewExecutionEvidence.DIRECT_PARENT if worker_result is not None else None,
+            scope=spec.review_scope,
         )
     return ReviewDetails(
         requested_review_agents=requested,
@@ -90,6 +91,7 @@ def review_details_for_spec(
         partial_agents=coverage.partial_count if coverage is not None else 0,
         blocked_agents=coverage.blocked_count if coverage is not None else 0,
         failed_agents=coverage.failed_count if coverage is not None else 0,
+        scope=spec.review_scope,
     )
 
 
@@ -106,12 +108,14 @@ def rerun_lens_next_steps(review_details: ReviewDetails | None) -> list[str]:
     the evidence actually verified.
     """
     manifest = review_details.execution_manifest if review_details is not None else None
-    if manifest is None:
+    if review_details is None or manifest is None:
         return []
     unusable = {ReviewAgentExecutionStatus.FAILED, ReviewAgentExecutionStatus.BLOCKED}
+    # A review with base re-runs over the same change only with the same base.
+    same_base = ", with the same `base`" if review_details.scope is not None else ""
     return [
         f"The `{agent.review_agent.value}` lens returned no usable result. Re-run it on its "
-        f'own with `review` and `agents=["{agent.review_agent.value}"]`; a single-lens '
+        f'own with `review` and `agents=["{agent.review_agent.value}"]`{same_base}; a single-lens '
         "review runs directly, without multi-agent orchestration."
         for agent in manifest.agents
         if agent.status in unusable

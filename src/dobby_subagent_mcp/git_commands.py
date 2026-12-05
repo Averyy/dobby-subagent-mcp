@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 
@@ -367,3 +368,18 @@ def _global_config_files() -> list[Path]:
         os.path.join(home, ".gitconfig") if home else "",
     ]
     return [Path(path) for path in files if os.path.isabs(path)]
+
+
+_COMMIT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def resolve_commit(repo: Path, rev: str, *, timeout: float = GIT_COMMAND_TIMEOUT_SECONDS) -> str | None:
+    """The full commit id ``rev`` names in ``repo``, or None; ``rev`` reaches git only after --end-of-options."""
+    completed = subprocess.run(
+        git_argv(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"),
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, check=False,
+    )
+    oid = completed.stdout.strip()
+    if completed.returncode != 0 or _COMMIT_ID_RE.fullmatch(oid) is None:
+        return None
+    return oid

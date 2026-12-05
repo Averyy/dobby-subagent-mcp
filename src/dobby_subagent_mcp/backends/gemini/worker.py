@@ -163,7 +163,7 @@ class GeminiWorker:
             )
             # The parent's own answer is not evidence; only verified children are.
             worker = review_worker_result(evidence)
-            review = review_verdict(evidence, spec.requested_review_agents)
+            review = review_verdict(evidence, spec.requested_review_agents, scope=spec.review_scope)
             tokens, tokens_complete = review_tokens(outcome.tokens, evidence)
         if worker is not None:
             # agy writes no last_message.txt of its own.

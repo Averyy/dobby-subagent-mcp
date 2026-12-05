@@ -41,6 +41,7 @@ from dobby_subagent_mcp.reverse_engineer_details import (
     reverse_engineer_failure_details,
 )
 from dobby_subagent_mcp.review_common import rerun_lens_next_steps, review_details_for_spec
+from dobby_subagent_mcp.review_scope import omitted_patches_warning
 
 
 SNAPSHOT_INCOMPLETE_WARNING = "Post-run repo snapshot timed out; repo change verification may be incomplete"
@@ -238,6 +239,15 @@ def _judge_review(verdict: _Verdict, outcome: WorkerOutcome) -> None:
         verdict.partial = True
 
 
+def _judge_review_scope(verdict: _Verdict, spec: ResolvedInvocation) -> None:
+    """A review with base whose diff left patches out says which: the reviewer read those files itself."""
+    if spec.review_scope is None:
+        return
+    warning = omitted_patches_warning(spec.review_scope)
+    if warning is not None:
+        verdict.warn(warning)
+
+
 def _judge_read_only_changes(verdict: _Verdict, detected: list[str], reported: list[str], write_guard: str) -> None:
     """Changes during a read-only run are the worker's only when it also claimed them.
 
@@ -368,6 +378,7 @@ async def finalize_run(
     _judge_protected_paths(verdict, spec, baseline, after)
     _judge_ending(verdict, spec, run, outcome)
     _judge_review(verdict, outcome)
+    _judge_review_scope(verdict, spec)
     if mutating:
         _judge_history(verdict, baseline, after)
     else:

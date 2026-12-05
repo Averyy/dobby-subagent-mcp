@@ -126,6 +126,21 @@ async def _snapshot_probe(binary: Path, cwd: Path, deadline: float) -> object:
         sys.executable = original
 
 
+async def _review_scope_probe(binary: Path, cwd: Path, deadline: float) -> object:
+    # The review-scope helper, like the snapshot helper, runs ``sys.executable -m ...``.
+    from dobby_subagent_mcp.models import ReviewScope
+    from dobby_subagent_mcp.review_scope import capture_review_scope_with_deadline
+
+    commit = "a" * 40
+    scope = ReviewScope(base="HEAD", base_commit=commit, merge_base=commit, head_commit=commit)
+    original = sys.executable
+    sys.executable = str(binary)
+    try:
+        return await capture_review_scope_with_deadline(cwd, scope, deadline)
+    finally:
+        sys.executable = original
+
+
 _PROBES = {
     "codex_version": (_codex_probe, asyncio.TimeoutError, 'echo "codex-cli 0.171.0"'),
     "agy_version": (_agy_probe, asyncio.TimeoutError, 'echo "agy 1.5.24"'),
@@ -134,7 +149,10 @@ _PROBES = {
         asyncio.TimeoutError,
         """echo '{"head_commit": null, "status_entries": [], "dirty_files": [], "path_fingerprints": {}}'""",
     ),
+    "review_scope": (_review_scope_probe, asyncio.TimeoutError, "echo '{}'"),
 }
+# Helpers whose own git commands must die with them: their fakes leave a grandchild.
+_GROUP_KILLED = {"repo_snapshot", "review_scope"}
 
 
 @pytest.mark.asyncio
@@ -152,7 +170,7 @@ async def test_cancelled_probe_kills_its_child_then_reraises_the_same_cancel(
     tmp_path: Path, probe_name: str
 ) -> None:
     probe, _timeout_error, _success = _PROBES[probe_name]
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name == "repo_snapshot")
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name in _GROUP_KILLED)
     try:
         task = asyncio.create_task(probe(binary, tmp_path, time.monotonic() + 10.0))
         pids = await _read_pids(pidfile, task)
@@ -188,7 +206,7 @@ async def test_timed_out_probe_kills_its_child(
     tmp_path: Path, probe_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe, timeout_error, _success = _PROBES[probe_name]
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name == "repo_snapshot")
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name in _GROUP_KILLED)
     try:
         for deadline_in, grace in _ATTEMPTS:
             _set_grace(monkeypatch, grace)
@@ -211,7 +229,7 @@ async def test_cancel_during_timeout_cleanup_still_kills_the_child(
     tmp_path: Path, probe_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe, timeout_error, _success = _PROBES[probe_name]
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name == "repo_snapshot")
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name in _GROUP_KILLED)
     try:
         for deadline_in, grace in _ATTEMPTS:
             _set_grace(monkeypatch, grace)

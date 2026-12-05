@@ -765,3 +765,248 @@ def test_each_worker_cli_is_found_by_override_then_path_then_install_location(
 
     monkeypatch.setenv(variable, "/explicit/cli")
     assert binaries.worker_binary(provider) == "/explicit/cli"
+
+
+# ------------------------------------------------------------ review with base
+
+
+def _committed_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"], check=True
+    )
+    return repo
+
+
+def test_base_is_published_on_review_and_start_run_only() -> None:
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+
+    for name in ("review", "start_run"):
+        schema = tools[name].parameters["properties"]["base"]
+        assert schema["anyOf"] == [{"type": "string"}, {"type": "null"}]
+        assert schema["default"] is None
+        assert "base" not in tools[name].parameters["required"]
+        description = schema["description"]
+        assert description.startswith("Review only what changed. A git revision in this repository")
+        assert "Dobby resolves it locally and never fetches" in description
+        assert "commits, staged, unstaged and untracked files" in description
+        assert "Pass `HEAD` to review uncommitted changes only." in description
+        assert "review_details.scope" in description
+        assert "omit it to review the whole repository" in description
+    assert "Pass base (a git ref such as origin/main, or HEAD for uncommitted changes only)" in tools["review"].description
+    assert "With tool review, base reviews only what changed" in tools["start_run"].description
+    for name, tool in tools.items():
+        if name not in ("review", "start_run"):
+            assert "base" not in tool.parameters["properties"], name
+    assert "Pass base to review (a git ref such as origin/main, or HEAD for uncommitted changes only)" in (
+        server.instructions
+    )
+
+
+def test_plan_has_no_base_argument() -> None:
+    server = create_server()
+    plan_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"]
+
+    with pytest.raises(ValidationError) as excinfo:
+        plan_tool.fn_metadata.arg_model.model_validate({"prompt": "p", "repo_root": "/tmp/repo", "base": "HEAD"})
+    assert "base" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("raw", ["1234567", "null", "main"])
+def test_base_text_reaches_the_request_unparsed(raw: str) -> None:
+    """An all-digit short commit id must stay text: a JSON pre-parse would make it an int."""
+    server = create_server()
+    review_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["review"]
+    metadata = review_tool.fn_metadata
+
+    arguments = metadata.arg_model.model_validate(
+        metadata.pre_parse_json({"prompt": "p", "repo_root": "/tmp/repo", "base": raw})
+    )
+
+    assert arguments.base == raw
+    request = _request_from_params(
+        catalogs=static_catalogs(), tool=ToolName.REVIEW, provider="codex", model="test-model",
+        prompt="p", repo_root="/tmp/repo", timeout_seconds=600, base=arguments.base,
+    )
+    assert request.base == raw
+
+
+def test_a_null_or_omitted_base_reviews_the_whole_repository() -> None:
+    server = create_server()
+    review_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["review"]
+    metadata = review_tool.fn_metadata
+
+    explicit_null = metadata.arg_model.model_validate(
+        metadata.pre_parse_json({"prompt": "p", "repo_root": "/tmp/repo", "base": None})
+    )
+    omitted = metadata.arg_model.model_validate({"prompt": "p", "repo_root": "/tmp/repo"})
+
+    assert explicit_null.base == omitted.base == ""
+    request = _request_from_params(
+        catalogs=static_catalogs(), tool=ToolName.REVIEW, provider="codex", model="test-model",
+        prompt="p", repo_root="/tmp/repo", timeout_seconds=600, base=explicit_null.base,
+    )
+    assert request.base is None
+
+
+@pytest.mark.asyncio
+async def test_start_run_refuses_base_for_any_tool_but_review(tmp_path: Path) -> None:
+    server = create_server()
+    start_run_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["start_run"]
+
+    with pytest.raises(ToolError, match="base is only supported when tool=review"):
+        await start_run_tool.run(
+            {
+                "tool": "plan",
+                "prompt": "plan it",
+                # Refused before the repository is looked at.
+                "repo_root": str(tmp_path / "missing"),
+                "provider": "codex",
+                "model": "test-model",
+                "base": "HEAD",
+            },
+            Context(),
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.asyncio
+async def test_start_run_review_with_base_resolves_its_scope_before_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dobby_subagent_mcp import background_runs as background_runs_module
+    from dobby_subagent_mcp.models import AsyncRunHandle, AsyncRunState
+
+    repo = _committed_repo(tmp_path)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    started: list = []
+
+    def start(self, spec):  # type: ignore[no-untyped-def]
+        # No worker: only what prepare resolved.
+        started.append(spec)
+        return AsyncRunHandle(
+            task_id=spec.artifacts.run_dir.name, tool=spec.tool, state=AsyncRunState.RUNNING, summary="started",
+            repo_root=str(spec.repo_root), artifact_paths={}, provider=spec.provider, model=spec.model,
+            reasoning_effort=spec.reasoning_effort,
+        )
+
+    monkeypatch.setattr(background_runs_module.BackgroundRunManager, "start", start)
+    server = create_server()
+    start_run_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["start_run"]
+
+    await start_run_tool.run(
+        {
+            "tool": "review", "prompt": "review it", "repo_root": str(repo), "provider": "codex",
+            "model": "test-model", "base": "HEAD", "files": ["a.txt"],
+        },
+        Context(),
+    )
+
+    [spec] = started
+    assert spec.request.base == "HEAD"
+    assert spec.review_scope is not None
+    assert (spec.review_scope.base_commit, spec.review_scope.merge_base, spec.review_scope.head_commit) == (
+        head, head, head,
+    )
+    assert spec.review_scope.paths == ["a.txt"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_base_is_a_tool_error_that_leaves_no_run(tmp_path: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    server = create_server()
+    review_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["review"]
+
+    with pytest.raises(ToolError, match=r"base `no-such-ref` does not name a commit in "):
+        await review_tool.run(
+            {"prompt": "review it", "repo_root": str(repo), "provider": "codex", "model": "test-model",
+             "base": "no-such-ref"},
+            Context(),
+        )
+    assert not (repo / ".dobby").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_base_is_a_tool_error(tmp_path: Path) -> None:
+    server = create_server()
+    review_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["review"]
+
+    with pytest.raises(ToolError, match="base must not start with '-'"):
+        await review_tool.run(
+            {"prompt": "review it", "repo_root": str(tmp_path / "missing"), "provider": "codex",
+             "model": "test-model", "base": "--output=/tmp/x"},
+            Context(),
+        )
+
+
+# ------------------------------------------------------------ second opinion
+
+
+def _section(text: str, heading: str) -> str:
+    """``heading``'s section of a markdown document, up to the next heading of its level or above."""
+    assert heading in text, heading
+    start = text.index(heading)
+    ends = [index for index in (text.find("\n## ", start + 1), text.find("\n### ", start + 1)) if index != -1]
+    return text[start : min(ends)] if ends else text[start:]
+
+
+def test_second_opinion_pattern_is_documented_where_callers_look() -> None:
+    from dobby_subagent_mcp.models import MUTATING_TOOLS, READ_ONLY_TOOLS
+
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    read_only = [tool.value for tool in ToolName if tool in READ_ONLY_TOOLS]
+    plain = ", ".join(read_only[:-1]) + " or " + read_only[-1]
+    backticked = ", ".join(f"`{name}`" for name in read_only[:-1]) + f" or `{read_only[-1]}`"
+
+    assert (
+        f"For a second opinion, start_run the same {plain} task once per provider, each with a model from its own "
+        "catalog, then wait_run(task_ids=[both task_ids]) until pending_task_ids is empty and compare the two "
+        "results; it spends both providers' usage, and gemini runs only on macOS."
+    ) in server.instructions
+    assert (
+        f"For a second opinion from the other provider, start the same {plain} task once with each provider and "
+        "pass both task_ids to wait_run."
+    ) in tools["start_run"].description
+
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    heading = "### Second opinion from the other provider"
+    section = _section(readme, heading)
+    assert readme.index("### Background runs") < readme.index(heading) < readme.index("\n## Results")
+    assert backticked in section
+    for needed in ("pending_task_ids", "list_models", "macOS", "manifest_validated", "coverage_complete"):
+        assert needed in section, needed
+    for tool in MUTATING_TOOLS:
+        assert f"`{tool.value}`" in section, tool
+    assert "danger=true" not in section
+    assert (
+        f"- For a second opinion, `start_run` the same {backticked} task on `codex` and on `gemini`, each with its "
+        "own model, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty, and compare. It spends both "
+        "providers' usage; Gemini needs macOS."
+    ) in readme
+
+    llms = (root / "llms.txt").read_text(encoding="utf-8")
+    patterns = _section(llms, "## Call patterns")
+    bullet = next(line for line in patterns.splitlines() if line.startswith("- Second opinion:"))
+    assert patterns.index("- Several runs:") < patterns.index(bullet)
+    assert backticked in bullet and "`base`" in bullet and "macOS" in bullet
+    assert bullet.endswith("Not for mutating tools: two in one worktree each report the other's edits.")
+
+    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+    assert (
+        f"- For a second opinion, `start_run` the same {plain} task once per provider, each with a model from its "
+        "own catalog, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty and compare. It spends both "
+        "providers' usage, Gemini needs macOS, and two mutating runs must never share a worktree."
+    ) in _section(agents, "## Calling the Dobby MCP tools")
+
+
+def test_llms_txt_names_the_released_version() -> None:
+    llms = (Path(__file__).resolve().parents[1] / "llms.txt").read_text(encoding="utf-8")
+
+    assert f"version {__version__}" in llms
