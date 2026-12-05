@@ -1259,6 +1259,46 @@ async def test_a_wait_that_fails_still_bounds_the_drain(tmp_path: Path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_pipe_that_fails_during_a_bounded_drain_is_reported_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drained pump's failure is a result to report; it never replaces how the run itself ended."""
+    monkeypatch.setattr(runner_module, "_POST_TIMEOUT_IO_DRAIN_SECONDS", 0.3)
+
+    class _Log(_FailingLog):
+        def close(self) -> None:
+            return None
+
+    real_open = runner_module._open_log
+    monkeypatch.setattr(
+        runner_module,
+        "_open_log",
+        lambda path: _Log("write", fail_at=1) if path.name == "stdout.log" else real_open(path),
+    )
+    worker = _WaitFails()
+    # stdout reaches EOF, so its pump raises the log failure; stderr never
+    # does, so the drain is cut off at its bound.
+    worker.stdout.feed_data(b"partial output\n")
+    worker.stdout.feed_eof()
+    report = runner_module._ProcessIoReport()
+
+    with pytest.raises(RuntimeError, match="^wait failed$"):
+        await asyncio.wait_for(
+            runner_module._execute_process_with_streaming_logs(
+                worker,
+                b"",
+                tmp_path / "stdout.log",
+                tmp_path / "stderr.log",
+                30.0,
+                kill_process_group=False,
+                io_report=report,
+            ),
+            timeout=5.0,
+        )
+    assert report.pump_errors == ["stdout (OSError: [Errno 28] No space left on device)"]
+
+
+@pytest.mark.asyncio
 async def test_silence_lasting_exactly_the_threshold_is_a_stall(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner_module, "_STALL_CHECK_INTERVAL_SECONDS", 0.001)
     terminated: list[bool] = []
