@@ -706,6 +706,105 @@ def test_cancel_run_is_documented_where_callers_look() -> None:
         assert "no background-run cancellation tool" not in text, document
 
 
+def test_only_build_and_start_run_take_isolation_and_a_start_point() -> None:
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+
+    for name in ("build", "start_run"):
+        parameters = tools[name].parameters
+        isolation = parameters["properties"]["isolation"]
+        assert isolation["default"] == "none"
+        assert parameters["$defs"][isolation["$ref"].rsplit("/", 1)[-1]]["enum"] == ["none", "worktree"]
+        assert "build only" in isolation["description"]
+        start_point = parameters["properties"]["start_point"]
+        assert start_point["anyOf"] == [{"type": "string"}, {"type": "null"}]
+        assert start_point["default"] is None
+        assert "isolation" not in parameters.get("required", [])
+        assert "start_point" not in parameters.get("required", [])
+    for name, tool in tools.items():
+        if name in ("build", "start_run"):
+            continue
+        assert "isolation" not in tool.parameters["properties"], name
+        assert "start_point" not in tool.parameters["properties"], name
+    for name in ("validate", "reverse_engineer"):
+        with pytest.raises(ValidationError):
+            tools[name].fn_metadata.arg_model.model_validate(
+                {"prompt": "p", "repo_root": "/tmp/repo", "isolation": "worktree"}
+            )
+        with pytest.raises(ValidationError):
+            tools[name].fn_metadata.arg_model.model_validate(
+                {"prompt": "p", "repo_root": "/tmp/repo", "start_point": "main"}
+            )
+
+
+@pytest.mark.parametrize("name", ["build", "start_run"])
+@pytest.mark.parametrize(("sent", "received"), [("1234567", "1234567"), (None, ""), ("main", "main")])
+def test_a_start_point_arrives_as_the_text_sent(name: str, sent: str | None, received: str) -> None:
+    """An all-digit short commit id must stay text: the SDK would JSON-decode it under any annotation but `str`."""
+    server = create_server()
+    metadata = {tool.name: tool for tool in server._tool_manager.list_tools()}[name].fn_metadata
+    arguments = {"prompt": "p", "repo_root": "/tmp/repo", "isolation": "worktree", "start_point": sent}
+    if name == "start_run":
+        arguments["tool"] = "build"
+
+    parsed = metadata.arg_model.model_validate(metadata.pre_parse_json(arguments))
+
+    assert parsed.start_point == received
+    assert parsed.isolation.value == "worktree"
+
+
+def test_isolation_and_a_start_point_reach_the_request() -> None:
+    def request(**extra) -> InvocationRequest:
+        return _request_from_params(
+            catalogs=static_catalogs(), tool=ToolName.BUILD, provider="codex", model="test-model",
+            prompt="p", repo_root="/tmp/repo", timeout_seconds=1200, **extra,
+        )
+
+    assert (request().isolation.value, request().start_point) == ("none", None)
+    assert request(start_point="").start_point is None
+    isolated = request(isolation="worktree", start_point="1234567")
+    assert (isolated.isolation.value, isolated.start_point) == ("worktree", "1234567")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["validate", "reverse_engineer", "plan", "review"])
+async def test_start_run_rejects_isolation_for_a_tool_that_cannot_use_it(tmp_path: Path, tool: str) -> None:
+    server = create_server()
+    start_run_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["start_run"]
+
+    with pytest.raises(ToolError, match=f"isolation is only supported for build, not {tool}"):
+        await start_run_tool.run(
+            {
+                "tool": tool,
+                "prompt": "do it",
+                "repo_root": str(tmp_path),
+                "provider": "codex",
+                "model": "test-model",
+                "isolation": "worktree",
+            },
+            Context(),
+        )
+    assert not (tmp_path / ".dobby").exists()
+
+
+def test_isolation_is_documented_where_callers_look() -> None:
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+
+    assert "isolation='worktree'" in server.instructions
+    assert "isolation='worktree'" in tools["build"].description
+    assert "isolation" in tools["build"].output_schema["properties"]
+    root = Path(__file__).resolve().parents[1]
+    for document in ("README.md", "llms.txt", "AGENTS.md"):
+        text = (root / document).read_text(encoding="utf-8")
+        assert "isolation" in text, document
+        assert ".dobby/worktrees" in text, document
+    for document in ("README.md", "llms.txt"):
+        text = (root / document).read_text(encoding="utf-8")
+        assert "start_point" in text, document
+        assert "git update-ref -d" in text, document
+
+
 @pytest.mark.asyncio
 async def test_cancel_run_tool_reports_an_unknown_run_without_failing(tmp_path: Path) -> None:
     import subprocess

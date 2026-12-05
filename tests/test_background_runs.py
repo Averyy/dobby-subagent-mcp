@@ -24,6 +24,7 @@ from dobby_subagent_mcp.models import (
     StopReason,
     ToolName,
     ToolResponse,
+    WorktreeIsolation,
 )
 from dobby_subagent_mcp.paths import create_run_artifacts, write_json
 from dobby_subagent_mcp.finalize import blocked_response
@@ -99,6 +100,45 @@ async def test_background_run_manager_returns_finished_result_for_live_entry(tmp
     assert lookup.result.summary == "live result"
     assert lookup.status == RunStatus.SUCCESS
     assert lookup.result_state == ResultArtifactState.FINAL
+
+
+@pytest.mark.asyncio
+async def test_an_isolated_build_is_tracked_under_the_callers_checkout(tmp_path: Path) -> None:
+    """Every lookup names the caller's checkout, never the worktree the worker runs in."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    worktree = repo_root / ".dobby" / "worktrees" / "iso-task"
+    worktree.mkdir(parents=True)
+    spec = _spec(repo_root, "iso-task").model_copy(
+        update={
+            "repo_root": worktree,
+            "isolation": WorktreeIsolation(
+                caller_root=repo_root,
+                worktree=worktree,
+                branch="dobby/iso-task",
+                start_point="HEAD",
+                start_commit="0" * 40,
+            ),
+        }
+    )
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    handle = manager.start(spec)
+    try:
+        assert handle.repo_root == str(repo_root)
+        assert manager.get(repo_root, "iso-task").state == AsyncRunState.RUNNING
+        assert manager.get(worktree, "iso-task").state == AsyncRunState.NOT_FOUND
+        waited = await manager.wait(repo_root, task_id=None, task_ids=None, timeout_seconds=0.05)
+        assert waited.state == AsyncRunState.RUNNING and waited.pending_task_ids == ["iso-task"]
+    finally:
+        release.set()
+        await manager.wait(repo_root, task_id="iso-task", task_ids=None, timeout_seconds=30)
 
 
 @pytest.mark.asyncio

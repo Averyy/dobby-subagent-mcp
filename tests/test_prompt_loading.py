@@ -12,6 +12,7 @@ from dobby_subagent_mcp.models import (
     ReviewAgent,
     ReviewScope,
     ToolName,
+    WorktreeIsolation,
 )
 from dobby_subagent_mcp.prompts import PromptLoader, ReviewScopeDelivery
 
@@ -719,3 +720,37 @@ def test_an_orchestrated_scoped_review_spawns_each_lens_with_its_scope_note() ->
 
     assert rendered.count(_SCOPE_HEADING) == 2
     assert rendered.count(f'"scope_sha256":"{"c" * 64}"') == 2
+
+
+# ------------------------------------------------- isolated builds
+def test_an_isolated_build_is_told_where_its_worktree_is_and_what_it_holds() -> None:
+    worktree = Path("/repo/.dobby/worktrees/abc")
+    isolation = WorktreeIsolation(
+        caller_root=Path("/repo"), worktree=worktree, branch="dobby/abc", start_point="main", start_commit="c" * 40
+    )
+
+    rendered = _tool_prompt(ToolName.BUILD, Provider.CODEX, isolation=isolation)
+
+    assert (
+        "- Hard timeout budget: 600 seconds\n"
+        "\n"
+        "Isolated worktree:\n"
+        f"- You work in {worktree}, a git worktree of /repo on the new branch dobby/abc, checked out at commit "
+        f"{'c' * 40}. /repo itself is not writable.\n"
+        "- The worktree holds committed files only: uncommitted changes in the main checkout and ignored files "
+        "such as .venv and node_modules are not in it. Install dependencies in the worktree if verification "
+        "needs them.\n"
+        "- Never use the main checkout's .venv, node_modules or other environments: they run that checkout's "
+        "code, not the worktree's.\n"
+        f"- A path under /repo in the task or the context names the same file under {worktree}.\n"
+        "- Do not commit: leave your changes uncommitted in the worktree for Claude to review.\n"
+        "\n"
+        "Read-only execution guidance:"
+    ) in rendered
+
+
+def test_a_build_that_is_not_isolated_gets_no_worktree_note() -> None:
+    rendered = _tool_prompt(ToolName.BUILD, Provider.CODEX)
+
+    assert "Isolated worktree" not in rendered
+    assert "- Hard timeout budget: 600 seconds\n\nRead-only execution guidance:" in rendered

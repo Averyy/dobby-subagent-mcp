@@ -92,6 +92,13 @@ class ReviewExecutionEvidence(str, Enum):
     AGY_TRANSCRIPTS = "agy_transcripts"
 
 
+class Isolation(str, Enum):
+    """Where a build's worker runs: the caller's checkout, or a new git worktree of it."""
+
+    NONE = "none"
+    WORKTREE = "worktree"
+
+
 SUPPORTED_REVIEW_AGENT_VALUES = tuple(agent.value for agent in ReviewAgent)
 SUPPORTED_REVIEW_AGENTS_TEXT = ", ".join(SUPPORTED_REVIEW_AGENT_VALUES)
 
@@ -166,6 +173,11 @@ DEFAULT_DANGER = False
 # `danger=true` rather than silently running sandboxed, or, through
 # `start_run(tool="validate")`, unsandboxed.
 DANGER_TOOLS = frozenset({ToolName.BUILD, ToolName.REVERSE_ENGINEER})
+# The only tools that may run in an isolated worktree; every other tool
+# rejects `isolation`, directly or through `start_run`.
+ISOLATION_TOOLS = frozenset({ToolName.BUILD})
+# Isolated worktrees are ``<repo_root>/.dobby/worktrees/<task id>``.
+WORKTREES_DIRNAME = "worktrees"
 DEFAULT_REVIEW_AGENTS = (ReviewAgent.GENERALIST,)
 DEFAULT_TOOL_TIMEOUT_SECONDS.update({
     ToolName.PLAN: 600,
@@ -214,6 +226,9 @@ class InvocationRequest(BaseModel):
     # review only: a git revision; the review covers what changed from the
     # merge base of it and HEAD to the working tree.
     base: str | None = None
+    isolation: Isolation = Isolation.NONE
+    # A revision for git, which reaches it only after --end-of-options.
+    start_point: str | None = None
 
     @field_validator("base")
     @classmethod
@@ -230,6 +245,23 @@ class InvocationRequest(BaseModel):
             raise ValueError("base must not contain whitespace or control characters")
         if len(cleaned) > REVIEW_BASE_MAX_LENGTH:
             raise ValueError(f"base must be at most {REVIEW_BASE_MAX_LENGTH} characters")
+        return cleaned
+
+    @field_validator("start_point")
+    @classmethod
+    def check_start_point(cls, value: str | None) -> str | None:
+        """Strip it; empty means none. NUL, whitespace and a leading ``-`` name no revision Dobby passes to git."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if "\0" in cleaned:
+            raise ValueError("start_point must not contain a NUL character")
+        if cleaned.startswith("-"):
+            raise ValueError("start_point must not start with '-'")
+        if any(character.isspace() for character in cleaned):
+            raise ValueError("start_point must not contain whitespace")
         return cleaned
 
     @field_validator("files", "extra_roots")
@@ -471,6 +503,19 @@ class RunCost(BaseModel):
     )
 
 
+class IsolationDetails(BaseModel):
+    worktree_path: str | None = Field(
+        description=(
+            "Absolute path of the worktree the worker ran in, holding its changes uncommitted; null when Dobby "
+            "removed it because the run changed nothing or never started."
+        )
+    )
+    branch: str | None = Field(
+        description="dobby/<task_id>, checked out in the worktree; null when Dobby removed it."
+    )
+    start_commit: str = Field(description="The commit the worktree and branch started from.")
+
+
 class ToolResponse(BaseModel):
     task_id: str = Field(description="Run id, also the name of the run's directory under .dobby/runs.")
     tool: ToolName
@@ -523,6 +568,10 @@ class ToolResponse(BaseModel):
             "windows it took. Null when Dobby did not finish reading a launched worker: the run failed before "
             "launch, was cancelled, or failed inside Dobby."
         ),
+    )
+    isolation: IsolationDetails | None = Field(
+        default=None,
+        description="build with isolation `worktree` only: where the worker ran and how to take its changes.",
     )
 
 
@@ -657,6 +706,21 @@ class RunArtifacts(BaseModel):
         }
 
 
+class WorktreeIsolation(BaseModel):
+    """An isolated build: the worker runs in ``worktree``, a new git worktree of ``caller_root``."""
+
+    # The caller's checkout: the run's records, lookups and response live here.
+    caller_root: Path
+    # ``<caller_root>/.dobby/worktrees/<task id>``, the run's ``repo_root``.
+    worktree: Path
+    # ``dobby/<task id>``, checked out in ``worktree``.
+    branch: str
+    # What the caller asked for, ``HEAD`` when it named nothing.
+    start_point: str
+    # The full commit id ``start_point`` named when the run was resolved.
+    start_commit: str
+
+
 class ResolvedInvocation(BaseModel):
     tool: ToolName
     request: InvocationRequest
@@ -678,6 +742,14 @@ class ResolvedInvocation(BaseModel):
     # A review with base: the commits it covers, resolved before the run;
     # the run fills in the counts once Dobby has listed the change.
     review_scope: ReviewScope | None = None
+    # Set for a build with isolation `worktree`: ``repo_root`` is then the
+    # worktree, and ``caller_root`` the caller's checkout.
+    isolation: WorktreeIsolation | None = None
+
+    @property
+    def caller_root(self) -> Path:
+        """The caller's checkout, which holds the run's records: ``repo_root`` unless the run is isolated."""
+        return self.isolation.caller_root if self.isolation is not None else self.repo_root
 
 
 class RepoSnapshot(BaseModel):

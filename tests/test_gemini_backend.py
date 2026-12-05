@@ -60,6 +60,7 @@ from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 from dobby_subagent_mcp.paths import create_run_artifacts
 from dobby_subagent_mcp.review_common import review_details_for_spec
 from dobby_subagent_mcp.server import create_runner
+from dobby_subagent_mcp.worktrees import create_worktree
 
 
 @pytest.fixture(autouse=True)
@@ -437,6 +438,37 @@ def test_mutating_rules_deny_every_spelling_of_each_protected_name(tmp_path: Pat
     # Every other rule is exactly as before: one write grant per root.
     assert settings["permissions"]["allow"][:2] == [f"write_file({runtime.scratch_root})", f"write_file({repo})"]
     assert not any(str(runtime.scratch_root) in rule for rule in deny)
+
+
+def test_an_isolated_build_may_write_only_its_worktree(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo(tmp_path)
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", *identity, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    spec = _spec(repo, ToolName.BUILD, isolation="worktree")
+    assert spec.isolation is not None
+    create_worktree(spec.isolation, timeout=60)
+    worktree = spec.repo_root
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    allow = settings["permissions"]["allow"]
+    deny = settings["permissions"]["deny"]
+    assert worktree == repo / ".dobby" / "worktrees" / spec.artifacts.run_dir.name
+    assert allow[:2] == [f"write_file({runtime.scratch_root})", f"write_file({worktree})"]
+    assert not any(rule.startswith(f"write_file({repo})") for rule in allow)
+    assert _rules_below(deny, worktree) == _PER_ROOT_SPELLINGS
+    for spelling in (".git", ".GIT", ".dobby", ".DOBBY", ".claude", ".Claude"):
+        assert f"write_file({worktree / spelling})" in deny, spelling
+    # The git directories the worktree shares lie outside it: one exact rule each.
+    assert f"write_file({repo / '.git' / 'worktrees' / spec.artifacts.run_dir.name})" in deny
+    assert f"write_file({repo / '.git'})" in deny
+    assert len(deny) == len(set(deny)) < command_module.MAX_PROTECTED_PATH_RULES
+    # agy works in its own empty directory, never the worktree or the caller's checkout.
+    assert runtime.workspace not in (worktree, repo)
 
 
 def test_spellings_are_judged_as_the_volume_compares_names_but_keep_the_granted_roots_spelling() -> None:

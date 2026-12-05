@@ -15,8 +15,16 @@ from conftest import call_unless_blocked
 from dobby_subagent_mcp import repo_state as repo_state_module
 from dobby_subagent_mcp import git_commands
 from dobby_subagent_mcp.errors import RunnerError
-from dobby_subagent_mcp.git_commands import git_argv, git_directories, git_metadata_paths
+from dobby_subagent_mcp.git_commands import git_argv, git_directories, git_metadata_paths, resolve_commit
+from dobby_subagent_mcp.models import WorktreeIsolation
 from dobby_subagent_mcp.paths import git_worktree_top_level
+from dobby_subagent_mcp.worktrees import (
+    branch_name,
+    create_worktree,
+    remove_worktree,
+    resolve_start_commit,
+    worktree_path,
+)
 
 
 _HARDENED_PREFIX = [
@@ -143,6 +151,62 @@ def test_resolve_commit_is_hardened_and_reads_its_revision_after_end_of_options(
         [*_HARDENED_PREFIX, "-C", str(repo), "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"]
     ]
     assert head == repo_state_module._git_head(repo)
+
+
+def test_every_git_command_an_isolated_build_runs_is_hardened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def recording_run(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if argv and argv[0] == "git":
+            calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    repo = _committed_repo(tmp_path)
+    calls.clear()
+
+    commit = resolve_start_commit(repo, None)
+    assert resolve_commit(repo, "HEAD") == commit
+    isolation = WorktreeIsolation(
+        caller_root=repo,
+        worktree=worktree_path(repo, "t1"),
+        branch=branch_name("t1"),
+        start_point="HEAD",
+        start_commit=commit,
+    )
+    identity = create_worktree(isolation, timeout=60)
+    assert remove_worktree(isolation, identity) is None
+
+    assert [call[8] for call in calls] == [
+        "version",
+        "rev-parse",
+        "rev-parse",
+        "rev-parse",
+        "hash-object",
+        "-c",
+        "worktree",
+        "update-ref",
+    ]
+    for call in calls:
+        assert call[:8] == [*_HARDENED_PREFIX, "-C", str(repo)], call
+    assert calls[1][9:] == ["--verify", "--quiet", "--end-of-options", "HEAD^{commit}"]
+    assert calls[5][8:] == [
+        "-c",
+        "worktree.useRelativePaths=false",
+        "-c",
+        "branch.autoSetupMerge=false",
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "dobby/t1",
+        "--",
+        str(isolation.worktree),
+        commit,
+    ]
+    assert calls[6][8:] == ["worktree", "remove", "--force", "--", str(isolation.worktree)]
+    assert calls[7][8:] == ["update-ref", "-d", "refs/heads/dobby/t1", commit]
 
 
 def test_planted_fsmonitor_and_hooks_never_run_and_no_index_lock_is_taken(tmp_path: Path) -> None:

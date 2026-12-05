@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import subprocess
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -42,10 +43,12 @@ from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.ownership import cleanup_private_runtime, cleanup_scratch_root
 from dobby_subagent_mcp.models import (
     DANGER_TOOLS,
+    ISOLATION_TOOLS,
     MUTATING_TOOLS,
     READ_ONLY_TOOLS,
     RUN_ID_ENV,
     InvocationRequest,
+    Isolation,
     Provider,
     RepoSnapshot,
     ResolvedInvocation,
@@ -55,6 +58,7 @@ from dobby_subagent_mcp.models import (
     StopReason,
     ToolName,
     ToolResponse,
+    WorktreeIsolation,
     default_reasoning_effort,
 )
 from dobby_subagent_mcp.paths import (
@@ -98,6 +102,17 @@ from dobby_subagent_mcp.review_scope import (
 from dobby_subagent_mcp.run_cost import window_costs
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
 from dobby_subagent_mcp.usage import _PROVIDER_NAMES, USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
+from dobby_subagent_mcp.worktrees import (
+    branch_name,
+    create_worktree,
+    isolation_details,
+    isolation_overlap,
+    remove_worktree,
+    resolve_start_commit,
+    review_next_step,
+    unverified_warning,
+    worktree_path,
+)
 
 
 _POST_TIMEOUT_IO_DRAIN_SECONDS = 1.0
@@ -138,6 +153,9 @@ class ActiveRun:
     concurrent: bool = False
     # The run's measurement is over: a run registered later no longer overlaps it.
     settled: bool = False
+    # ``(st_dev, st_ino)`` of an isolated build's worktree once Dobby created
+    # it, so only that directory is ever handed to git for removal.
+    worktree_identity: tuple[int, int] | None = None
 
     @property
     def task_id(self) -> str:
@@ -420,6 +438,90 @@ class DobbyRunner:
         active_run: ActiveRun,
     ) -> ToolResponse:
         deadline = started + spec.request.timeout_seconds
+        if spec.isolation is None:
+            return await self._checked_run(backend, spec, runtime, started, deadline, event_sink, active_run)
+        return await self._run_isolated(
+            spec.isolation, backend, spec, runtime, started, deadline, event_sink, active_run
+        )
+
+    async def _run_isolated(
+        self,
+        isolation: WorktreeIsolation,
+        backend: WorkerBackend,
+        spec: ResolvedInvocation,
+        runtime: PrivateRuntime,
+        started: float,
+        deadline: float,
+        event_sink: EventSink | None,
+        active_run: ActiveRun,
+    ) -> ToolResponse:
+        """An isolated build: create its worktree first, and remove it again if the worker never starts.
+
+        The worktree comes before the CLI check, which reads its
+        ``.codex/config.toml``. A cancel keeps it, as a run whose worker
+        started does: only ``_settle_worktree`` removes one after that.
+        """
+        try:
+            identity = await asyncio.to_thread(create_worktree, isolation, timeout=_seconds_remaining(deadline))
+        except (asyncio.TimeoutError, subprocess.TimeoutExpired):
+            return self._timeout_response(spec, started)
+        except RunnerError as exc:
+            return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
+        run = self.active_run(spec.artifacts.run_dir.name)
+        if run is not None:
+            run.worktree_identity = identity
+        try:
+            response = await self._checked_run(backend, spec, runtime, started, deadline, event_sink, active_run)
+        except Exception:
+            if not self._worker_launched(spec):
+                issue = await asyncio.to_thread(remove_worktree, isolation, identity)
+                if issue is not None:
+                    self.logger.warning("%s", issue)
+            raise
+        if self._worker_launched(spec):
+            return response
+        issue = await asyncio.to_thread(remove_worktree, isolation, identity)
+        return _with_worktree_removal(spec, response, issue)
+
+    def _worker_launched(self, spec: ResolvedInvocation) -> bool:
+        run = self.active_run(spec.artifacts.run_dir.name)
+        return run is not None and run.process is not None
+
+    async def _settle_worktree(
+        self, spec: ResolvedInvocation, response: ToolResponse, after: RepoSnapshot | None
+    ) -> ToolResponse:
+        """Keep an isolated build's worktree and branch when they hold its changes, else remove both.
+
+        Without a post-run snapshot nothing says whether they do, so they are
+        kept. Paths outside the worktree, which an extra root's writes
+        report absolute, are not changes in it.
+        """
+        isolation = spec.isolation
+        if isolation is None:
+            return response
+        if after is None:
+            return response.model_copy(
+                update={"warnings": _merge_preserving_order(response.warnings, [unverified_warning(isolation)])}
+            )
+        if any(not os.path.isabs(path) for path in response.files_changed):
+            return response.model_copy(
+                update={"next_steps": _merge_preserving_order(response.next_steps, [review_next_step(isolation)])}
+            )
+        run = self.active_run(spec.artifacts.run_dir.name)
+        identity = run.worktree_identity if run is not None else None
+        issue = await asyncio.to_thread(remove_worktree, isolation, identity)
+        return _with_worktree_removal(spec, response, issue)
+
+    async def _checked_run(
+        self,
+        backend: WorkerBackend,
+        spec: ResolvedInvocation,
+        runtime: PrivateRuntime,
+        started: float,
+        deadline: float,
+        event_sink: EventSink | None,
+        active_run: ActiveRun,
+    ) -> ToolResponse:
         try:
             await backend.check_cli(spec, runtime, deadline)
         except asyncio.TimeoutError:
@@ -446,6 +548,9 @@ class DobbyRunner:
         use_metadata_fingerprints = _snapshot_uses_metadata(spec.tool)
         # The provider's own: Codex adds the user's writable roots and /tmp.
         write_roots = backend.write_roots(spec, runtime)
+        overlap = isolation_overlap(spec, [*write_roots.roots, *write_roots.temp_roots])
+        if overlap is not None:
+            return self._preflight_response(spec, started, overlap, as_sandbox_violation=False)
         try:
             baseline = await _capture_repo_snapshot_with_deadline(
                 spec.repo_root,
@@ -501,6 +606,7 @@ class DobbyRunner:
                 else None
             ),
             review_scope=review_scope,
+            isolation=spec.isolation,
         )
         prompt_text = backend.worker_prompt(spec, runtime, rendered)
         try:
@@ -522,7 +628,7 @@ class DobbyRunner:
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
         cost = await self._run_cost(active_run, run_exit, outcome, usage_after, usage_note)
-        return await finalize_run(
+        response = await finalize_run(
             spec,
             run_exit,
             outcome,
@@ -532,6 +638,7 @@ class DobbyRunner:
             baseline_dirty_contents=baseline_dirty_contents,
             cost=cost,
         )
+        return await self._settle_worktree(spec, response, after)
 
     def _start_usage_reading(
         self, active_run: ActiveRun, spec: ResolvedInvocation
@@ -770,17 +877,40 @@ class DobbyRunner:
             )
         if request.provider == Provider.GEMINI and request.danger:
             raise InvocationValidationError("danger is not supported with provider=gemini")
+        if request.isolation == Isolation.WORKTREE and tool not in ISOLATION_TOOLS:
+            raise InvocationValidationError(f"isolation is only supported for build, not {tool.value}")
+        if request.start_point is not None and request.isolation == Isolation.NONE:
+            raise InvocationValidationError("start_point is only used with isolation=worktree")
         repo_root = resolve_repo_root(request.repo_root)
+        # Relative extra roots stay relative to the caller's checkout, so the
+        # overlap check refuses them for an isolated build.
         extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+        start_commit = (
+            resolve_start_commit(repo_root, request.start_point) if request.isolation == Isolation.WORKTREE else None
+        )
         # Before the run directory exists: a base that names no commit leaves no run behind.
         review_scope = (
             resolve_review_scope(repo_root, request.base, request.files) if request.base is not None else None
         )
         if tool in MUTATING_TOOLS:
             ensure_dobby_ignored(repo_root)
+        # Always in the caller's checkout, where lookups find them.
         artifacts = create_run_artifacts(repo_root)
-        sandbox_roots = [repo_root]
-        writable_roots = [repo_root]
+        isolation: WorktreeIsolation | None = None
+        # Where the worker works: the caller's checkout, or an isolated build's worktree.
+        work_root = repo_root
+        if start_commit is not None:
+            task_id = artifacts.run_dir.name
+            work_root = worktree_path(repo_root, task_id)
+            isolation = WorktreeIsolation(
+                caller_root=repo_root,
+                worktree=work_root,
+                branch=branch_name(task_id),
+                start_point=request.start_point or "HEAD",
+                start_commit=start_commit,
+            )
+        sandbox_roots = [work_root]
+        writable_roots = [work_root]
         advisory_read_only_roots: list[Path] = []
         # Each role keeps only the MCP servers TOOL_MCP_SERVERS lists; both
         # backends turn every other configured server off. Review's list is
@@ -836,7 +966,7 @@ class DobbyRunner:
             request=request,
             requested_timeout_seconds=request.timeout_seconds,
             requested_review_agents=list(request.agents) if tool == ToolName.REVIEW else [],
-            repo_root=repo_root,
+            repo_root=work_root,
             provider=request.provider,
             model=request.model,
             reasoning_effort=reasoning_effort,
@@ -847,6 +977,7 @@ class DobbyRunner:
             ghidra_available=ghidra_available,
             artifacts=artifacts,
             review_scope=review_scope,
+            isolation=isolation,
         )
 
     def _persist_request(self, spec: ResolvedInvocation) -> None:
@@ -858,7 +989,8 @@ class DobbyRunner:
                 "timeout_seconds": spec.requested_timeout_seconds,
             },
             "resolved": {
-                "repo_root": str(spec.repo_root),
+                # The caller's checkout; an isolated build's worktree is under isolation.
+                "repo_root": str(spec.caller_root),
                 "model": spec.model,
                 "reasoning_effort": spec.reasoning_effort,
                 "provider": spec.provider.value,
@@ -873,6 +1005,16 @@ class DobbyRunner:
                 # The commits a review with base covers, before the run lists the change.
                 "review_scope": (
                     spec.review_scope.model_dump(mode="json") if spec.review_scope is not None else None
+                ),
+                "isolation": (
+                    {
+                        "worktree": str(spec.isolation.worktree),
+                        "branch": spec.isolation.branch,
+                        "start_point": spec.isolation.start_point,
+                        "start_commit": spec.isolation.start_commit,
+                    }
+                    if spec.isolation is not None
+                    else None
                 ),
             },
         }
@@ -913,6 +1055,14 @@ def _persist(spec: ResolvedInvocation, response: ToolResponse) -> ToolResponse:
 
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
+
+
+def _with_worktree_removal(spec: ResolvedInvocation, response: ToolResponse, issue: str | None) -> ToolResponse:
+    """``response`` once Dobby tried to remove the run's worktree and branch; ``issue`` says what it could not."""
+    update: dict[str, object] = {"isolation": isolation_details(spec, removed=issue is None)}
+    if issue is not None:
+        update["warnings"] = _merge_preserving_order(response.warnings, [issue])
+    return response.model_copy(update=update)
 
 
 async def _post_run_snapshot(

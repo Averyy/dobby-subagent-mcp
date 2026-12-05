@@ -28,6 +28,7 @@ from dobby_subagent_mcp.models import (
     DEFAULT_TOOL_TIMEOUT_SECONDS,
     DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
     InvocationRequest,
+    Isolation,
     Provider,
     MAX_WAIT_RUN_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
@@ -187,6 +188,37 @@ DangerParam = Annotated[
             "Codex only, for build and reverse_engineer only: run without a sandbox (danger-full-access). "
             "Rejected for every other tool and with provider gemini."
         )
+    ),
+]
+
+IsolationParam = Annotated[
+    Isolation,
+    Field(
+        description=(
+            "build only (start_run: tool build). `worktree` runs the worker in a new git worktree, "
+            "<repo_root>/.dobby/worktrees/<task_id>, on a new branch dobby/<task_id> at start_point, instead of in "
+            "repo_root, which the worker then cannot write. The worktree holds committed files only: uncommitted "
+            "changes and ignored files such as .venv and node_modules are not in it, and Git LFS files are "
+            "pointers. Dobby leaves the worker's changes uncommitted there; review them, commit in the worktree, "
+            "merge the branch, then remove both (see `isolation` in the result). A run that changes nothing leaves "
+            "no worktree. `none` edits repo_root itself."
+        )
+    ),
+]
+
+# Plain ``str`` for the reason ImportantContextParam is: any other annotation
+# makes the SDK JSON-decode the argument, so an all-digit short commit id such
+# as "1234567" would arrive as a number. The published schema stays nullable.
+StartPointParam = Annotated[
+    str,
+    BeforeValidator(_restore_json_pre_parsed_text),
+    WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+    Field(
+        json_schema_extra={"default": None},
+        description=(
+            "With isolation `worktree` only: the commit the worktree starts from, any revision git rev-parse "
+            "accepts (branch, tag or commit). Default: repo_root's HEAD."
+        ),
     ),
 ]
 
@@ -389,6 +421,8 @@ def _request_from_params(
     agents: list[ReviewAgent] | None = None,
     danger: bool = DEFAULT_DANGER,
     base: BaseParam = "",
+    isolation: Isolation = Isolation.NONE,
+    start_point: StartPointParam = "",
 ) -> InvocationRequest:
     chosen_provider, chosen_model, chosen_effort = catalogs.choose(
         provider, model, reasoning_effort, default_effort=default_reasoning_effort(tool)
@@ -409,6 +443,9 @@ def _request_from_params(
         danger=danger,
         # "" is the parameter's stand-in for omitted (see BaseParam).
         base=base or None,
+        isolation=isolation,
+        # "" is the parameter's stand-in for an omitted or null start_point.
+        start_point=start_point or None,
     )
 
 
@@ -584,7 +621,10 @@ def _build_server(
             "For a second opinion, start_run the same plan, research, brainstorm or review task once per "
             "provider, each with a model from its own catalog, then wait_run(task_ids=[both task_ids]) until "
             "pending_task_ids is empty and compare the two results; it spends both providers' usage, and gemini "
-            "runs only on macOS."
+            "runs only on macOS. "
+            "build (and start_run with tool build) accepts isolation='worktree' to work on a new branch in its "
+            "own git worktree instead of the caller's checkout; the result's isolation names the worktree and "
+            "branch holding the uncommitted changes."
         )
         + options,
     )
@@ -707,6 +747,8 @@ def _build_server(
         description=(
             "Implement a change, run focused verification, and report the changed files with diffs. "
             f"Workspace-write, but {_PROTECTED_PATHS_PHRASE}; commits are forbidden. "
+            "isolation='worktree' works on a new branch in a git worktree under .dobby/worktrees instead of "
+            "repo_root and leaves the changes there uncommitted for you to review and merge. "
             f"{_recommended_timeout_phrase(ToolName.BUILD)}"
         ),
     )
@@ -722,6 +764,8 @@ def _build_server(
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
         danger: DangerParam = DEFAULT_DANGER,
+        isolation: IsolationParam = Isolation.NONE,
+        start_point: StartPointParam = "",
         ctx: Context | None = None,
     ) -> ToolResponse:
         request, usage_warnings = await _launchable(
@@ -736,6 +780,8 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
             danger=danger,
+            isolation=isolation,
+            start_point=start_point,
         )
         return await runner.run(ToolName.BUILD, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -897,6 +943,8 @@ def _build_server(
         agents: ReviewAgentsParam = None,
         danger: DangerParam = DEFAULT_DANGER,
         base: BaseParam = "",
+        isolation: IsolationParam = Isolation.NONE,
+        start_point: StartPointParam = "",
         ctx: Context | None = None,
     ) -> AsyncRunHandle:
         effective_timeout_seconds = _effective_start_run_timeout(
@@ -918,6 +966,8 @@ def _build_server(
             agents=agents,
             danger=danger,
             base=base,
+            isolation=isolation,
+            start_point=start_point,
         )
         spec = runner.prepare(tool, request, warnings=usage_warnings)
         return background_runs.start(spec)
