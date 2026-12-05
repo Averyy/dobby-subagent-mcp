@@ -128,10 +128,17 @@ Dobby carries no model list. Options are read live, cached for 10 minutes, and r
 | --- | --- | --- |
 | Source | `codex debug models` | `agy models` |
 | `model` | catalog slug | family, such as `gemini-4-neon` (the effort suffix is `reasoning_effort`) |
-| Not offered | hidden entries | non-Gemini models and orchestrators |
+| Not offered | hidden entries and older models | non-Gemini models, orchestrators and older models |
 | Suggested | the model in your Codex config, else the catalog's first | the model in your `agy` settings, else the first listed |
 
+Only the newest models are offered. A model is older when the same catalog lists a newer version of it (`gpt-6.1-sol` beside `gpt-6.2-sol`), or a newer major version under the same prefix (`gpt-5.6-luna` beside any `gpt-6`), or when Codex itself describes it as legacy or previous-generation. Asking for an older model fails with the current options, and an older model in your own settings is never suggested. Codex's description of each model, which says what it is for, appears in the options.
+
 A missing or invalid choice fails before any worker starts, and the error lists the valid options. The server instructions list the options as of startup; a catalog not loaded within 10 seconds is named as still loading.
+
+Which to pick, as of December 2026, following OpenAI's and Google's own guidance:
+
+- **Codex:** `gpt-6.2-sol` for everyday coding, pull request review and revising code after feedback; `gpt-6.2-astra` for the hardest work, such as tracing a bug across services or a research question across sources.
+- **Gemini:** `gemini-4-neon` for most work, which Google positions as better, cheaper and faster than `gemini-4-carbon`; `gemini-4-hydrogen` for fast, simple tasks.
 
 ### Defaults
 

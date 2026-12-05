@@ -6,6 +6,7 @@ All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
 - Require the MCP Python SDK 2.3.0 or newer and pydantic 2.14.4 or newer, the releases every test now runs against. Earlier 2.x SDK releases are no longer tested.
 - Support Python 3.15.
+- Offer only the newest models. A model the same catalog lists in a newer version (`gpt-6.1-sol` beside `gpt-6.2-sol`), or in an older major version, or that Codex describes as legacy or previous-generation, is no longer offered or suggested, and asking for one fails with the current options. The options in the server instructions and in errors now include Codex's description of what each model is for.
 
 ## 0.2.0 - 2026-12-05
 

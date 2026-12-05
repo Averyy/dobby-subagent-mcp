@@ -452,7 +452,8 @@ class ModelInfo(BaseModel):
 class ProviderModels(BaseModel):
     provider: Provider
     suggested_model: str | None = Field(
-        default=None, description="The model in the user's own CLI settings, else the catalog's first."
+        default=None,
+        description="The model in the user's own CLI settings, else the catalog's first; never an older model.",
     )
     models: list[ModelInfo] = Field(default_factory=list)
     error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")

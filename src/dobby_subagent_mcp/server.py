@@ -847,8 +847,9 @@ def _build_server(
         structured_output=True,
         description=(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
-            "`codex debug models` and `agy models` and cached for 10 minutes. Use it to choose provider and "
-            "model for a worker tool or start_run. A provider whose catalog cannot be read reports why in error."
+            "`codex debug models` and `agy models` and cached for 10 minutes. Only the newest models are offered; "
+            "each Codex model's description says what it is for. Use it to choose provider and model for a "
+            "worker tool or start_run. A provider whose catalog cannot be read reports why in error."
         ),
     )
     @_report_input_errors

@@ -26,7 +26,7 @@ Worker params:
 
 Control tools:
 
-- `list_models(provider?, repo_root?)`: models, their efforts and the suggested model per provider, read live from `codex debug models` / `agy models` and cached 10 min. `repo_root` is accepted and ignored. A provider whose catalog fails reports `error`. Gemini `model` is the family without the effort suffix.
+- `list_models(provider?, repo_root?)`: models, their efforts and the suggested model per provider, read live from `codex debug models` / `agy models` and cached 10 min. `repo_root` is accepted and ignored. A provider whose catalog fails reports `error`. Gemini `model` is the family without the effort suffix. Only the newest models are offered: one the same catalog lists in a newer version, or a newer major version, or that Codex calls legacy or previous-generation, is refused with the current options. For Codex prefer `gpt-6.2-sol` for everyday work and `gpt-6.2-astra` for the hardest; for Gemini `gemini-4-neon`, or `gemini-4-hydrogen` for fast, simple tasks (December 2026).
 - `start_run(tool, prompt, repo_root, provider, model, ...)`: any worker tool's params plus `tool`; runs it in the background and returns an AsyncRunHandle at once.
 - `wait_run(repo_root, task_id? | task_ids?, timeout_seconds=540)`: blocks until a run finishes. See below.
 - `get_run(task_id, repo_root)`: non-blocking state and, once finished, the final result. Falls back to artifacts on disk.

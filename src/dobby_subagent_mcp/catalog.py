@@ -1,13 +1,15 @@
 """Live model catalogs, read from each worker CLI.
 
 Dobby carries no model list. Every model and effort level comes from the CLI
-that will run it, so a new release needs no Dobby change. The "suggested" model
+that will run it, so a new release needs no Dobby change. Only the newest
+models are offered: one the same catalog lists in a newer version, or that the
+CLI itself calls legacy or previous-generation, is not. The "suggested" model
 comes from the user's own CLI settings, falling back to the catalog's ordering.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 import json
@@ -34,6 +36,11 @@ _GEMINI_LINE_RE = re.compile(r"^(?P<slug>[a-z0-9][a-z0-9.\-]*)\s+(?P<label>\S.*?
 _GEMINI_EFFORT_SUFFIX_RE = re.compile(r"^(?P<family>.+)-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$")
 _GEMINI_LABEL_EFFORT_RE = re.compile(r"^(?P<name>.*?)\s*\([^()]*\)$")
 _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# A model slug that names its version, such as gpt-6.2-sol or gemini-4-neon:
+# a maker prefix, a dotted version, then the model line.
+_VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)-(?P<line>[a-z][a-z0-9-]*)$")
+# How `codex debug models` describes a model a newer one replaces.
+_OLDER_MODEL_DESCRIPTIONS = ("legacy", "previous generation")
 
 
 class CatalogError(RuntimeError):
@@ -52,6 +59,8 @@ class Catalog:
     provider: Provider
     models: tuple[ModelOption, ...]
     suggested_model: str
+    # Models the CLI still lists that a newer one in the same catalog replaces.
+    older_models: frozenset[str] = frozenset()
 
     def find(self, model: str) -> ModelOption | None:
         return next((option for option in self.models if option.model == model), None)
@@ -60,8 +69,53 @@ class Catalog:
         parts = []
         for option in self.models:
             marker = " (suggested)" if option.model == self.suggested_model else ""
-            parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]")
+            # Codex describes what each model is for; agy's description is
+            # only the model's display name.
+            purpose = (
+                f": {option.description.rstrip('.')}" if self.provider == Provider.CODEX and option.description else ""
+            )
+            parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]{purpose}")
         return f"{self.provider.value}: " + "; ".join(parts)
+
+
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def _replaced_by_newer(models: Iterable[str]) -> set[str]:
+    """The models a newer one in the same catalog replaces.
+
+    A slug such as ``gpt-6.1-sol`` or ``gemini-4-neon`` names a version and a
+    model line. It is replaced when the catalog lists a newer version of the
+    same line (``gpt-6.2-sol``), or a newer major version under the same
+    prefix (any ``gpt-6.x`` replaces every ``gpt-5.x``), since lines are
+    renamed between generations. A slug without a version is never replaced.
+    """
+    parsed: dict[str, tuple[str, tuple[int, ...], str]] = {}
+    for model in models:
+        match = _VERSIONED_SLUG_RE.match(model)
+        if match is not None:
+            parsed[model] = (match["prefix"], _version(match["version"]), match["line"])
+    newest_line: dict[tuple[str, str], tuple[int, ...]] = {}
+    newest_major: dict[str, int] = {}
+    for prefix, version, line in parsed.values():
+        newest_line[(prefix, line)] = max(newest_line.get((prefix, line), version), version)
+        newest_major[prefix] = max(newest_major.get(prefix, version[0]), version[0])
+    return {
+        model
+        for model, (prefix, version, line) in parsed.items()
+        if version < newest_line[(prefix, line)] or version[0] < newest_major[prefix]
+    }
+
+
+def _newest(
+    options: tuple[ModelOption, ...], older: set[str]
+) -> tuple[tuple[ModelOption, ...], frozenset[str]]:
+    """``options`` without the ``older`` ones, unless that would leave none."""
+    current = tuple(option for option in options if option.model not in older)
+    if not current:
+        return options, frozenset()
+    return current, frozenset(older)
 
 
 def _ordered_efforts(efforts: set[str] | list[str]) -> tuple[str, ...]:
@@ -97,9 +151,13 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
         raise CatalogError(f"Unrecognised `codex debug models` output: {type(exc).__name__}: {exc}") from exc
     if not options:
         raise CatalogError("`codex debug models` listed no visible models")
+    older = _replaced_by_newer(option.model for option in options) | {
+        option.model for option in options if option.description.lower().startswith(_OLDER_MODEL_DESCRIPTIONS)
+    }
+    options, older_models = _newest(options, older)
     names = {option.model for option in options}
     suggested = configured_model if configured_model in names else options[0].model
-    return Catalog(Provider.CODEX, options, suggested)
+    return Catalog(Provider.CODEX, options, suggested, older_models)
 
 
 def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> Catalog:
@@ -131,12 +189,16 @@ def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> C
         label_families[label] = family
     if not efforts:
         raise CatalogError("`agy models` listed no Gemini models with effort levels")
-    options = tuple(
-        ModelOption(model=family, efforts=_ordered_efforts(levels), description=labels[family])
-        for family, levels in efforts.items()
+    options, older_models = _newest(
+        tuple(
+            ModelOption(model=family, efforts=_ordered_efforts(levels), description=labels[family])
+            for family, levels in efforts.items()
+        ),
+        _replaced_by_newer(efforts),
     )
-    suggested = label_families.get(configured_label or "", options[0].model)
-    return Catalog(Provider.GEMINI, options, suggested)
+    configured = label_families.get(configured_label or "")
+    suggested = configured if configured in {option.model for option in options} else options[0].model
+    return Catalog(Provider.GEMINI, options, suggested, older_models)
 
 
 def _configured_codex_model() -> str | None:
@@ -329,6 +391,11 @@ class CatalogService:
         if not model:
             raise InvocationValidationError(f"model is required. Options:\n{catalog.describe()}")
         option = catalog.find(model)
+        if option is None and model in catalog.older_models:
+            raise InvocationValidationError(
+                f"`{model}` is an older {chosen.value} model, and Dobby offers only the newest. "
+                f"Options:\n{catalog.describe()}"
+            )
         if option is None:
             raise InvocationValidationError(
                 f"Unknown {chosen.value} model `{model}`. Options:\n{catalog.describe()}"

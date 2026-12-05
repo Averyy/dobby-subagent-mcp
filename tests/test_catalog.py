@@ -105,6 +105,155 @@ def test_gemini_suggestion_matches_the_label_in_agy_settings() -> None:
     assert parse_gemini_catalog(GEMINI_TEXT, "Gemini 4 Carbon (Medium)").suggested_model == "gemini-4-carbon"
 
 
+def _versioned_codex_payload() -> str:
+    """Shaped like codex-cli 0.174's catalog, which still lists earlier generations."""
+
+    def entry(slug: str, priority: int, description: str) -> dict:
+        return {
+            "slug": slug,
+            "priority": priority,
+            "visibility": "list",
+            "description": description,
+            "supported_reasoning_levels": [{"effort": "medium"}],
+        }
+
+    return json.dumps(
+        {
+            "models": [
+                entry("gpt-6.2-sol", 1, "Fast, go-to model for coding and everyday work."),
+                entry("gpt-6.2-astra", 2, "Our most capable model for complex coding and professional work."),
+                entry("gpt-6.1-terra", 3, "Efficient model that excels at visual understanding and computer use."),
+                entry("gpt-6.1-sol", 5, "Previous generation model for coding and everyday work."),
+                entry("gpt-6-astra", 6, "Previous generation model for complex coding and professional work."),
+                entry("gpt-6-sol", 7, "Legacy model for coding and everyday work."),
+                entry("gpt-6-luna", 8, "Fast and affordable model for easier tasks."),
+                entry("gpt-5.6-luna", 11, "Legacy fast model for simpler tasks."),
+            ]
+        }
+    )
+
+
+def test_codex_offers_only_the_newest_version_of_each_model_line() -> None:
+    catalog = parse_codex_catalog(_versioned_codex_payload())
+
+    assert [m.model for m in catalog.models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
+    assert catalog.older_models == {"gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna"}
+    assert catalog.suggested_model == "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize("configured, suggested", [("gpt-6.2-astra", "gpt-6.2-astra"), ("gpt-6-sol", "gpt-6.2-sol")])
+def test_an_older_configured_codex_model_is_never_suggested(configured: str, suggested: str) -> None:
+    assert parse_codex_catalog(_versioned_codex_payload(), configured).suggested_model == suggested
+
+
+@pytest.mark.parametrize(
+    "description, offered",
+    [
+        ("Legacy model for coding.", False),
+        ("Previous generation model for coding.", False),
+        ("PREVIOUS GENERATION model.", False),
+        ("Fast model, replacing the legacy one.", True),
+        ("", True),
+    ],
+)
+def test_a_model_codex_calls_legacy_or_previous_generation_is_not_offered(description: str, offered: bool) -> None:
+    """The newest of its line, but Codex itself says a newer model replaces it."""
+    levels = [{"effort": "medium"}]
+    payload = json.dumps(
+        {
+            "models": [
+                {"slug": "gpt-7-sol", "priority": 1, "description": "Current", "supported_reasoning_levels": levels},
+                {"slug": "gpt-7-terra", "priority": 2, "description": description, "supported_reasoning_levels": levels},
+            ]
+        }
+    )
+
+    catalog = parse_codex_catalog(payload)
+
+    assert ("gpt-7-terra" in [m.model for m in catalog.models]) is offered
+    assert ("gpt-7-terra" in catalog.older_models) is not offered
+
+
+@pytest.mark.parametrize(
+    "slugs, offered",
+    [
+        # Versions compare as numbers, not text.
+        (["gpt-6.9-sol", "gpt-6.10-sol"], ["gpt-6.10-sol"]),
+        (["gpt-6-sol", "gpt-6.2-sol"], ["gpt-6.2-sol"]),
+        # A newer major version replaces every line of an older one.
+        (["gpt-6-luna", "gpt-5.6-luna", "gpt-5.9-nova"], ["gpt-6-luna"]),
+        # Separate prefixes and lines never replace each other.
+        (["gpt-6.2-sol", "gpt-6.1-terra", "o-9-mini"], ["gpt-6.2-sol", "gpt-6.1-terra", "o-9-mini"]),
+        # A slug without a version is never replaced.
+        (["gpt-reserve", "codex-auto-review", "gpt-6-sol"], ["gpt-reserve", "codex-auto-review", "gpt-6-sol"]),
+    ],
+)
+def test_only_a_newer_version_in_the_same_catalog_replaces_a_model(slugs: list[str], offered: list[str]) -> None:
+    levels = [{"effort": "medium"}]
+    payload = json.dumps(
+        {"models": [{"slug": s, "priority": i, "supported_reasoning_levels": levels} for i, s in enumerate(slugs)]}
+    )
+
+    catalog = parse_codex_catalog(payload)
+
+    assert [m.model for m in catalog.models] == offered
+    assert catalog.older_models == set(slugs) - set(offered)
+
+
+def test_a_catalog_of_only_older_models_still_offers_them() -> None:
+    """Better an older model than none: the CLI may label its only model legacy."""
+    levels = [{"effort": "medium"}]
+    payload = json.dumps(
+        {"models": [{"slug": "gpt-6-sol", "description": "Legacy model.", "supported_reasoning_levels": levels}]}
+    )
+
+    catalog = parse_codex_catalog(payload)
+
+    assert [m.model for m in catalog.models] == ["gpt-6-sol"]
+    assert catalog.older_models == frozenset()
+
+
+def test_gemini_offers_only_the_newest_generation() -> None:
+    text = GEMINI_TEXT + "gemini-3-pro-high\tGemini 3 Pro (High)\ngemini-3.5-flash-low\tGemini 3.5 Flash (Low)\n"
+
+    catalog = parse_gemini_catalog(text, "Gemini 3 Pro (High)")
+
+    assert [m.model for m in catalog.models] == ["gemini-4-neon", "gemini-4-carbon"]
+    assert catalog.older_models == {"gemini-3-pro", "gemini-3.5-flash"}
+    # The model in agy's settings is older, so the newest is suggested instead.
+    assert catalog.suggested_model == "gemini-4-neon"
+
+
+def test_an_older_model_is_refused_with_the_current_options() -> None:
+    service = CatalogService({Provider.CODEX: lambda: parse_codex_catalog(_versioned_codex_payload())})
+
+    with pytest.raises(InvocationValidationError) as raised:
+        service.choose("codex", "gpt-6-sol", None)
+
+    message = str(raised.value)
+    assert message.startswith("`gpt-6-sol` is an older codex model, and Dobby offers only the newest. Options:\n")
+    assert "gpt-6.2-astra [medium]: Our most capable model for complex coding and professional work;" in message
+    assert "gpt-6-sol [" not in message
+    # A model the CLI never listed is still just unknown.
+    with pytest.raises(InvocationValidationError, match="Unknown codex model `gpt-9-sol`"):
+        service.choose("codex", "gpt-9-sol", None)
+
+
+def test_only_codex_descriptions_say_what_each_model_is_for() -> None:
+    """agy's description is the model's display name, which adds nothing to its slug."""
+    codex = parse_codex_catalog(_versioned_codex_payload()).describe()
+    gemini = parse_gemini_catalog(GEMINI_TEXT).describe()
+
+    assert codex.startswith(
+        "codex: gpt-6.2-sol (suggested) [medium]: Fast, go-to model for coding and everyday work; gpt-6.2-astra [medium]: "
+    )
+    assert codex.endswith("gpt-6-luna [medium]: Fast and affordable model for easier tasks")
+    assert gemini == "gemini: gemini-4-neon (suggested) [low, high]; gemini-4-carbon [medium]"
+    # A model without a description gets no separator.
+    bare = Catalog(Provider.CODEX, (ModelOption("m", ("low",), ""), ModelOption("n", ("low",), "N.")), "m")
+    assert bare.describe() == "codex: m (suggested) [low]; n [low]: N"
+
+
 def test_the_configured_codex_model_comes_from_the_users_config_even_through_a_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
