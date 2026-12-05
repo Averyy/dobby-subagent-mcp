@@ -40,6 +40,7 @@ from dobby_subagent_mcp.reverse_engineer_details import (
     reverse_engineer_failure_details,
 )
 from dobby_subagent_mcp.review_common import rerun_lens_next_steps, review_details_for_spec
+from dobby_subagent_mcp.worktrees import current_isolation_details
 
 
 SNAPSHOT_INCOMPLETE_WARNING = "Post-run repo snapshot timed out; repo change verification may be incomplete"
@@ -136,7 +137,7 @@ def blocked_response(
         completeness=Completeness.BLOCKED,
         artifact_paths=spec.artifacts.as_public_dict(),
         sandbox_violations=[summary] if sandbox_violation else [],
-        repo_root=str(spec.repo_root),
+        repo_root=str(spec.caller_root),
         exit_code=None,
         duration_ms=duration_ms,
         warnings=[summary],
@@ -148,6 +149,7 @@ def blocked_response(
         stop_reason=stop_reason,
         review_details=review_details_for_spec(spec),
         reverse_engineer_details=reverse_engineer_failure_details(spec, launched=launched),
+        isolation=current_isolation_details(spec),
     )
 
 
@@ -406,7 +408,9 @@ async def finalize_run(
         file_diffs=file_diffs,
         artifact_paths=spec.artifacts.as_public_dict(),
         sandbox_violations=verdict.sandbox_violations,
-        repo_root=str(spec.repo_root),
+        # The caller's checkout even for an isolated build, whose worktree
+        # ``isolation`` names: lookups take the caller's root.
+        repo_root=str(spec.caller_root),
         exit_code=run.exit_code,
         duration_ms=run.duration_ms,
         warnings=warnings,
@@ -417,4 +421,5 @@ async def finalize_run(
         stop_reason=verdict.stop_reason,
         review_details=details,
         reverse_engineer_details=reverse_engineer_details_for_run(spec, events=outcome.events),
+        isolation=current_isolation_details(spec),
     )

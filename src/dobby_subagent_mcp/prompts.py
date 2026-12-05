@@ -12,6 +12,7 @@ from dobby_subagent_mcp.models import (
     Provider,
     READ_ONLY_TOOLS,
     ToolName,
+    WorktreeIsolation,
 )
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 
@@ -21,6 +22,29 @@ from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 _MCP_TOOL_TOKEN = re.compile(r"<mcp:([A-Za-z0-9_-]+):([A-Za-z0-9_*-]+)>")
 _GHIDRA_HELPER_TOKEN = "<ghidra-helper-fallback>\n"
 _GHIDRA_BRIDGE_SCRIPT = "bridge_mcp_ghidra.py"
+
+
+def _isolation_note(isolation: WorktreeIsolation | None) -> str:
+    """The shared prompt's isolated-worktree section, blank lines around it; one blank line when not isolated."""
+    if isolation is None:
+        return ""
+    worktree = isolation.worktree
+    caller = isolation.caller_root
+    lines = [
+        "",
+        "Isolated worktree:",
+        f"- You work in {worktree}, a git worktree of {caller} on the new branch {isolation.branch}, checked out "
+        f"at commit {isolation.start_commit}. {caller} itself is not writable.",
+        "- The worktree holds committed files only: uncommitted changes in the main checkout and ignored files "
+        "such as .venv and node_modules are not in it. Install dependencies in the worktree if verification "
+        "needs them.",
+        "- Never use the main checkout's .venv, node_modules or other environments: they run that checkout's "
+        "code, not the worktree's.",
+        f"- A path under {caller} in the task or the context names the same file under {worktree}.",
+        "- Do not commit: leave your changes uncommitted in the worktree for Claude to review.",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def _mcp_tool_reference(provider: Provider, server: str, tool: str) -> str:
@@ -98,6 +122,7 @@ class PromptLoader:
         worker_name: str = "Codex",
         provider: Provider = Provider.CODEX,
         ghidra_helper_root: Path | None = None,
+        isolation: WorktreeIsolation | None = None,
     ) -> RenderedPrompt:
         """Render the worker prompt and report what it actually embedded.
 
@@ -109,7 +134,8 @@ class PromptLoader:
 
         MCP tools are spelled the way ``provider``'s worker calls them. The
         Ghidra helper fallback is offered only when ``ghidra_helper_root``, a
-        mounted root holding the bridge helper, is part of the run.
+        mounted root holding the bridge helper, is part of the run. An
+        isolated build's prompt says where its worktree is and what it holds.
         """
         subagent_assignments: dict[str, ReviewAssignment] = {}
         tool_prompt = self._provider_text(self.load(f"{tool.value}.md").strip(), provider, ghidra_helper_root)
@@ -179,6 +205,7 @@ class PromptLoader:
             ghidra_available="yes" if ghidra_available else "no",
             danger_mode="true" if request.danger else "false",
             timeout_seconds=request.timeout_seconds,
+            isolation_note=_isolation_note(isolation),
         )
         return RenderedPrompt(
             text="\n\n".join([tool_prompt, shared_rendered]).strip() + "\n",

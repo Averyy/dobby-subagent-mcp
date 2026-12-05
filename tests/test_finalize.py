@@ -40,6 +40,7 @@ from dobby_subagent_mcp.models import (
     StopReason,
     ToolName,
     WorkerResult,
+    WorktreeIsolation,
 )
 from dobby_subagent_mcp.paths import create_run_artifacts
 
@@ -183,6 +184,56 @@ async def test_a_mutating_worker_is_taken_at_its_word_only_outside_the_repositor
     )
 
     assert response.files_changed == ["real.txt", "/elsewhere/notes.txt"]
+
+
+def _isolated_spec(tmp_path: Path) -> ResolvedInvocation:
+    """A build whose worker runs in a worktree inside the caller's checkout, ``tmp_path``."""
+    worktree = tmp_path / ".dobby" / "worktrees" / "task"
+    return _spec(tmp_path, ToolName.BUILD).model_copy(
+        update={
+            "repo_root": worktree,
+            "isolation": WorktreeIsolation(
+                caller_root=tmp_path,
+                worktree=worktree,
+                branch="dobby/task",
+                start_point="HEAD",
+                start_commit="c" * 40,
+            ),
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_isolated_build_reports_the_callers_checkout_and_its_worktree(tmp_path: Path) -> None:
+    spec = _isolated_spec(tmp_path)
+    worktree = spec.repo_root
+    worktree.mkdir(parents=True)
+
+    response = await _finalize(spec, WorkerOutcome(worker_result=_worker(files_changed=["/elsewhere/notes.txt"])))
+
+    assert response.repo_root == str(tmp_path)
+    assert response.files_changed == ["/elsewhere/notes.txt"]
+    assert response.isolation is not None
+    assert response.isolation.model_dump() == {
+        "worktree_path": str(worktree), "branch": "dobby/task", "start_commit": "c" * 40,
+    }
+    blocked = blocked_response(spec, "stopped", stop_reason=StopReason.CANCELLED)
+    assert blocked.repo_root == str(tmp_path) and blocked.isolation == response.isolation
+
+    worktree.rmdir()
+    gone = await _finalize(spec, WorkerOutcome(worker_result=_worker()))
+    assert gone.isolation is not None
+    assert (gone.isolation.worktree_path, gone.isolation.branch) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_build_without_isolation_reports_none(tmp_path: Path) -> None:
+    spec = _spec(tmp_path, ToolName.BUILD)
+
+    response = await _finalize(spec, WorkerOutcome(worker_result=_worker()))
+
+    assert response.isolation is None and response.repo_root == str(tmp_path)
+    assert blocked_response(spec, "stopped", stop_reason=StopReason.CANCELLED).isolation is None
 
 
 @pytest.mark.parametrize(

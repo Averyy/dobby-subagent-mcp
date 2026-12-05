@@ -23,6 +23,7 @@ import unicodedata
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.git_commands import git_code_paths as _git_code_paths
 from dobby_subagent_mcp.git_commands import git_worktrees
+from dobby_subagent_mcp.models import DOBBY_DIRNAME
 
 
 def folded_parts(path: Path) -> tuple[str, ...]:
@@ -79,14 +80,28 @@ def git_paths(git_roots: Iterable[Path], write_roots: Sequence[Path]) -> GitPath
     resolves a relative hooks path against that worktree's own top level.
     Each as configured and as it resolves now, kept when it lies inside one
     of ``write_roots``.
+
+    Another worktree inside the ``.dobby`` of one of ``write_roots``, as
+    configured or as it resolves, is left out: its ``.git`` entry and code
+    paths alike. Those are Dobby's isolated builds (``.dobby/worktrees/<task
+    id>``), which Dobby creates and removes while other runs in the
+    repository are going on, so comparing them would fail those runs. Both
+    providers keep ``.dobby`` read-only for every worker without ``danger``,
+    so no such worker can reach them. Each of ``git_roots`` is looked up
+    whatever it is, so an isolated run keeps its own worktree protected.
     """
     entries: list[Path] = []
     code: list[Path] = []
     looked_up: set[str] = set()
+    dobby_directories = [root / DOBBY_DIRNAME for root in write_roots]
 
     def reached(path: Path) -> list[Path]:
         candidates = (Path(os.path.normpath(path)), Path(os.path.realpath(path)))
         return [candidate for candidate in candidates if within_any(candidate, write_roots)]
+
+    def isolated_build(worktree: Path) -> bool:
+        candidates = (Path(os.path.normpath(worktree)), Path(os.path.realpath(worktree)))
+        return any(within_any(candidate, dobby_directories) for candidate in candidates)
 
     def look_up(directory: Path) -> bool:
         looked_up.add(os.path.realpath(directory))
@@ -99,6 +114,8 @@ def git_paths(git_roots: Iterable[Path], write_roots: Sequence[Path]) -> GitPath
         if not look_up(root):
             continue
         for worktree in git_worktrees(root):
+            if isolated_build(worktree):
+                continue
             entries.extend(reached(worktree / ".git"))
             if os.path.realpath(worktree) not in looked_up:
                 look_up(worktree)

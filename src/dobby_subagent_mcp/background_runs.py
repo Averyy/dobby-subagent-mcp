@@ -59,7 +59,9 @@ class BackgroundRunManager:
     def start(self, spec: ResolvedInvocation) -> AsyncRunHandle:
         self._prune_finished_entries()
         task_id = spec.artifacts.run_dir.name
-        key = self._key(spec.repo_root, task_id)
+        # The caller's checkout, which every lookup names, even for an
+        # isolated build whose worker runs in a worktree.
+        key = self._key(spec.caller_root, task_id)
 
         # Sink resolves the entry from the manager registry at call time,
         # avoiding the chicken-and-egg between entry, task, and sink. The
@@ -96,7 +98,7 @@ class BackgroundRunManager:
                 f"get_run(task_id='{task_id}') for a non-blocking peek. This run is "
                 "managed only by the dobby wait_run/get_run/list_runs tools."
             ),
-            repo_root=str(spec.repo_root),
+            repo_root=str(spec.caller_root),
             artifact_paths=spec.artifacts.as_public_dict(),
             provider=spec.provider,
             model=spec.model,

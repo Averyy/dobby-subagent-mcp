@@ -30,6 +30,7 @@ from dobby_subagent_mcp.models import (
     RunStatus,
     StopReason,
     ToolName,
+    WorktreeIsolation,
 )
 from dobby_subagent_mcp.server import create_runner
 from dobby_subagent_mcp.review_agents import (
@@ -1255,6 +1256,78 @@ async def test_a_codex_run_refuses_an_unreadable_repository_config_before_anythi
     assert response.stop_reason == StopReason.ERROR
     assert response.summary.startswith(f"{repo_root.resolve() / '.codex' / 'config.toml'} is a symbolic link")
     assert response.sandbox_violations == []
+
+
+def test_an_isolated_build_turns_off_the_servers_of_the_callers_checkout_too(tmp_path: Path) -> None:
+    """The worktree lies inside the caller's checkout, whose .codex/config.toml Codex could load as well."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    caller = tmp_path / "caller"
+    (caller / ".codex").mkdir(parents=True)
+    (caller / ".codex" / "config.toml").write_text('[mcp_servers.caller_only]\ncommand = "caller-server"\n', encoding="utf-8")
+    (spec.repo_root / ".codex").mkdir()
+    (spec.repo_root / ".codex" / "config.toml").write_text(
+        '[mcp_servers.worktree_only]\nurl = "https://example.invalid/mcp"\n', encoding="utf-8"
+    )
+    isolated = spec.model_copy(
+        update={
+            "isolation": WorktreeIsolation(
+                caller_root=caller,
+                worktree=spec.repo_root,
+                branch="dobby/task-1",
+                start_point="HEAD",
+                start_commit="c" * 40,
+            )
+        }
+    )
+
+    def disabled(resolved: ResolvedInvocation) -> dict:
+        command = build_codex_command(
+            resolved, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config
+        )
+        return disabled_mcp_servers(config_values(command))
+
+    assert disabled(isolated) == {
+        "worktree_only": {"enabled": False, "url": "https://example.invalid/mcp"},
+        "caller_only": {"enabled": False, "command": "caller-server"},
+    }
+    assert disabled(spec) == {"worktree_only": {"enabled": False, "url": "https://example.invalid/mcp"}}
+    assert command_module.repository_roots(isolated) == [spec.repo_root, caller]
+    assert command_module.repository_roots(spec) == [spec.repo_root]
+
+
+@pytest.mark.asyncio
+async def test_an_isolated_build_refuses_an_unreadable_config_in_the_callers_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    subprocess.run(["git", *identity, "-C", str(repo_root), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    # Untracked, so only the caller's checkout has it, not the worktree.
+    (repo_root / ".codex").mkdir()
+    (repo_root / ".codex" / "config.toml").symlink_to(tmp_path / "elsewhere.toml")
+
+    async def never_snapshot(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the baseline snapshot ran")
+
+    monkeypatch.setattr(runner_module, "_capture_repo_snapshot_with_deadline", never_snapshot)
+
+    response = await create_runner().run(
+        ToolName.BUILD,
+        InvocationRequest(
+            repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="build", isolation="worktree"
+        ),
+    )
+
+    assert response.status == RunStatus.ERROR
+    assert response.summary.startswith(f"{repo_root.resolve() / '.codex' / 'config.toml'} is a symbolic link")
+    assert response.isolation is not None and response.isolation.worktree_path is None
+    assert not (repo_root / ".dobby" / "worktrees" / response.task_id).exists()
 
 
 @pytest.mark.asyncio

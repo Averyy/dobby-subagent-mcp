@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -82,7 +82,7 @@ def build_codex_command(
         HOOKS_OFF_OVERRIDE,
     ]
     for override in _mcp_disable_overrides(
-        spec.repo_root,
+        repository_roots(spec),
         home_config_path=home_config_path,
         allowed=TOOL_MCP_SERVERS[spec.tool],
         listed=listed_mcp_servers,
@@ -609,8 +609,19 @@ def _write_assigned_agent_config(
     return target
 
 
+def repository_roots(spec: ResolvedInvocation) -> list[Path]:
+    """Each repository whose ``.codex/config.toml`` Codex could load for the run.
+
+    The worker's root, and for an isolated build also the caller's checkout,
+    which holds the worktree.
+    """
+    if spec.isolation is None:
+        return [spec.repo_root]
+    return [spec.repo_root, spec.isolation.caller_root]
+
+
 def _mcp_disable_overrides(
-    repo_root: Path,
+    repo_roots: Path | Sequence[Path],
     *,
     home_config_path: Path | None,
     allowed: tuple[str, ...],
@@ -622,8 +633,8 @@ def _mcp_disable_overrides(
     could act for a read-only worker. Review's allowlist is empty, which also
     avoids having to recognise recursive Dobby aliases or wrappers by name.
 
-    The servers come from the user's config, the repository's
-    ``.codex/config.toml`` and ``listed``, what ``codex mcp list`` reported
+    The servers come from the user's config, the ``.codex/config.toml`` of
+    each of ``repo_roots`` (``repository_roots``) and ``listed``, what ``codex mcp list`` reported
     for the run (``runtime.list_codex_mcp_servers``): that also covers
     ``/etc/codex/config.toml``, a managed profile and a cloud-managed bundle,
     which Dobby does not read itself, but not the repository's own config,
@@ -652,10 +663,10 @@ def _mcp_disable_overrides(
     same.
     """
     home_config = home_config_path or user_codex_config_path()
-    repo_config = repo_codex_config_path(repo_root)
+    roots = [repo_roots] if isinstance(repo_roots, Path) else list(repo_roots)
     sources = [
         (read_user_config(home_config), str(home_config)),
-        (read_repo_codex_config(repo_root), str(repo_config)),
+        *((read_repo_codex_config(root), str(repo_codex_config_path(root))) for root in roots),
     ]
     configured: list[tuple[object, object]] = []
     for read, label in sources:

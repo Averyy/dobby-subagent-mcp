@@ -33,7 +33,7 @@ Execution contract:
 - Model in effect: {model}
 - Reasoning effort in effect: {reasoning_effort}
 - Hard timeout budget: {timeout_seconds} seconds
-
+{isolation_note}
 Read-only execution guidance:
 - In read-only roles, prefer static inspection of code, docs, configs, and existing artifacts before running shell commands.
 - Do not burn time on commands that are likely to fail only because they need temp, cache, or other write access unless the task explicitly requires proving that limitation.

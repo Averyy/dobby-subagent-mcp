@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- `build`, and `start_run` with `tool="build"`, take `isolation="worktree"` and an optional `start_point`: the worker works in a new git worktree, `<repo_root>/.dobby/worktrees/<task-id>`, on a new branch `dobby/<task-id>` at `start_point` (default `HEAD`), and cannot write your checkout. Dobby never commits: the changes stay uncommitted in the worktree, and the response's new `isolation` field (`worktree_path`, `branch`, `start_commit`) and a `next_steps` entry say how to commit, merge and remove them. A run that changes nothing there, or never starts its worker, removes the worktree and branch. Needs git 2.40 or newer. Every other tool rejects both parameters.
+- Other worktrees inside a writable root's `.dobby`, where isolated builds live, are no longer compared as protected paths, so creating or removing one never fails a concurrent run.
+
 ## 0.2.2 - 2026-12-05
 
 - Dobby reads each provider's remaining usage, the 5-hour and weekly limits, from `codex app-server` (ChatGPT sign-in) and `agy usage --json`, and `list_models` reports it as `usage`. A worker call or `start_run` on a provider whose limit is used up is refused before any worker starts, saying when the limit resets; one with under 10% left runs with a warning. A reading that fails never blocks a run.

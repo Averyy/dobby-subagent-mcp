@@ -21,6 +21,7 @@ from conftest import call_unless_blocked
 from dobby_subagent_mcp import repo_state
 from dobby_subagent_mcp.git_commands import git_directories
 from dobby_subagent_mcp.models import RepoSnapshot
+from dobby_subagent_mcp.protected_paths import git_paths, is_within
 from dobby_subagent_mcp.repo_state import (
     _MISSING_PATH_FINGERPRINT,
     _changed_protected_paths,
@@ -549,6 +550,39 @@ def test_another_worktree_inside_a_root_has_its_dot_git_and_hooks_compared(tmp_p
 
     changed = _changed(before, repo)
     assert changed[:2] == [".worktrees/feat/.git", ".worktrees/feat/.husky/_"]
+
+
+def test_dobbys_isolated_worktrees_are_left_out_and_every_other_worktree_counts(tmp_path: Path) -> None:
+    """An isolated build's worktree comes and goes while other runs in the repository are going on."""
+    repo = _committed_repo(tmp_path)
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    isolated = _commit_and_add_worktree(repo, ".dobby/worktrees/x")
+    feat = _commit_and_add_worktree(repo, ".worktrees/feat")
+
+    found = git_paths([repo], [repo])
+
+    assert feat / ".git" in found.worktree_entries
+    assert feat / ".husky" / "_" in found.code
+    assert not any(is_within(path, isolated) for path in [*found.worktree_entries, *found.code])
+    # The isolated build's own run still protects its worktree in full.
+    own = git_paths([isolated], [isolated])
+    assert isolated / ".git" in own.worktree_entries
+    assert isolated / ".husky" / "_" in own.code
+
+
+def test_an_isolated_worktree_coming_and_going_changes_no_protected_path(tmp_path: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    before = _snapshot(repo)
+
+    _commit_and_add_worktree(repo, ".dobby/worktrees/x")
+    assert _changed(before, repo) == []
+    _git(repo, "worktree", "remove", "--force", ".dobby/worktrees/x")
+    assert _changed(before, repo) == []
+
+    # Control: the same worktree anywhere else in the repository is compared.
+    _commit_and_add_worktree(repo, ".worktrees/y")
+    assert _changed(before, repo)[:2] == [".worktrees/y/.git", ".worktrees/y/.husky/_"]
 
 
 def test_the_main_worktree_s_git_directory_is_compared_as_an_entry_only(

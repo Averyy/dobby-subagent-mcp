@@ -14,6 +14,7 @@ from dobby_subagent_mcp.backends.codex.command import (
     _mcp_disable_overrides,
     build_codex_command,
     codex_write_roots,
+    repository_roots,
 )
 from dobby_subagent_mcp.backends.codex.diagnostics import (
     _augment_codex_error,
@@ -162,7 +163,7 @@ class CodexWorker:
         # servers from it that Dobby could not turn off. The user's own file,
         # not the private copy launch reads, so an error names a file they can
         # fix; the copy differs only in rewritten paths.
-        _mcp_disable_overrides(spec.repo_root, home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
+        _mcp_disable_overrides(repository_roots(spec), home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
         # From the private scratch directory: never the repository. With the
         # child's environment, so `codex login status` and `codex mcp list`
         # read the private CODEX_HOME the run will use.
@@ -178,7 +179,7 @@ class CodexWorker:
         # with the run's own overrides, so the servers Dobby already turns
         # off are not contacted for their OAuth status.
         known = _mcp_disable_overrides(
-            spec.repo_root, home_config_path=runtime.home_config_path, allowed=TOOL_MCP_SERVERS[spec.tool]
+            repository_roots(spec), home_config_path=runtime.home_config_path, allowed=TOOL_MCP_SERVERS[spec.tool]
         )
         runtime.listed_mcp_servers.update(
             await list_codex_mcp_servers(
