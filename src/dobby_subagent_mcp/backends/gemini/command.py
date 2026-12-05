@@ -26,6 +26,7 @@ from dobby_subagent_mcp.protected_paths import (
     resolved_target,
     within_any,
 )
+from dobby_subagent_mcp.review_scope import SCOPE_DIRNAME
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS
 
 
@@ -332,6 +333,12 @@ def build_gemini_settings(
         allow.append(_rule("read_file", path))
         if variable is not None:
             env[variable] = str(path)
+    if spec.review_scope is not None:
+        # A review with base reads Dobby's scope file: the one path inside
+        # the private runtime a worker may read, and never write.
+        scope_directory = runtime.private_root / SCOPE_DIRNAME
+        allow.append(_rule("read_file", scope_directory))
+        deny.append(_rule("write_file", scope_directory))
     deny.extend(_system_temp_denials(granted))
     if mcp_server_names:
         allow.extend(f"mcp({name}/*)" for name in mcp_server_names)

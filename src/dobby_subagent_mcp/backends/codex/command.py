@@ -583,6 +583,8 @@ def _write_assigned_agent_config(
                 f"Begin summary exactly with `Dobby assignment {assignment.digest}: ` "
                 "followed by the concise review summary."
             ),
+            # A review with base: how to read the scope file the assignment names.
+            *(["", assignment.scope_note] if assignment.scope_note is not None else []),
         ]
     )
     rendered = "\n".join(

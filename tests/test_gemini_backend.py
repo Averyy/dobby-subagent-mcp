@@ -207,6 +207,33 @@ def test_read_only_rules_grant_reads_and_deny_repo_writes(tmp_path: Path, user_h
     assert settings["agentMode"] == ""
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_review_with_base_may_read_its_scope_file_and_no_other_part_of_the_runtime(
+    tmp_path: Path, user_home: Path, scoped: bool
+) -> None:
+    from dobby_subagent_mcp.models import ReviewScope
+
+    repo = _repo(tmp_path)
+    spec = _spec(repo, ToolName.REVIEW)
+    if scoped:
+        scope = ReviewScope(base="HEAD", base_commit="a" * 40, merge_base="a" * 40, head_commit="a" * 40)
+        spec = spec.model_copy(update={"review_scope": scope})
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    scope_directory = runtime.private_root / "review-scope"
+    allow = settings["permissions"]["allow"]
+    deny = settings["permissions"]["deny"]
+    # Read, and never written: the only grant inside the private runtime besides scratch.
+    assert [rule for rule in allow if str(runtime.private_root) in rule] == [
+        f"write_file({runtime.scratch_root})",
+        *([f"read_file({scope_directory})"] if scoped else []),
+    ]
+    assert (f"write_file({scope_directory})" in deny) is scoped
+    assert f"write_file({scope_directory})" not in allow
+
+
 @pytest.mark.parametrize("tool", list(ToolName))
 def test_every_tool_runs_agy_in_default_mode(tmp_path: Path, user_home: Path, tool: ToolName) -> None:
     repo = _repo(tmp_path)

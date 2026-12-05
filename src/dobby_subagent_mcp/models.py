@@ -192,6 +192,9 @@ DEFAULT_WAIT_RUN_TIMEOUT_SECONDS = 540
 # caps them server-side, so the clamp, the tool prose, and the README must
 # agree.
 MAX_WAIT_RUN_TIMEOUT_SECONDS = 100_000
+# The longest `base` a review accepts: git's own ref names are far shorter,
+# and a revision expression longer than this is no ref a caller types.
+REVIEW_BASE_MAX_LENGTH = 255
 
 
 class InvocationRequest(BaseModel):
@@ -208,6 +211,26 @@ class InvocationRequest(BaseModel):
     reasoning_effort: str | None = None
     agents: list[ReviewAgent] = Field(default_factory=list)
     danger: bool = DEFAULT_DANGER
+    # review only: a git revision; the review covers what changed from the
+    # merge base of it and HEAD to the working tree.
+    base: str | None = None
+
+    @field_validator("base")
+    @classmethod
+    def check_base(cls, value: str | None) -> str | None:
+        """A git revision as the caller typed it, refused before it can reach git as anything but a revision."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("base must not be empty; omit it to review the whole repository")
+        if cleaned.startswith("-"):
+            raise ValueError("base must not start with '-'")
+        if any(character.isspace() or not character.isprintable() for character in cleaned):
+            raise ValueError("base must not contain whitespace or control characters")
+        if len(cleaned) > REVIEW_BASE_MAX_LENGTH:
+            raise ValueError(f"base must be at most {REVIEW_BASE_MAX_LENGTH} characters")
+        return cleaned
 
     @field_validator("files", "extra_roots")
     @classmethod
@@ -286,6 +309,30 @@ class WorkerResult(BaseModel):
     file_diffs: list[FileDiff] = Field(default_factory=list)
 
 
+class ReviewScope(BaseModel):
+    """What a review with ``base`` covered: every change from ``merge_base`` to the working tree."""
+
+    base: str = Field(description="The base the caller passed, as given.")
+    base_commit: str = Field(description="The commit base named when the run started.")
+    merge_base: str = Field(description="The merge base of base and HEAD, the commit the review covers changes from.")
+    head_commit: str = Field(description="HEAD when the run started.")
+    paths: list[str] = Field(
+        default_factory=list,
+        description="The paths files narrowed the review to, relative to repo_root; empty for the whole change.",
+    )
+    changed_files: int | None = Field(
+        default=None, ge=0, description="Changed files the review covered, untracked ones included; null before Dobby listed them."
+    )
+    untracked_files: int | None = Field(
+        default=None, ge=0, description="How many of them are untracked, listed by name and read by the reviewer."
+    )
+    diff_bytes: int | None = Field(default=None, ge=0, description="Size of the diff Dobby gave the reviewers.")
+    omitted_patches: list[str] = Field(
+        default_factory=list,
+        description="Changed files whose patch the diff left out to stay within Dobby's limits; the reviewer read them directly.",
+    )
+
+
 class ReviewDetails(BaseModel):
     requested_review_agents: list[ReviewAgent] = Field(
         default_factory=list,
@@ -326,6 +373,10 @@ class ReviewDetails(BaseModel):
     )
     failed_agents: int | None = Field(
         default=None, ge=0, description="Verified failed lens count."
+    )
+    scope: ReviewScope | None = Field(
+        default=None,
+        description="review with base only: the change the review covered, and which patches its diff left out.",
     )
 
 
@@ -546,6 +597,9 @@ class ResolvedInvocation(BaseModel):
     # Found before the run started, such as a usage limit running low; every
     # response the run persists carries them.
     launch_warnings: list[str] = Field(default_factory=list)
+    # A review with base: the commits it covers, resolved before the run;
+    # the run fills in the counts once Dobby has listed the change.
+    review_scope: ReviewScope | None = None
 
 
 class RepoSnapshot(BaseModel):

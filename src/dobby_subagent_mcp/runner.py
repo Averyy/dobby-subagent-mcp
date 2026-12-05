@@ -73,13 +73,19 @@ from dobby_subagent_mcp.process import (
     _shielded_terminate_process,
     _terminate_process,
 )
-from dobby_subagent_mcp.prompts import PromptLoader
+from dobby_subagent_mcp.prompts import PromptLoader, ReviewScopeDelivery
 from dobby_subagent_mcp.repo_state import (
     _capture_pre_run_contents,
     _capture_repo_snapshot_with_deadline,
     _snapshot_uses_metadata,
 )
 from dobby_subagent_mcp.review_agents import review_uses_orchestrator, selected_review_agents
+from dobby_subagent_mcp.review_scope import (
+    capture_review_scope_with_deadline,
+    finish_review_scope,
+    resolve_review_scope,
+    write_review_scope,
+)
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
 
 
@@ -424,6 +430,21 @@ class DobbyRunner:
             if mutating
             else {}
         )
+        review_scope: ReviewScopeDelivery | None = None
+        if spec.review_scope is not None:
+            # Within the run's budget, in a helper killed at its deadline. The
+            # file lives in the private runtime, which no sandboxed worker can write.
+            try:
+                collected = await capture_review_scope_with_deadline(spec.repo_root, spec.review_scope, deadline)
+                summary, document = finish_review_scope(spec.review_scope, collected)
+                spec = spec.model_copy(update={"review_scope": summary})
+                scope_file = write_review_scope(runtime.private_root, spec.artifacts, document)
+            except asyncio.TimeoutError:
+                return self._timeout_response(spec, started)
+            except RunnerError as exc:
+                # Nothing to review, too much, or git could not list it: no worker is launched.
+                return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
+            review_scope = ReviewScopeDelivery(summary, scope_file.path, scope_file.sha256)
 
         rendered = self.prompts.render_prompt(
             tool=spec.tool,
@@ -444,6 +465,7 @@ class DobbyRunner:
                 if spec.provider == Provider.CODEX and spec.ghidra_available
                 else None
             ),
+            review_scope=review_scope,
         )
         prompt_text = backend.worker_prompt(spec, runtime, rendered)
         try:
@@ -633,6 +655,8 @@ class DobbyRunner:
     def _resolve(self, tool: ToolName, request: InvocationRequest) -> ResolvedInvocation:
         if tool != ToolName.REVIEW and request.agents:
             raise InvocationValidationError("agents is only supported when tool=review")
+        if request.base is not None and tool != ToolName.REVIEW:
+            raise InvocationValidationError("base is only supported when tool=review")
         if request.provider is None or not request.model:
             raise InvocationValidationError("provider and model are required")
         if request.danger and tool not in DANGER_TOOLS:
@@ -643,6 +667,10 @@ class DobbyRunner:
             raise InvocationValidationError("danger is not supported with provider=gemini")
         repo_root = resolve_repo_root(request.repo_root)
         extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+        # Before the run directory exists: a base that names no commit leaves no run behind.
+        review_scope = (
+            resolve_review_scope(repo_root, request.base, request.files) if request.base is not None else None
+        )
         if tool in MUTATING_TOOLS:
             ensure_dobby_ignored(repo_root)
         artifacts = create_run_artifacts(repo_root)
@@ -713,6 +741,7 @@ class DobbyRunner:
             fetchaller_available=fetchaller_available,
             ghidra_available=ghidra_available,
             artifacts=artifacts,
+            review_scope=review_scope,
         )
 
     def _persist_request(self, spec: ResolvedInvocation) -> None:
@@ -736,6 +765,10 @@ class DobbyRunner:
                 "advisory_read_only_roots": [str(path) for path in spec.advisory_read_only_roots],
                 "fetchaller_available": spec.fetchaller_available,
                 "ghidra_available": spec.ghidra_available,
+                # The commits a review with base covers, before the run lists the change.
+                "review_scope": (
+                    spec.review_scope.model_dump(mode="json") if spec.review_scope is not None else None
+                ),
             },
         }
         write_run_artifact_json(spec.artifacts, spec.artifacts.request_json, payload)

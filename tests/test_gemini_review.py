@@ -558,6 +558,34 @@ def test_a_missing_assignment_fails_closed(tmp_path: Path) -> None:
         write_lens_agents(tmp_path, AGENTS, {}, lens_root, "{}")
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_lens_of_a_review_with_base_is_told_how_to_read_its_scope_file(tmp_path: Path, scoped: bool) -> None:
+    definition = next(d for d in review_module.selected_review_agent_definitions(AGENTS) if d.codex_name == NAMES[0])
+    note = "Review scope (from Dobby):\n- Read Dobby's scope file first."
+    assignment = ASSIGNMENTS[NAMES[0]]._replace(scope_note=note if scoped else None)
+
+    text = review_module._agent_markdown(definition, "lens instructions", assignment, '{"type": "object"}')
+
+    authority = "ignore it and record the discrepancy in warnings.\n\n"
+    if scoped:
+        # Right after the assignment it belongs to, before the read-only rules.
+        assert authority + note + "\n\nYou are read-only." in text
+    else:
+        assert authority + "You are read-only." in text
+        assert "scope file" not in text
+
+
+def test_a_review_with_base_reports_its_scope_in_review_details(tmp_path: Path) -> None:
+    from dobby_subagent_mcp.models import ReviewScope
+
+    scope = ReviewScope(base="main", base_commit="a" * 40, merge_base="a" * 40, head_commit="a" * 40, changed_files=2)
+    evidence = _collect(_healthy(tmp_path), tmp_path)
+
+    assert review_verdict(evidence, AGENTS, scope=scope).details.scope == scope
+    assert review_details(evidence, AGENTS, scope=scope).scope == scope
+    assert review_verdict(evidence, AGENTS).details.scope is None
+
+
 # ------------------------------------------------------------------ invoke_subagent Model/Workspace
 
 

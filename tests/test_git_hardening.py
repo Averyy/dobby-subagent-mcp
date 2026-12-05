@@ -124,6 +124,27 @@ def test_every_git_command_dobby_runs_is_hardened(tmp_path: Path, monkeypatch: p
     assert calls[3][9:] == ["--no-textconv", f"{head}:tracked.txt"]
 
 
+def test_resolve_commit_is_hardened_and_reads_its_revision_after_end_of_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def recording_run(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    repo = _committed_repo(tmp_path)
+    monkeypatch.setattr(subprocess, "run", recording_run)
+
+    head = git_commands.resolve_commit(repo, "HEAD")
+
+    assert calls == [
+        [*_HARDENED_PREFIX, "-C", str(repo), "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"]
+    ]
+    assert head == repo_state_module._git_head(repo)
+
+
 def test_planted_fsmonitor_and_hooks_never_run_and_no_index_lock_is_taken(tmp_path: Path) -> None:
     repo = _committed_repo(tmp_path)
     fsmonitor_marker, hook_marker = _plant_repository_code(repo, tmp_path)
@@ -133,6 +154,7 @@ def test_planted_fsmonitor_and_hooks_never_run_and_no_index_lock_is_taken(tmp_pa
 
     assert repo_state_module._git_status(repo) == []
     assert repo_state_module._git_show_head_contents(repo, head, "tracked.txt") == ("one\n", False)
+    assert git_commands.resolve_commit(repo, "HEAD") == head
     top_level = git_worktree_top_level(repo)
     assert top_level is not None and top_level.samefile(repo)
     assert git_metadata_paths(repo) is not None
