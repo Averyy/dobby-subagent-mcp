@@ -33,6 +33,8 @@ from dobby_subagent_mcp.models import (
     MAX_WAIT_RUN_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
     MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
+    RETAINED_SESSION_TTL_SECONDS,
+    FollowUp,
     ModelInfo,
     ModelListResponse,
     ProviderModels,
@@ -47,6 +49,7 @@ from dobby_subagent_mcp.models import (
     parse_review_agents_input,
 )
 from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp.ownership import start_startup_sweep
 from dobby_subagent_mcp.paths import PathResolutionError, resolve_repo_root
 from dobby_subagent_mcp.review_agents import review_agent_assets_root, review_uses_orchestrator
@@ -223,6 +226,59 @@ StartPointParam = Annotated[
 ]
 
 TaskIdParam = Annotated[str, Field(description="A task_id returned by start_run or listed by list_runs.")]
+
+ContinuedTaskIdParam = Annotated[
+    str,
+    Field(
+        description=(
+            "The finished run to continue: a task_id returned by a worker tool, start_run or continue_run, or "
+            "listed by list_runs."
+        )
+    ),
+]
+
+FollowUpPromptParam = Annotated[
+    str,
+    Field(
+        description=(
+            "The follow-up, with one concrete outcome. The worker still has the continued run's task, findings "
+            "and context."
+        )
+    ),
+]
+
+FollowUpTimeoutParam = Annotated[
+    int | None,
+    Field(
+        description=(
+            f"Run budget in seconds, at least {MIN_TIMEOUT_SECONDS}. Omit it for the continued run's tool default; "
+            "a short timeout kills the run, and Dobby returns as soon as the worker finishes."
+        )
+    ),
+]
+
+FollowUpReasoningEffortParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional; defaults to the continued run's effort. Must be a level its model accepts (see list_models)."
+        )
+    ),
+]
+
+CONTINUE_RUN_DESCRIPTION = (
+    "Continue a finished Codex run with a follow-up prompt. The worker picks up its own earlier session with the "
+    "context it already has, instead of starting cold. Starts a new background run and returns its AsyncRunHandle "
+    "at once; block with wait_run(task_id=...), peek with get_run, stop with cancel_run. The follow-up keeps the "
+    "continued run's tool, provider, model, extra roots, review lens and MCP servers. It gets the same sandbox and "
+    "protections, recomputed for the repository as it is now, and its parent_task_id names the continued run. A "
+    f"run's session is kept for {RETAINED_SESSION_TTL_SECONDS // 3600} hours after the run ends (get_run and "
+    "list_runs show continuable_until). Any Dobby server can continue it, any number of times. Each follow-up "
+    "starts from that run's own session, so follow-ups of the same run never see each other. These runs cannot be "
+    "continued: a Gemini run, one still running, one that was cancelled, a multi-agent review, a danger=true run, "
+    "a run that ended in sandbox_violation, and an isolated build (isolation='worktree'). A follow-up to build, validate or reverse_engineer sees the "
+    "working tree as it is now, the earlier edits included, and its files_changed lists only its own changes."
+)
 
 
 ReviewAgentsParam = Annotated[
@@ -607,7 +663,9 @@ def _build_server(
             "working instead of blocking, a Claude Code caller can schedule get_run polls with /loop or "
             "ScheduleWakeup. get_run and list_runs peek without blocking and recover task ids after a "
             "caller-side timeout. cancel_run(repo_root, task_id) stops a background run and returns it as "
-            "get_run would, with stop_reason cancelled. Runs accept no further input once started. In "
+            "get_run would, with stop_reason cancelled. A running run accepts no further input. Once a Codex run "
+            "has finished, continue_run(repo_root, task_id, prompt) starts a background follow-up in its session "
+            f"within {RETAINED_SESSION_TTL_SECONDS // 3600} hours. In "
             "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
             "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
             "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
@@ -972,6 +1030,56 @@ def _build_server(
         spec = runner.prepare(tool, request, warnings=usage_warnings)
         return background_runs.start(spec)
 
+    @server.tool(name="continue_run", structured_output=True, description=CONTINUE_RUN_DESCRIPTION)
+    @_report_input_errors
+    async def continue_run(
+        repo_root: RepoRootParam,
+        task_id: ContinuedTaskIdParam,
+        prompt: FollowUpPromptParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: FollowUpTimeoutParam = None,
+        reasoning_effort: FollowUpReasoningEffortParam = None,
+        ctx: Context | None = None,
+    ) -> AsyncRunHandle:
+        resolved_repo_root = resolve_repo_root(repo_root)
+        running = (
+            background_runs.is_running(resolved_repo_root, task_id) or runner.active_run(task_id) is not None
+        )
+        try:
+            record = await asyncio.to_thread(
+                retained_sessions.load_or_explain, task_id, resolved_repo_root, running=running
+            )
+        except retained_sessions.NotContinuable as exc:
+            raise InvocationValidationError(str(exc)) from None
+        # Opportunistic, off the loop: expired stores go even on a server that never restarts.
+        await asyncio.to_thread(retained_sessions.sweep_quietly)
+        # Only what the kept session records is inherited; everything else,
+        # the sandbox, protections and MCP servers included, is resolved again.
+        request, usage_warnings = await _launchable(
+            tool=record.tool,
+            provider=record.provider.value,
+            model=record.model,
+            reasoning_effort=reasoning_effort or record.reasoning_effort,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=(
+                timeout_seconds if timeout_seconds is not None else DEFAULT_TOOL_TIMEOUT_SECONDS[record.tool]
+            ),
+            extra_roots=record.extra_roots,
+            agents=record.agents,
+            danger=False,
+        )
+        spec = runner.prepare(
+            record.tool,
+            request,
+            warnings=usage_warnings,
+            follow_up=FollowUp(parent_task_id=task_id, session_id=record.session_id),
+        )
+        return background_runs.start(spec)
+
     @server.tool(
         name="list_models",
         structured_output=True,
@@ -1003,7 +1111,9 @@ def _build_server(
         description=(
             "Non-blocking: return a run's state (running, finished, unknown or not_found) and, once finished, "
             "its final ToolResponse in result. Reads .dobby/runs when the run is not live in this server, so it "
-            "also recovers results after a blocking call timed out or the server restarted."
+            "also recovers results after a blocking call timed out or the server restarted. parent_task_id names "
+            "the run a continue_run follow-up continued, and continuable_until says until when continue_run can "
+            "continue a finished run (null when it cannot)."
         ),
     )
     @_report_input_errors
@@ -1086,8 +1196,9 @@ def _build_server(
         structured_output=True,
         description=(
             "List a repository's most recent runs from .dobby/runs, newest first, with each run's task_id, "
-            "provider, tool, state, status, stop_reason and summary. Use it to recover a task_id after a "
-            "caller-side timeout."
+            "provider, tool, state, status, stop_reason, summary, parent_task_id (the run a follow-up continued) "
+            "and continuable_until (until when continue_run can continue it). Use it to recover a task_id after "
+            "a caller-side timeout."
         ),
     )
     @_report_input_errors

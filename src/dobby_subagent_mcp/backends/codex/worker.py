@@ -24,7 +24,7 @@ from dobby_subagent_mcp.backends.codex.diagnostics import (
     _first_meaningful_output_line,
     _stall_diagnostics,
 )
-from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
+from dobby_subagent_mcp.backends.codex.events import codex_session_id, map_codex_chunk
 from dobby_subagent_mcp.backends.codex.rollouts import (
     ReviewRolloutEvidence,
     _quarantined_review_worker_result,
@@ -219,6 +219,9 @@ class CodexWorker:
             review_agent_config_dir=runtime.codex_home / "dobby-agents",
             scratch_root=runtime.scratch_root,
             listed_mcp_servers=runtime.listed_mcp_servers,
+            # A continue_run follow-up forks the continued run's session,
+            # which the runner restored into this run's private home.
+            fork_session_id=spec.follow_up.session_id if spec.follow_up is not None else None,
         )
         # Sessions this worker did not start, such as ones copied in for it to
         # continue, never count toward its tokens.
@@ -302,6 +305,7 @@ class CodexWorker:
             events=tuple(events),
             tokens=tokens,
             tokens_complete=tokens_complete,
+            session_id=codex_session_id(stdout),
         )
 
     def _review_verdict(

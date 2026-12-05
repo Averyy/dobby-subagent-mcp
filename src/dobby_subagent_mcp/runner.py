@@ -12,9 +12,9 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import ownership
+from dobby_subagent_mcp import ownership, retained_sessions
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -47,6 +47,7 @@ from dobby_subagent_mcp.models import (
     MUTATING_TOOLS,
     READ_ONLY_TOOLS,
     RUN_ID_ENV,
+    FollowUp,
     InvocationRequest,
     Isolation,
     Provider,
@@ -127,6 +128,7 @@ _ORPHANED_GROUP_GRACE_SECONDS = 0.25
 _STALL_CHECK_INTERVAL_SECONDS = 15.0
 _POST_RUN_SNAPSHOT_MIN_BUDGET_SECONDS = 20.0
 _LOGGER = get_logger("runner")
+_T = TypeVar("_T")
 
 
 CLIENT_CANCEL_REASON = (
@@ -156,6 +158,9 @@ class ActiveRun:
     # ``(st_dev, st_ino)`` of an isolated build's worktree once Dobby created
     # it, so only that directory is ever handed to git for removal.
     worktree_identity: tuple[int, int] | None = None
+    # The worker's own Codex session, once its output named one: what
+    # continue_run can fork after the run.
+    session_id: str | None = None
 
     @property
     def task_id(self) -> str:
@@ -280,11 +285,23 @@ class DobbyRunner:
 
     # ------------------------------------------------------------ running
     def prepare(
-        self, tool: ToolName, request: InvocationRequest, *, warnings: Sequence[str] = ()
+        self,
+        tool: ToolName,
+        request: InvocationRequest,
+        *,
+        warnings: Sequence[str] = (),
+        follow_up: FollowUp | None = None,
     ) -> ResolvedInvocation:
-        """Resolve a request; ``warnings``, found before the run, go into every response it persists."""
+        """Resolve a request; ``warnings``, found before the run, go into every response it persists.
+
+        ``follow_up`` makes the run a continue_run follow-up of a finished
+        Codex run, forking that run's kept session. Everything else is
+        resolved exactly as for a new run.
+        """
         ensure_not_recursive()
-        return self._resolve(tool, request).model_copy(update={"launch_warnings": list(warnings)})
+        return self._resolve(tool, request, follow_up=follow_up).model_copy(
+            update={"launch_warnings": list(warnings)}
+        )
 
     async def run(
         self,
@@ -355,6 +372,8 @@ class DobbyRunner:
         cancelled = False
         try:
             response = _persist(spec, await self._check_cli_and_run(backend, spec, runtime, started, event_sink, run))
+            # Before the runtime goes: the session lives in its CODEX_HOME.
+            response = await self._keep_session(run, spec, runtime, response)
         except asyncio.CancelledError:
             # The aborted stub describes cancellation accurately on its own,
             # but a cleanup failure during cancellation still has to surface.
@@ -369,6 +388,31 @@ class DobbyRunner:
             response = self._release_runtime(run, spec, runtime, response, failure=failure, cancelled=cancelled)
         assert response is not None
         return response
+
+    async def _keep_session(
+        self, run: ActiveRun, spec: ResolvedInvocation, runtime: PrivateRuntime, response: ToolResponse
+    ) -> ToolResponse:
+        """Keep a finished run's Codex session for continue_run; the response, with a warning if that failed.
+
+        Only the session data moves, out of the private ``CODEX_HOME`` that
+        ``_release_runtime`` removes next. An ineligible run keeps nothing
+        and gets no warning. A cancel arriving meanwhile waits for the move,
+        then drops what it kept: a cancelled run is never continued.
+        """
+        if retained_sessions.retention_refusal(spec, response, run.session_id) is not None:
+            return response
+        codex_home = getattr(runtime, "codex_home", None)
+        if codex_home is None:
+            return response
+        issue = await _in_thread_to_completion(
+            lambda: retained_sessions.retain_and_sweep(spec, run.session_id, codex_home, logger=self.logger),
+            on_cancel=lambda: retained_sessions.discard(spec.artifacts.run_dir.name),
+        )
+        if issue is None:
+            return response
+        return _persist(
+            spec, response.model_copy(update={"warnings": _merge_preserving_order(response.warnings, [issue])})
+        )
 
     def _release_runtime(
         self,
@@ -529,6 +573,20 @@ class DobbyRunner:
         except RunnerError as exc:
             # The CLI is missing, too old, or lacks a feature: not a sandbox problem.
             return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
+        if spec.follow_up is not None:
+            # The continued run's session goes into this run's own new
+            # CODEX_HOME, where `codex exec fork` finds it. A store that is
+            # gone, expired or unusable stops the run: never a cold start.
+            codex_home = getattr(runtime, "codex_home", None)
+            parent_task_id = spec.follow_up.parent_task_id
+            try:
+                if codex_home is None:
+                    raise RunnerError(f"A {spec.provider.value} run cannot continue run {parent_task_id}.")
+                await _in_thread_to_completion(
+                    lambda: retained_sessions.restore(parent_task_id, spec.repo_root, codex_home)
+                )
+            except RunnerError as exc:
+                return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
         return await self._run_worker(
             backend, spec, runtime, started, deadline, event_sink=event_sink, active_run=active_run
         )
@@ -586,27 +644,43 @@ class DobbyRunner:
                 return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
             review_scope = ReviewScopeDelivery(summary, scope_file.path, scope_file.sha256)
 
-        rendered = self.prompts.render_prompt(
-            tool=spec.tool,
-            request=spec.request,
-            repo_root=spec.repo_root,
-            sandbox_roots=spec.sandbox_roots,
-            advisory_read_only_roots=spec.advisory_read_only_roots,
-            model=spec.model,
-            reasoning_effort=spec.reasoning_effort,
-            fetchaller_available=spec.fetchaller_available,
-            ghidra_available=spec.ghidra_available,
-            worker_name=backend.prompt_name,
-            provider=spec.provider,
-            # Only Codex mounts the helper: agy's shell has no network, so it
-            # could not reach the bridge socket anyway.
-            ghidra_helper_root=(
-                ghidra_helper_root(spec.sandbox_roots)
-                if spec.provider == Provider.CODEX and spec.ghidra_available
-                else None
-            ),
-            review_scope=review_scope,
-            isolation=spec.isolation,
+        rendered = (
+            self.prompts.render_follow_up(
+                tool=spec.tool,
+                request=spec.request,
+                repo_root=spec.repo_root,
+                sandbox_roots=spec.sandbox_roots,
+                advisory_read_only_roots=spec.advisory_read_only_roots,
+                model=spec.model,
+                reasoning_effort=spec.reasoning_effort,
+                parent_task_id=spec.follow_up.parent_task_id,
+                worker_name=backend.prompt_name,
+                fetchaller_available=spec.fetchaller_available,
+                ghidra_available=spec.ghidra_available,
+            )
+            if spec.follow_up is not None
+            else self.prompts.render_prompt(
+                tool=spec.tool,
+                request=spec.request,
+                repo_root=spec.repo_root,
+                sandbox_roots=spec.sandbox_roots,
+                advisory_read_only_roots=spec.advisory_read_only_roots,
+                model=spec.model,
+                reasoning_effort=spec.reasoning_effort,
+                fetchaller_available=spec.fetchaller_available,
+                ghidra_available=spec.ghidra_available,
+                worker_name=backend.prompt_name,
+                provider=spec.provider,
+                # Only Codex mounts the helper: agy's shell has no network, so it
+                # could not reach the bridge socket anyway.
+                ghidra_helper_root=(
+                    ghidra_helper_root(spec.sandbox_roots)
+                    if spec.provider == Provider.CODEX and spec.ghidra_available
+                    else None
+                ),
+                review_scope=review_scope,
+                isolation=spec.isolation,
+            )
         )
         prompt_text = backend.worker_prompt(spec, runtime, rendered)
         try:
@@ -624,6 +698,8 @@ class DobbyRunner:
         if read_issues:
             run_exit = dataclasses.replace(run_exit, io_warnings=(*run_exit.io_warnings, *read_issues))
         outcome = await backend.read_outcome(spec, runtime, rendered, run_exit, stdout, stderr)
+        # What continue_run will fork, if the run is kept.
+        active_run.session_id = outcome.session_id
         after = await _post_run_snapshot(
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
@@ -864,7 +940,9 @@ class DobbyRunner:
         )
 
     # ------------------------------------------------------------ resolution
-    def _resolve(self, tool: ToolName, request: InvocationRequest) -> ResolvedInvocation:
+    def _resolve(
+        self, tool: ToolName, request: InvocationRequest, *, follow_up: FollowUp | None = None
+    ) -> ResolvedInvocation:
         if tool != ToolName.REVIEW and request.agents:
             raise InvocationValidationError("agents is only supported when tool=review")
         if request.base is not None and tool != ToolName.REVIEW:
@@ -961,6 +1039,16 @@ class DobbyRunner:
         else:
             reasoning_effort = request.reasoning_effort or default_reasoning_effort(tool)
 
+        # continue_run inherits only what a kept session allows, so none of
+        # these can reach here from it; refused all the same.
+        if follow_up is not None and tool == ToolName.REVIEW and review_uses_orchestrator(request.agents):
+            raise InvocationValidationError("A multi-agent review cannot be a follow-up")
+        if follow_up is not None and request.danger:
+            raise InvocationValidationError("A follow-up never runs with danger=true")
+        if follow_up is not None and request.provider != Provider.CODEX:
+            raise InvocationValidationError("Only a Codex run can be a follow-up")
+        if follow_up is not None and request.isolation != Isolation.NONE:
+            raise InvocationValidationError("A follow-up never runs in an isolated worktree")
         return ResolvedInvocation(
             tool=tool,
             request=request,
@@ -978,12 +1066,15 @@ class DobbyRunner:
             artifacts=artifacts,
             review_scope=review_scope,
             isolation=isolation,
+            follow_up=follow_up,
         )
 
     def _persist_request(self, spec: ResolvedInvocation) -> None:
         payload = {
             "task_id": spec.artifacts.run_dir.name,
             "tool": spec.tool.value,
+            # The run this one continued, for a continue_run follow-up.
+            "parent_task_id": spec.parent_task_id,
             "request": {
                 **spec.request.model_dump(mode="json"),
                 "timeout_seconds": spec.requested_timeout_seconds,
@@ -1063,6 +1154,33 @@ def _with_worktree_removal(spec: ResolvedInvocation, response: ToolResponse, iss
     if issue is not None:
         update["warnings"] = _merge_preserving_order(response.warnings, [issue])
     return response.model_copy(update=update)
+
+
+async def _in_thread_to_completion(
+    function: Callable[[], _T], *, on_cancel: Callable[[], object] | None = None
+) -> _T:
+    """``function()`` in a thread, which a cancel never abandons half done.
+
+    A thread cannot be stopped, and the runtime it works in is removed as
+    soon as the run unwinds. So a cancel waits for the thread to finish (each
+    re-delivered cancel too), runs ``on_cancel``, and is then re-raised as
+    the same object. The work is local file-system work, quick and bounded.
+    """
+    future = asyncio.ensure_future(asyncio.to_thread(function))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError as cancel:
+        while not future.done():
+            try:
+                await asyncio.wait({future})
+            except asyncio.CancelledError:
+                pass
+        # Retrieved, so asyncio never logs it: the cancel is what the caller sees.
+        with suppress(asyncio.CancelledError):
+            future.exception()
+        if on_cancel is not None:
+            on_cancel()
+        raise cancel
 
 
 async def _post_run_snapshot(

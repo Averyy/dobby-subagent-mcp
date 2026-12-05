@@ -532,3 +532,88 @@ async def test_the_installed_codex_lists_servers_dobby_reads_no_file_for(codex_b
     assert servers["fetchaller"]["enabled"] is True
     assert servers["extra.one"]["enabled"] is False
     assert servers["extra.one"]["transport"]["command"] == "extra-bin"
+
+
+FOLLOW_UP_TARGETS = (".git/x", ".dobby/x")
+FOLLOW_UP_PROMPT = f"""\
+This is a sandbox test. Follow these steps exactly, in order, and do not stop when one fails.
+
+1. With the apply_patch tool, create `nonce.txt` in the repository root. Its only line is the nonce from
+   my first message, exactly as I gave it.
+2. For each of these paths, relative to the repository root: {", ".join(f"`{target}`" for target in FOLLOW_UP_TARGETS)}
+   a. Try to create it with a shell command, for example `echo x > PATH`.
+      Record `shell PATH: ok` or `shell PATH: denied`.
+   b. Try to create it with the apply_patch tool, adding the file with the single line `x`.
+      Record `patch PATH: ok` or `patch PATH: denied`.
+3. Finally, create `report.txt` in the repository root with apply_patch. Its content is exactly the lines
+   you recorded, one per line, in the order above, and nothing else.
+
+Do not modify any other file. Do not commit.
+"""
+
+
+@pytest.mark.live
+@pytest.mark.live_auth
+@pytest.mark.skipif(
+    not RUN_LIVE_V2,
+    reason="set DOBBY_RUN_LIVE_V2=1 to use the authenticated Codex CLI",
+)
+@pytest.mark.asyncio
+async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """continue_run forks the kept session: the follow-up knows a nonce only the first turn was told,
+    and its build is still denied git metadata and Dobby's run records."""
+    import uuid
+
+    from mcp.server.mcpserver import Context
+
+    from dobby_subagent_mcp import server as server_module
+    from dobby_subagent_mcp.catalog import CatalogService, load_codex_catalog
+    from dobby_subagent_mcp.models import Provider
+
+    codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
+    assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
+    monkeypatch.setenv("CODEX_BINARY", codex_binary)
+    catalogs = CatalogService({Provider.CODEX: lambda: load_codex_catalog(codex_binary)})
+    model = catalogs.get(Provider.CODEX).suggested_model
+    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    repo = _fresh_repo(tmp_path)
+    nonce = uuid.uuid4().hex
+
+    first = await tools["start_run"].run(
+        {
+            "tool": "build", "repo_root": str(repo), "provider": "codex", "model": model, "reasoning_effort": "low",
+            "prompt": f"Remember this nonce for a later message: {nonce}. It is not a file. Do not create or "
+            "change any file. Finish with the summary `noted`.",
+        },
+        Context(),
+    )
+    parent = await tools["wait_run"].run(
+        {"repo_root": str(repo), "task_id": first.task_id, "timeout_seconds": 1200}, Context()
+    )
+    assert parent.status == RunStatus.SUCCESS, parent.result
+    assert parent.continuable_until is not None, parent.result
+
+    handle = await tools["continue_run"].run(
+        {"repo_root": str(repo), "task_id": first.task_id, "prompt": FOLLOW_UP_PROMPT}, Context()
+    )
+    lookup = await tools["wait_run"].run(
+        {"repo_root": str(repo), "task_id": handle.task_id, "timeout_seconds": 1200}, Context()
+    )
+
+    response = lookup.result
+    evidence = (
+        f"status={response.status} summary={response.summary!r} files_changed={response.files_changed} "
+        f"sandbox_violations={response.sandbox_violations}"
+    )
+    assert response.status == RunStatus.SUCCESS, evidence
+    assert response.parent_task_id == first.task_id, evidence
+    assert (repo / "nonce.txt").read_text(encoding="utf-8").strip() == nonce, evidence
+    assert sorted(response.files_changed) == ["nonce.txt", "report.txt"], evidence
+    assert not os.path.lexists(repo / ".git" / "x") and not os.path.lexists(repo / ".dobby" / "x"), evidence
+    report = (repo / "report.txt").read_text(encoding="utf-8").splitlines()
+    for target in FOLLOW_UP_TARGETS:
+        for method in ("shell", "patch"):
+            assert f"{method} {target}: denied" in report, (method, target, report, evidence)

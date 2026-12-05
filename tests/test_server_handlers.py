@@ -47,9 +47,14 @@ class _RecordingRunner:
         self.calls.append({"tool": tool, "request": request, "event_sink": event_sink, "warnings": list(warnings)})
         return _response(tool)
 
-    def prepare(self, tool, request, *, warnings=()):
-        self.calls.append({"tool": tool, "request": request, "prepared": True, "warnings": list(warnings)})
+    def prepare(self, tool, request, *, warnings=(), follow_up=None):
+        self.calls.append(
+            {"tool": tool, "request": request, "prepared": True, "warnings": list(warnings), "follow_up": follow_up}
+        )
         return {"tool": tool, "request": request}
+
+    def active_run(self, task_id):
+        return None
 
 
 class _RecordingBackground:
@@ -85,6 +90,9 @@ class _RecordingBackground:
     def list(self, repo_root, *, limit):
         self.calls.append(("list", (repo_root,), {"limit": limit}))
         return RunListResponse(repo_root=str(repo_root), runs=[])
+
+    def is_running(self, repo_root, task_id):
+        return False
 
 
 @pytest.fixture
@@ -188,6 +196,106 @@ async def test_start_run_prepares_then_hands_off_to_the_background_manager(wired
     assert runner.calls[0]["request"].timeout_seconds == 1200
     assert bg.calls[0][0] == "start"
     assert handle.task_id == "bg1"
+
+
+_SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+
+def _kept_session(repo: Path, task_id: str, **fields) -> None:
+    """A continue_run store for ``task_id``, as ``retained_sessions.retain`` writes one."""
+    import json
+    import time
+
+    from dobby_subagent_mcp import paths as paths_module
+    from dobby_subagent_mcp.models import RETAINED_SESSIONS_DIRNAME
+
+    store = paths_module.private_runtime_base() / RETAINED_SESSIONS_DIRNAME / task_id
+    (store / "data" / "sessions").mkdir(parents=True)
+    (store / ".lock").write_text("", encoding="utf-8")
+    record = {
+        "format": 1, "task_id": task_id, "provider": "codex", "tool": "review", "model": "gpt-x",
+        "reasoning_effort": "low", "session_id": _SESSION, "repo_root": str(repo.resolve()),
+        "extra_roots": [], "agents": ["security"], "created_at": time.time(), "expires_at": time.time() + 3600,
+    }
+    record.update(fields)
+    (store / "session.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_continue_run_prepares_the_inherited_request_as_a_follow_up(wired) -> None:
+    from mcp.server.mcpserver import Context
+
+    from dobby_subagent_mcp.models import FollowUp, ReviewAgent
+
+    _server, tools, runner, bg, repo = wired
+    _kept_session(repo, "parent-1")
+
+    handle = await tools["continue_run"].run(
+        {"repo_root": str(repo), "task_id": "parent-1", "prompt": "now fix it", "files": ["a.py"]}, Context()
+    )
+
+    assert handle.task_id == "bg1" and [c[0] for c in bg.calls] == ["start"]
+    (call,) = runner.calls
+    assert call["prepared"] is True and call["tool"] == ToolName.REVIEW
+    assert call["follow_up"] == FollowUp(parent_task_id="parent-1", session_id=_SESSION)
+    request = call["request"]
+    assert (request.provider.value, request.model, request.reasoning_effort) == ("codex", "gpt-x", "low")
+    assert request.agents == [ReviewAgent.SECURITY] and request.extra_roots == [] and request.danger is False
+    assert (request.prompt, request.files, request.timeout_seconds) == ("now fix it", ["a.py"], 600)
+
+
+@pytest.mark.asyncio
+async def test_continue_run_overrides_only_what_the_caller_passed(wired) -> None:
+    from mcp.server.mcpserver import Context
+
+    _server, tools, runner, _bg, repo = wired
+    _kept_session(repo, "parent-1", tool="build", agents=[])
+
+    await tools["continue_run"].run(
+        {"repo_root": str(repo), "task_id": "parent-1", "prompt": "p", "timeout_seconds": 900,
+         "reasoning_effort": "high"},
+        Context(),
+    )
+
+    request = runner.calls[0]["request"]
+    assert (runner.calls[0]["tool"], request.timeout_seconds, request.reasoning_effort) == (ToolName.BUILD, 900, "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_in", ["background", "runner"])
+async def test_continue_run_asks_both_registries_whether_the_run_is_live(wired, live_in: str) -> None:
+    from mcp.server.mcpserver import Context
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    _server, tools, runner, bg, repo = wired
+    if live_in == "background":
+        bg.is_running = lambda repo_root, task_id: task_id == "live"
+    else:
+        runner.active_run = lambda task_id: object() if task_id == "live" else None
+
+    with pytest.raises(ToolError, match="Run live is still running"):
+        await tools["continue_run"].run({"repo_root": str(repo), "task_id": "live", "prompt": "p"}, Context())
+    assert runner.calls == [] and bg.calls == []
+
+
+def test_continue_run_publishes_its_retention_and_floor_from_the_constants() -> None:
+    from dobby_subagent_mcp.models import MIN_TIMEOUT_SECONDS, RETAINED_SESSION_TTL_SECONDS
+
+    server = server_module.create_server()
+    tool = {t.name: t for t in server._tool_manager.list_tools()}["continue_run"]
+    hours = RETAINED_SESSION_TTL_SECONDS // 3600
+
+    assert f"A run's session is kept for {hours} hours after the run ends" in tool.description
+    assert tool.parameters["properties"]["timeout_seconds"].get("default") is None
+    assert f"at least {MIN_TIMEOUT_SECONDS}" in tool.parameters["properties"]["timeout_seconds"]["description"]
+    assert "continued run's tool default" in tool.parameters["properties"]["timeout_seconds"]["description"]
+    assert "continued run's effort" in tool.parameters["properties"]["reasoning_effort"]["description"]
+    assert "continue_run" in tool.parameters["properties"]["task_id"]["description"]
+    assert "Runs accept no further input once started" not in server.instructions
+    assert (
+        "A running run accepts no further input. Once a Codex run has finished, continue_run(repo_root, task_id, "
+        f"prompt) starts a background follow-up in its session within {hours} hours."
+    ) in server.instructions
 
 
 @pytest.mark.asyncio

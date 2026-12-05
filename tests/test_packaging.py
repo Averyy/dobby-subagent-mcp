@@ -41,8 +41,10 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         "dobby_subagent_mcp/_version.py",
         "dobby_subagent_mcp/background_runs.py",
         "dobby_subagent_mcp/snapshot_worker.py",
+        "dobby_subagent_mcp/retained_sessions.py",
         "dobby_subagent_mcp/assets/prompts/review-single.md",
         "dobby_subagent_mcp/assets/prompts/validate.md",
+        "dobby_subagent_mcp/assets/prompts/follow-up.md",
         "dobby_subagent_mcp/assets/codex_agents/review-security.toml",
         "dobby_subagent_mcp/assets/schemas/worker-output.schema.json",
     }
@@ -57,6 +59,7 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         f"{sdist_prefix}/src/dobby_subagent_mcp/snapshot_worker.py",
         f"{sdist_prefix}/src/dobby_subagent_mcp/assets/prompts/review-single.md",
         f"{sdist_prefix}/src/dobby_subagent_mcp/assets/prompts/validate.md",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/assets/prompts/follow-up.md",
         f"{sdist_prefix}/src/dobby_subagent_mcp/assets/codex_agents/review-security.toml",
         f"{sdist_prefix}/tests/fixtures/codex-0.171-exec-jsonl/PROVENANCE.md",
         f"{sdist_prefix}/tests/fixtures/codex-0.171-exec-jsonl/events.jsonl",

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp.finalize import blocked_response
 from dobby_subagent_mcp.models import (
     AsyncRunHandle,
@@ -88,12 +89,17 @@ class BackgroundRunManager:
         entry = BackgroundRunEntry(spec=spec, task=task)
         self._entries[key] = entry
         task.add_done_callback(lambda _t, _e=entry: self._notify_subscribers_done(_e))
+        started = (
+            f"Started follow-up {spec.tool.value} run {task_id} continuing {spec.parent_task_id}. "
+            if spec.parent_task_id is not None
+            else f"Started background {spec.tool.value} run {task_id}. "
+        )
         return AsyncRunHandle(
             task_id=task_id,
             tool=spec.tool,
             state=AsyncRunState.RUNNING,
             summary=(
-                f"Started background {spec.tool.value} run {task_id}. "
+                f"{started}"
                 f"Call wait_run(task_id='{task_id}') to block until it finishes, or "
                 f"get_run(task_id='{task_id}') for a non-blocking peek. This run is "
                 "managed only by the dobby wait_run/get_run/list_runs tools."
@@ -103,7 +109,13 @@ class BackgroundRunManager:
             provider=spec.provider,
             model=spec.model,
             reasoning_effort=spec.reasoning_effort,
+            parent_task_id=spec.parent_task_id,
         )
+
+    def is_running(self, repo_root: Path, task_id: str) -> bool:
+        """Whether ``task_id`` is a background run of this server that has not finished."""
+        entry = self._entries.get(self._key(repo_root, task_id))
+        return entry is not None and not entry.task.done()
 
     def get(self, repo_root: Path, task_id: str) -> RunLookupResponse:
         key = self._key(repo_root, task_id)
@@ -121,9 +133,12 @@ class BackgroundRunManager:
                     repo_root=str(repo_root),
                     tool=entry.spec.tool,
                     artifact_paths=entry.spec.artifacts.as_public_dict(),
+                    parent_task_id=entry.spec.parent_task_id,
                 )
             with suppress(asyncio.CancelledError):
-                return self._lookup_from_result(repo_root, entry.spec.tool, entry.task.result())
+                return self._lookup_from_result(
+                    repo_root, entry.spec.tool, entry.task.result(), artifacts=entry.spec.artifacts
+                )
 
         return self._lookup_from_artifacts(repo_root, task_id)
 
@@ -209,10 +224,13 @@ class BackgroundRunManager:
                         tool=entry.spec.tool,
                         artifact_paths=entry.spec.artifacts.as_public_dict(),
                         pending_task_ids=[task_id],
+                        parent_task_id=entry.spec.parent_task_id,
                     )
 
             with suppress(asyncio.CancelledError):
-                return self._lookup_from_result(repo_root, entry.spec.tool, entry.task.result())
+                return self._lookup_from_result(
+                    repo_root, entry.spec.tool, entry.task.result(), artifacts=entry.spec.artifacts
+                )
             return self._lookup_from_artifacts(repo_root, task_id)
         finally:
             if subscriber_queue is not None and subscriber_queue in entry.subscribers:
@@ -239,7 +257,9 @@ class BackgroundRunManager:
                 continue
             if entry.task.done():
                 with suppress(asyncio.CancelledError):
-                    lookup = self._lookup_from_result(repo_root, entry.spec.tool, entry.task.result())
+                    lookup = self._lookup_from_result(
+                        repo_root, entry.spec.tool, entry.task.result(), artifacts=entry.spec.artifacts
+                    )
                     return lookup.model_copy(
                         update={"pending_task_ids": [t for t in task_ids if t != tid]}
                     )
@@ -302,7 +322,9 @@ class BackgroundRunManager:
             winning_id = shielded[winning_future]
             entry = still_running[winning_id]
             with suppress(asyncio.CancelledError):
-                lookup = self._lookup_from_result(repo_root, entry.spec.tool, entry.task.result())
+                lookup = self._lookup_from_result(
+                    repo_root, entry.spec.tool, entry.task.result(), artifacts=entry.spec.artifacts
+                )
                 return lookup.model_copy(
                     update={"pending_task_ids": [t for t in task_ids if t != winning_id]}
                 )
@@ -325,6 +347,7 @@ class BackgroundRunManager:
             tool=primary_entry.spec.tool,
             artifact_paths=primary_entry.spec.artifacts.as_public_dict(),
             pending_task_ids=list(still_running.keys()),
+            parent_task_id=primary_entry.spec.parent_task_id,
         )
 
     async def cancel(self, repo_root: Path, task_id: str) -> RunLookupResponse:
@@ -415,6 +438,8 @@ class BackgroundRunManager:
                     status=lookup.status,
                     result_state=lookup.result_state,
                     stop_reason=lookup.stop_reason,
+                    parent_task_id=lookup.parent_task_id,
+                    continuable_until=lookup.continuable_until,
                 )
             )
         return RunListResponse(repo_root=str(repo_root), runs=runs)
@@ -519,8 +544,9 @@ class BackgroundRunManager:
                     artifact_paths=result.artifact_paths,
                     warnings=list(result.warnings)
                     + ["Result artifact is still a placeholder; Dobby did not persist a final ToolResponse."],
+                    parent_task_id=self._parent_task_id(result, artifacts),
                 )
-            return self._lookup_from_result(repo_root, result.tool, result)
+            return self._lookup_from_result(repo_root, result.tool, result, artifacts=artifacts)
 
         request = self._load_request(artifacts)
         return RunLookupResponse(
@@ -532,9 +558,13 @@ class BackgroundRunManager:
             provider=self._request_provider(request),
             artifact_paths=artifacts.as_public_dict(),
             warnings=["Result artifact is missing or unreadable.", *([issue] if issue is not None else [])],
+            parent_task_id=self._request_parent_task_id(request),
         )
 
-    def _lookup_from_result(self, repo_root: Path, tool: ToolName, result: ToolResponse) -> RunLookupResponse:
+    def _lookup_from_result(
+        self, repo_root: Path, tool: ToolName, result: ToolResponse, *, artifacts: RunArtifacts | None = None
+    ) -> RunLookupResponse:
+        """A finished run; ``artifacts``, when known, supply ``parent_task_id`` from request.json if the result lacks it."""
         return RunLookupResponse(
             task_id=result.task_id,
             state=AsyncRunState.FINISHED,
@@ -548,7 +578,21 @@ class BackgroundRunManager:
             artifact_paths=result.artifact_paths,
             result=result,
             warnings=list(result.warnings),
+            parent_task_id=self._parent_task_id(result, artifacts),
+            # Read live from the kept session, never from result.json.
+            continuable_until=retained_sessions.continuable_until(result.task_id, repo_root),
         )
+
+    @classmethod
+    def _parent_task_id(cls, result: ToolResponse, artifacts: RunArtifacts | None) -> str | None:
+        if result.parent_task_id is not None or artifacts is None:
+            return result.parent_task_id
+        return cls._request_parent_task_id(cls._load_request(artifacts))
+
+    @staticmethod
+    def _request_parent_task_id(request: dict) -> str | None:
+        value = request.get("parent_task_id")
+        return value if isinstance(value, str) and value else None
 
     @staticmethod
     def _with_persisted_failure_detail(

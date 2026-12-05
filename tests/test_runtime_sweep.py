@@ -29,6 +29,7 @@ import pytest
 from dobby_subagent_mcp import ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.models import (
+    RETAINED_SESSIONS_DIRNAME,
     Completeness,
     GhidraUsageMode,
     InvocationRequest,
@@ -984,6 +985,83 @@ def test_the_startup_sweep_runs_in_a_daemon_thread(home: Path, base: Path) -> No
 
     assert thread.daemon is True and thread.name == "dobby-runtime-sweep"
     assert not root.exists()
+
+
+# ------------------------------------------------------- kept sessions
+
+
+def _kept_session(base: Path, name: str, *, expires_at: float) -> Path:
+    """A continue_run store, as ``retained_sessions.retain`` leaves one."""
+    store = base / RETAINED_SESSIONS_DIRNAME / name
+    (store / "data" / "sessions").mkdir(parents=True)
+    (store / ".lock").write_text("", encoding="utf-8")
+    (store / "session.json").write_text(
+        json.dumps({
+            "format": 1, "task_id": name, "provider": "codex", "tool": "plan", "model": "gpt-x",
+            "reasoning_effort": "medium", "session_id": "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            "repo_root": "/repo", "extra_roots": [], "agents": [], "created_at": expires_at - 10,
+            "expires_at": expires_at,
+        }),
+        encoding="utf-8",
+    )
+    return store
+
+
+@pytest.mark.parametrize("lockless", [True, False])
+def test_the_kept_sessions_directory_is_never_taken_for_a_runtime(base: Path, lockless: bool) -> None:
+    sessions = base / RETAINED_SESSIONS_DIRNAME
+    sessions.mkdir(parents=True)
+    if not lockless:
+        (sessions / ownership.LOCK_FILENAME).write_text("", encoding="utf-8")
+    _age(sessions, ownership.LOCKLESS_GRACE_SECONDS + 600)
+
+    report = ownership.sweep_private_runtimes(base)
+
+    assert report == ownership.SweepReport()
+    assert sessions.is_dir()
+
+
+def test_the_startup_sweep_removes_expired_kept_sessions_and_keeps_live_ones(home: Path, base: Path) -> None:
+    orphan = _orphan(home, task_id="startup")
+    expired = _kept_session(base, "expired", expires_at=time.time() - 1)
+    live = _kept_session(base, "live", expires_at=time.time() + 3600)
+
+    ownership.start_startup_sweep(base).join(timeout=30)
+
+    assert not orphan.exists() and not os.path.lexists(expired)
+    assert (live / "session.json").exists()
+
+
+def test_a_failing_kept_session_sweep_only_logs(base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dobby_subagent_mcp import retained_sessions
+
+    def explode(_base: Path, **_kwargs: object) -> None:
+        raise RuntimeError("sessions boom")
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("dobby-test-session-sweep")
+    logger.propagate = False
+    handler = _Collect()
+    logger.addHandler(handler)
+    monkeypatch.setattr(retained_sessions, "sweep", explode)
+    try:
+        ownership.start_startup_sweep(base, logger=logger).join(timeout=10)
+    finally:
+        logger.removeHandler(handler)
+    assert any(record.exc_info and "sessions boom" in str(record.exc_info[1]) for record in records)
+
+
+def test_no_run_can_take_the_kept_sessions_name(home: Path) -> None:
+    from dobby_subagent_mcp.errors import RunnerError
+
+    with pytest.raises(RunnerError, match="reserved for kept sessions"):
+        private_runtime_root(RETAINED_SESSIONS_DIRNAME, user_home=home)
+    assert not os.path.lexists(paths_module.private_runtime_base(home) / RETAINED_SESSIONS_DIRNAME)
 
 
 def test_a_failing_startup_sweep_only_logs(monkeypatch: pytest.MonkeyPatch) -> None:

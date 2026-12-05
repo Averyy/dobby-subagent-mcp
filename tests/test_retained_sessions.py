@@ -1,0 +1,1060 @@
+"""Keeping a finished Codex run's session for continue_run: the store, its record, restore and sweep.
+
+The private runtime base is the test-owned one conftest provides, so every
+store here lives in pytest's temporary tree. Contention is made by holding a
+lock on a second descriptor, never by timing.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import stat
+import time
+from pathlib import Path
+
+import pytest
+
+from dobby_subagent_mcp import ownership, retained_sessions
+from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.models import (
+    RETAINED_SESSION_TTL_SECONDS,
+    RETAINED_SESSIONS_DIRNAME,
+    InvocationRequest,
+    Provider,
+    ResolvedInvocation,
+    ReviewAgent,
+    StopReason,
+    ToolName,
+    ToolResponse,
+    WorktreeIsolation,
+)
+from dobby_subagent_mcp.paths import create_run_artifacts, write_json
+from dobby_subagent_mcp.retained_sessions import (
+    MISSING,
+    REFUSED,
+    UNUSABLE,
+    NotContinuable,
+    RetainedSessionRecord,
+)
+
+SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+ROLLOUT = Path("sessions") / "2026" / "12" / "05" / f"rollout-2026-12-05T00-00-00-{SESSION}.jsonl"
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture
+def base() -> Path:
+    return paths_module.private_runtime_base()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    path = tmp_path / "repo"
+    path.mkdir()
+    return path
+
+
+def _spec(
+    repo: Path,
+    task_id: str = "run-1",
+    *,
+    provider: Provider = Provider.CODEX,
+    tool: ToolName = ToolName.PLAN,
+    agents: tuple[ReviewAgent, ...] = (),
+    danger: bool = False,
+    extra_roots: tuple[str, ...] = (),
+    isolated: bool = False,
+) -> ResolvedInvocation:
+    worktree = repo / ".dobby" / "worktrees" / task_id
+    return ResolvedInvocation(
+        tool=tool,
+        request=InvocationRequest(
+            repo_root=str(repo), provider=provider, model="gpt-x", prompt="p",
+            agents=list(agents), danger=danger, extra_roots=list(extra_roots),
+            isolation="worktree" if isolated else "none",
+        ),
+        requested_timeout_seconds=600,
+        repo_root=worktree if isolated else repo,
+        provider=provider,
+        model="gpt-x",
+        reasoning_effort="low",
+        sandbox_roots=[worktree if isolated else repo],
+        artifacts=create_run_artifacts(repo, task_id=task_id),
+        isolation=(
+            WorktreeIsolation(
+                caller_root=repo, worktree=worktree, branch=f"dobby/{task_id}", start_point="HEAD",
+                start_commit="c" * 40,
+            )
+            if isolated
+            else None
+        ),
+    )
+
+
+def _response(spec: ResolvedInvocation, stop_reason: StopReason | None) -> ToolResponse:
+    return ToolResponse(
+        task_id=spec.artifacts.run_dir.name, tool=spec.tool, status="success", summary="s", completeness="full",
+        artifact_paths={}, repo_root=str(spec.repo_root), provider=spec.provider, model=spec.model,
+        reasoning_effort=spec.reasoning_effort, stop_reason=stop_reason,
+    )
+
+
+def _runtime(tmp_path: Path) -> Path:
+    """A finished run's private runtime, as Codex and Dobby leave it; its CODEX_HOME."""
+    runtime = tmp_path / "runtime"
+    home = runtime / "codex-home"
+    (home / ROLLOUT).parent.mkdir(parents=True)
+    (home / ROLLOUT).write_text('{"type":"session_meta"}\n', encoding="utf-8")
+    (home / "session_index.jsonl").write_text(json.dumps({"id": SESSION}) + "\n", encoding="utf-8")
+    (home / "auth.json").write_text('{"tokens": "secret"}', encoding="utf-8")
+    (home / "config.toml").write_text('model = "gpt-x"\n', encoding="utf-8")
+    (home / "state_5.sqlite").write_bytes(b"SQLite format 3\x00cwd=" + str(runtime).encode())
+    (home / "dobby-agents").mkdir()
+    (runtime / "claude-config").mkdir()
+    (runtime / "claude-config" / "settings.json").write_text("{}", encoding="utf-8")
+    (runtime / "scratch" / "tmp").mkdir(parents=True)
+    keychains = runtime / "home" / "Library"
+    keychains.mkdir(parents=True)
+    (keychains / "Keychains").symlink_to(tmp_path, target_is_directory=True)
+    (runtime / "output-schema.json").write_text("{}", encoding="utf-8")
+    return home
+
+
+def _store(base: Path, task_id: str = "run-1") -> Path:
+    return base / RETAINED_SESSIONS_DIRNAME / task_id
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """Every entry under ``root`` by relative path: a file's SHA-256, or ``dir``."""
+    found: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_symlink():
+            found[relative] = "link"
+        elif path.is_dir():
+            found[relative] = "dir"
+        else:
+            found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found
+
+
+def _record(repo: Path, name: str = "run-1", **overrides: object) -> dict:
+    record = {
+        "format": 1, "task_id": name, "provider": "codex", "tool": "plan", "model": "gpt-x",
+        "reasoning_effort": "low", "session_id": SESSION, "repo_root": str(repo), "extra_roots": [],
+        "agents": [], "created_at": NOW, "expires_at": NOW + RETAINED_SESSION_TTL_SECONDS,
+    }
+    record.update(overrides)
+    return record
+
+
+def _write_store(base: Path, repo: Path, name: str = "run-1", **overrides: object) -> Path:
+    """A store as ``retain`` leaves one, named ``name``, with ``session.json`` holding ``overrides``."""
+    store = _store(base, name)
+    (store / "data" / ROLLOUT).parent.mkdir(parents=True)
+    (store / "data" / ROLLOUT).write_text('{"type":"session_meta"}\n', encoding="utf-8")
+    (store / ".lock").write_text("", encoding="utf-8")
+    (store / "session.json").write_text(json.dumps(_record(repo, name, **overrides)), encoding="utf-8")
+    return store
+
+
+def _age(path: Path, seconds: float) -> None:
+    when = time.time() - seconds
+    os.utime(path, (when, when), follow_symlinks=False)
+
+
+# ------------------------------------------------------------------ keeping
+
+
+def test_a_finished_runs_session_is_moved_into_a_private_store_with_its_record(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    home = _runtime(tmp_path)
+    spec = _spec(repo, tool=ToolName.REVIEW, agents=(ReviewAgent.SECURITY,), extra_roots=("../shared",))
+    rollout = (home / ROLLOUT).read_bytes()
+
+    assert retained_sessions.retain(spec, SESSION, home, clock=lambda: NOW) is None
+
+    store = _store(base)
+    for directory in (base / RETAINED_SESSIONS_DIRNAME, store, store / "data"):
+        assert stat.S_IMODE(directory.lstat().st_mode) == 0o700, directory
+    for file in (store / ".lock", store / "session.json"):
+        assert stat.S_IMODE(file.lstat().st_mode) == 0o600, file
+    assert (store / "data" / ROLLOUT).read_bytes() == rollout
+    # Moved, not copied: nothing of the session is left for the runtime cleanup.
+    assert not (home / "sessions").exists() and not (home / "session_index.jsonl").exists()
+    record = json.loads((store / "session.json").read_text(encoding="utf-8"))
+    assert record == {
+        "format": 1, "task_id": "run-1", "provider": "codex", "tool": "review", "model": "gpt-x",
+        "reasoning_effort": "low", "session_id": SESSION, "repo_root": str(repo), "extra_roots": ["../shared"],
+        "agents": ["security"], "created_at": NOW, "expires_at": NOW + RETAINED_SESSION_TTL_SECONDS,
+    }
+    # The store's lock is free again once it is written.
+    fd = os.open(store / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+def test_only_the_session_is_kept_never_credentials_config_or_state(tmp_path: Path, base: Path, repo: Path) -> None:
+    home = _runtime(tmp_path)
+    runtime = home.parent
+
+    assert retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW) is None
+
+    assert set(_tree(_store(base))) == {
+        ".lock", "session.json", "data", "data/session_index.jsonl", "data/sessions", "data/sessions/2026",
+        "data/sessions/2026/12", "data/sessions/2026/12/05", f"data/{ROLLOUT}",
+    }
+    # Everything else stays in the runtime, which Dobby removes whole.
+    for left in ("codex-home/auth.json", "codex-home/config.toml", "codex-home/state_5.sqlite",
+                 "codex-home/dobby-agents", "claude-config/settings.json", "scratch/tmp", "output-schema.json"):
+        assert (runtime / left).exists(), left
+    assert (runtime / "home" / "Library" / "Keychains").is_symlink()
+
+
+def test_a_store_that_already_exists_is_never_adopted(tmp_path: Path, base: Path, repo: Path) -> None:
+    home = _runtime(tmp_path)
+    planted = _store(base)
+    planted.mkdir(parents=True)
+    (planted / "canary").write_text("keep", encoding="utf-8")
+
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    assert "never adopted" in issue
+    assert _tree(planted) == {"canary": hashlib.sha256(b"keep").hexdigest()}
+    assert (home / ROLLOUT).exists()
+
+
+def test_a_symlinked_sessions_directory_is_refused_and_its_target_untouched(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    home = _runtime(tmp_path)
+    target = tmp_path / "elsewhere"
+    (target / "run-1").mkdir(parents=True)
+    (target / "run-1" / "canary").write_text("keep", encoding="utf-8")
+    base.mkdir(parents=True, exist_ok=True)
+    (base / RETAINED_SESSIONS_DIRNAME).symlink_to(target, target_is_directory=True)
+
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    # Nothing written there, and nothing it reaches removed.
+    assert _tree(target) == {"run-1": "dir", "run-1/canary": hashlib.sha256(b"keep").hexdigest()}
+    assert (home / ROLLOUT).exists()
+
+
+def test_a_symlinked_base_is_refused_for_keeping(tmp_path: Path, base: Path, repo: Path) -> None:
+    home = _runtime(tmp_path)
+    real = tmp_path / "real-base"
+    real.mkdir()
+    base.parent.mkdir(parents=True, exist_ok=True)
+    base.symlink_to(real, target_is_directory=True)
+
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue == (
+        f"{retained_sessions.RETENTION_ISSUE_PREFIX}: Private runtime base must not be a symlink: {base}."
+    )
+    assert list(real.iterdir()) == [] and (home / ROLLOUT).exists()
+
+
+def test_a_base_inside_system_temp_is_refused_for_keeping(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _runtime(tmp_path)
+    monkeypatch.setattr(paths_module, "is_inside_temp", lambda path: True)
+
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue is not None and "inside a system temp directory" in issue
+    assert not os.path.lexists(base / RETAINED_SESSIONS_DIRNAME) and (home / ROLLOUT).exists()
+
+
+@pytest.mark.parametrize("planted", ["symlink", "fifo", "linked sessions", "dangling sessions"])
+def test_anything_but_directories_and_files_in_the_session_refuses_with_no_store(
+    tmp_path: Path, base: Path, repo: Path, planted: str
+) -> None:
+    home = _runtime(tmp_path)
+    odd = home / "sessions" / "2026" / "odd"
+    if planted == "symlink":
+        odd.symlink_to(tmp_path / "runtime" / "codex-home" / "auth.json")
+    elif planted == "fifo":
+        os.mkfifo(odd)
+    else:
+        # The whole sessions entry is a link, to a real tree or to nothing.
+        real = tmp_path / "real-sessions"
+        (home / "sessions").rename(real)
+        odd = home / "sessions"
+        odd.symlink_to(real if planted == "linked sessions" else tmp_path / "nowhere", target_is_directory=True)
+    rollouts = list((tmp_path / "runtime" / "codex-home").rglob("rollout-*")) + list(tmp_path.glob("real-*/**/rollout-*"))
+
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    assert not os.path.lexists(_store(base))
+    # Nothing moved: the session, the odd entry and session_index.jsonl stay where they were.
+    assert os.path.lexists(odd) and (home / "session_index.jsonl").exists()
+    assert all(path.exists() for path in rollouts)
+
+
+def test_a_session_over_the_size_cap_is_not_kept(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _runtime(tmp_path)
+    total = (home / ROLLOUT).stat().st_size + (home / "session_index.jsonl").stat().st_size
+
+    monkeypatch.setattr(retained_sessions, "RETAINED_SESSION_MAX_BYTES", total - 1)
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    assert not os.path.lexists(_store(base))
+
+    monkeypatch.setattr(retained_sessions, "RETAINED_SESSION_MAX_BYTES", total)
+    assert retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW) is None
+    assert (_store(base) / "data" / ROLLOUT).exists()
+
+
+@pytest.mark.parametrize("layout", ["empty sessions", "nothing"])
+def test_a_run_with_no_session_data_keeps_nothing_and_says_nothing(
+    tmp_path: Path, base: Path, repo: Path, layout: str
+) -> None:
+    home = tmp_path / "runtime" / "codex-home"
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    if layout == "empty sessions":
+        (home / "sessions" / "2026").mkdir(parents=True)
+
+    assert retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW) is None
+    assert not os.path.lexists(base / RETAINED_SESSIONS_DIRNAME / "run-1")
+
+
+def test_a_missing_codex_home_is_reported(tmp_path: Path, repo: Path) -> None:
+    issue = retained_sessions.retain(_spec(repo), SESSION, tmp_path / "gone", clock=lambda: NOW)
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+
+
+def test_an_invalid_session_id_is_never_recorded(tmp_path: Path, base: Path, repo: Path) -> None:
+    issue = retained_sessions.retain(_spec(repo), "fake-thread", _runtime(tmp_path), clock=lambda: NOW)
+    assert issue is not None and "Codex thread id" in issue
+    assert not os.path.lexists(_store(base))
+
+
+def test_a_failure_after_the_store_exists_removes_all_of_it(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _runtime(tmp_path)
+
+    def broken(_store_fd: int, _record: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(retained_sessions, "_write_record", broken)
+    issue = retained_sessions.retain(_spec(repo), SESSION, home, clock=lambda: NOW)
+
+    assert issue == f"{retained_sessions.RETENTION_ISSUE_PREFIX}: No space left on device."
+    assert not os.path.lexists(_store(base))
+
+
+# ------------------------------------------------------------------ eligibility
+
+
+@pytest.mark.parametrize("stop_reason", [None, *StopReason])
+def test_an_eligible_codex_run_is_kept_whatever_it_ended_with_but_a_cancel_or_violation(
+    repo: Path, stop_reason: StopReason | None
+) -> None:
+    spec = _spec(repo)
+    refusal = retained_sessions.retention_refusal(spec, _response(spec, stop_reason), SESSION)
+    expected = {
+        StopReason.CANCELLED: retained_sessions.CANCELLED_REASON,
+        StopReason.SANDBOX_VIOLATION: retained_sessions.SANDBOX_VIOLATION_REASON,
+    }.get(stop_reason)
+    assert refusal == expected
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, None),
+        ({"provider": Provider.GEMINI}, retained_sessions.GEMINI_REASON),
+        ({"danger": True, "tool": ToolName.BUILD}, retained_sessions.DANGER_REASON),
+        ({"tool": ToolName.BUILD}, None),
+        ({"tool": ToolName.BUILD, "isolated": False}, None),
+        ({"tool": ToolName.BUILD, "isolated": True}, retained_sessions.ISOLATED_REASON),
+        ({"tool": ToolName.REVIEW, "agents": (ReviewAgent.SECURITY, ReviewAgent.CORRECTNESS)},
+         retained_sessions.MULTI_AGENT_REASON),
+        ({"tool": ToolName.REVIEW, "agents": (ReviewAgent.SECURITY,)}, None),
+        ({"tool": ToolName.REVIEW}, None),
+    ],
+)
+def test_retention_refuses_gemini_danger_isolated_and_multi_agent_runs(
+    repo: Path, changes: dict, expected: str | None
+) -> None:
+    spec = _spec(repo, **changes)
+    assert retained_sessions.retention_refusal(spec, _response(spec, StopReason.END_TURN), SESSION) == expected
+
+
+@pytest.mark.parametrize(("session_id", "kept"), [(None, False), ("fake-thread", False), (SESSION, True)])
+def test_retention_needs_the_runs_own_session_id(repo: Path, session_id: str | None, kept: bool) -> None:
+    spec = _spec(repo)
+    refusal = retained_sessions.retention_refusal(spec, _response(spec, StopReason.END_TURN), session_id)
+    assert refusal == (None if kept else retained_sessions.NO_SESSION_REASON)
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        (SESSION, True),
+        ("00000000-0000-0000-0000-000000000000", True),
+        (SESSION.upper(), False),
+        ("{" + SESSION + "}", False),
+        (SESSION[:-1], False),
+        (SESSION + "\n", False),
+        (SESSION + "0", False),
+        ("fake-thread", False),
+        ("", False),
+        (None, False),
+        (123, False),
+    ],
+)
+def test_a_session_id_is_exactly_a_lowercase_uuid(value: object, valid: bool) -> None:
+    assert retained_sessions.is_session_id(value) is valid
+
+
+# ------------------------------------------------------------------ loading
+
+
+def test_a_valid_record_loads_back_as_written(tmp_path: Path, base: Path, repo: Path) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+
+    record = retained_sessions.load("run-1", repo, clock=lambda: NOW)
+
+    assert record == RetainedSessionRecord.model_validate(_record(repo))
+    assert retained_sessions.continuable_until("run-1", repo, clock=lambda: NOW) == retained_sessions.utc_iso(
+        NOW + RETAINED_SESSION_TTL_SECONDS
+    )
+
+
+def test_a_session_expires_exactly_at_its_expiry(base: Path, repo: Path) -> None:
+    _write_store(base, repo)
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    assert retained_sessions.load("run-1", repo, clock=lambda: expires - 1).session_id == SESSION
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: expires)
+    assert caught.value.kind == REFUSED
+    assert str(caught.value) == (
+        f"Run run-1 cannot be continued: its session expired at {retained_sessions.utc_iso(expires)} "
+        f"(sessions are kept {RETAINED_SESSION_TTL_SECONDS // 3600} hours)."
+    )
+    assert retained_sessions.continuable_until("run-1", repo, clock=lambda: expires) is None
+    assert retained_sessions.continuable_until("run-1", repo, clock=lambda: expires - 1) is not None
+
+
+def test_another_repositorys_session_reads_as_not_found(base: Path, repo: Path, tmp_path: Path) -> None:
+    _write_store(base, repo)
+
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", tmp_path / "other", clock=lambda: NOW)
+
+    assert caught.value.kind == REFUSED
+    assert str(caught.value) == retained_sessions.not_found_message("run-1")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"task_id": "run-2"},
+        {"extra": "field"},
+        {"agents": ["security", "correctness"]},
+        {"provider": "gemini"},
+        {"session_id": "fake-thread"},
+        {"session_id": SESSION.upper()},
+        {"format": 2},
+        {"model": ""},
+    ],
+)
+def test_a_record_dobby_did_not_write_is_unusable(base: Path, repo: Path, overrides: dict) -> None:
+    _write_store(base, repo, **overrides)
+
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: NOW)
+
+    assert caught.value.kind == UNUSABLE
+    assert retained_sessions.continuable_until("run-1", repo, clock=lambda: NOW) is None
+
+
+def test_one_review_lens_is_a_direct_review_and_loads(base: Path, repo: Path) -> None:
+    _write_store(base, repo, tool="review", agents=["security"])
+    assert retained_sessions.load("run-1", repo, clock=lambda: NOW).agents == [ReviewAgent.SECURITY]
+
+
+@pytest.mark.parametrize("planted", ["symlinked store", "symlinked record", "fifo record", "no record"])
+def test_a_store_dobby_cannot_read_safely_is_unusable(base: Path, repo: Path, tmp_path: Path, planted: str) -> None:
+    store = _write_store(base, repo)
+    if planted == "symlinked store":
+        real = tmp_path / "real-store"
+        store.rename(real)
+        store.symlink_to(real, target_is_directory=True)
+    elif planted == "symlinked record":
+        (tmp_path / "record.json").write_text(json.dumps(_record(repo)), encoding="utf-8")
+        (store / "session.json").unlink()
+        (store / "session.json").symlink_to(tmp_path / "record.json")
+    elif planted == "fifo record":
+        (store / "session.json").unlink()
+        os.mkfifo(store / "session.json")
+    else:
+        (store / "session.json").unlink()
+
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: NOW)
+
+    assert caught.value.kind == UNUSABLE
+
+
+def test_no_store_is_missing(repo: Path) -> None:
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: NOW)
+    assert caught.value.kind == MISSING
+
+
+@pytest.mark.parametrize("task_id", ["../x", "", "a/b", "/abs", ".lock", "..", ".", ".sessions"])
+def test_an_impossible_task_id_is_not_found(base: Path, repo: Path, task_id: str) -> None:
+    _write_store(base, repo)
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load(task_id, repo, clock=lambda: NOW)
+    assert (caught.value.kind, str(caught.value)) == (REFUSED, retained_sessions.not_found_message(task_id))
+
+
+def test_a_symlinked_base_is_never_read_through(base: Path, repo: Path, tmp_path: Path) -> None:
+    _write_store(base, repo)
+    real = tmp_path / "real-base"
+    base.rename(real)
+    base.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: NOW)
+    assert caught.value.kind == UNUSABLE
+
+
+# ------------------------------------------------------------------ restoring
+
+
+def test_restore_copies_the_session_and_leaves_the_store_as_it_was(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    before = _tree(_store(base))
+    first = tmp_path / "follow-1" / "codex-home"
+    (first / "sessions").mkdir(parents=True)
+    second = tmp_path / "follow-2" / "codex-home"
+    second.mkdir(parents=True)
+
+    record = retained_sessions.restore("run-1", repo, first, clock=lambda: NOW)
+    retained_sessions.restore("run-1", repo, second, clock=lambda: NOW)
+
+    assert record.session_id == SESSION
+    assert _tree(_store(base)) == before
+    for home in (first, second):
+        assert _tree(home) == {key.removeprefix("data/"): value for key, value in before.items()
+                               if key.startswith("data/")}
+        assert stat.S_IMODE((home / ROLLOUT).stat().st_mode) == 0o600
+        assert stat.S_IMODE((home / "sessions" / "2026").stat().st_mode) == 0o700
+
+
+def test_restore_shares_the_lock_with_other_follow_ups(tmp_path: Path, base: Path, repo: Path) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    holder = os.open(_store(base) / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        home = tmp_path / "follow" / "codex-home"
+        home.mkdir(parents=True)
+        retained_sessions.restore("run-1", repo, home, clock=lambda: NOW)
+        assert (home / ROLLOUT).exists()
+    finally:
+        os.close(holder)
+
+
+def test_restore_of_a_store_being_written_or_removed_is_busy(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    monkeypatch.setattr(retained_sessions, "_RESTORE_LOCK_WAIT_SECONDS", 0.0)
+    home = tmp_path / "follow" / "codex-home"
+    home.mkdir(parents=True)
+    holder = os.open(_store(base) / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(RunnerError, match="is busy"):
+            retained_sessions.restore("run-1", repo, home, clock=lambda: NOW)
+    finally:
+        os.close(holder)
+    assert list(home.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "problem", ["expired", "other repo", "missing", "symlink in data", "dangling symlink", "fifo in data",
+                "file in the way"]
+)
+def test_restore_fails_closed(tmp_path: Path, base: Path, repo: Path, problem: str) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    home = tmp_path / "follow" / "codex-home"
+    home.mkdir(parents=True)
+    clock = lambda: NOW  # noqa: E731
+    target_repo = repo
+    if problem == "expired":
+        clock = lambda: NOW + RETAINED_SESSION_TTL_SECONDS  # noqa: E731
+    elif problem == "other repo":
+        target_repo = tmp_path / "other"
+    elif problem == "missing":
+        ownership._remove_tree(_store(base))
+    elif problem == "symlink in data":
+        (_store(base) / "data" / "sessions" / "link").symlink_to(tmp_path / "runtime" / "codex-home" / "auth.json")
+    elif problem == "dangling symlink":
+        (_store(base) / "data" / "sessions" / "link").symlink_to(tmp_path / "nowhere")
+    elif problem == "fifo in data":
+        os.mkfifo(_store(base) / "data" / "sessions" / "fifo")
+    else:
+        (home / "session_index.jsonl").write_text("mine\n", encoding="utf-8")
+
+    with pytest.raises(RunnerError, match="^Dobby could not restore the session of run run-1 for this follow-up: "):
+        retained_sessions.restore("run-1", target_repo, home, clock=clock)
+    if problem == "file in the way":
+        assert (home / "session_index.jsonl").read_text(encoding="utf-8") == "mine\n"
+    assert not (home / "auth.json").exists()
+
+
+# ------------------------------------------------------------------ discarding
+
+
+def test_discard_removes_a_store_and_tolerates_none(tmp_path: Path, base: Path, repo: Path) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+
+    assert retained_sessions.discard("run-1") is None
+    assert not os.path.lexists(_store(base))
+    assert retained_sessions.discard("run-1") is None
+    assert retained_sessions.discard("../x") is None
+
+
+# ------------------------------------------------------------------ sweeping
+
+
+def test_an_expired_store_is_swept_at_its_expiry_and_not_before(base: Path, repo: Path) -> None:
+    store = _write_store(base, repo)
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    early = retained_sessions.sweep(base, clock=lambda: expires - 1)
+    assert early.kept == [store] and early.removed == [] and store.exists()
+
+    due = retained_sessions.sweep(base, clock=lambda: expires)
+    assert due.removed == [store] and not os.path.lexists(store)
+
+
+@pytest.mark.parametrize("held", [fcntl.LOCK_SH, fcntl.LOCK_EX])
+def test_a_store_in_use_is_never_swept(base: Path, repo: Path, held: int) -> None:
+    store = _write_store(base, repo)
+    holder = os.open(store / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(holder, held)
+        report = retained_sessions.sweep(base, clock=lambda: NOW + RETAINED_SESSION_TTL_SECONDS + 5)
+    finally:
+        os.close(holder)
+    assert report.locked == [store] and report.removed == []
+    assert (store / "data" / ROLLOUT).exists()
+
+
+@pytest.mark.parametrize(
+    ("age", "removed"),
+    [(ownership.LOCKLESS_GRACE_SECONDS - 5, False), (ownership.LOCKLESS_GRACE_SECONDS + 5, True)],
+)
+@pytest.mark.parametrize("record", ["missing", "unreadable"])
+def test_a_store_without_a_readable_record_is_swept_only_once_old(
+    base: Path, repo: Path, age: float, removed: bool, record: str
+) -> None:
+    store = _write_store(base, repo)
+    if record == "missing":
+        (store / "session.json").unlink()
+    else:
+        (store / "session.json").write_text("{not json", encoding="utf-8")
+    _age(store, age)
+
+    report = retained_sessions.sweep(base)
+
+    assert os.path.lexists(store) is not removed
+    assert report.removed == ([store] if removed else [])
+    assert report.young == ([] if removed else [store])
+
+
+@pytest.mark.parametrize(
+    ("age", "kind"), [(ownership.LOCKLESS_GRACE_SECONDS - 5, "young"), (ownership.LOCKLESS_GRACE_SECONDS + 5, "left")]
+)
+def test_a_store_without_a_lock_is_never_swept(base: Path, repo: Path, age: float, kind: str) -> None:
+    store = _write_store(base, repo, expires_at=NOW)
+    (store / ".lock").unlink()
+    _age(store, age)
+
+    report = retained_sessions.sweep(base)
+
+    assert store.exists() and report.removed == []
+    assert report.young == ([store] if kind == "young" else [])
+    assert len(report.left) == (1 if kind == "left" else 0)
+
+
+@pytest.mark.parametrize("lock_kind", ["symlink", "directory"])
+def test_a_lock_that_is_not_a_file_is_reported_and_left(base: Path, repo: Path, tmp_path: Path, lock_kind: str) -> None:
+    store = _write_store(base, repo, expires_at=NOW)
+    (store / ".lock").unlink()
+    if lock_kind == "symlink":
+        (tmp_path / "target").write_text("keep", encoding="utf-8")
+        (store / ".lock").symlink_to(tmp_path / "target")
+    else:
+        (store / ".lock").mkdir()
+
+    report = retained_sessions.sweep(base, clock=lambda: NOW + 10)
+
+    assert store.exists() and report.removed == [] and len(report.left) == 1
+
+
+def test_entries_that_are_not_real_directories_are_ignored(base: Path, repo: Path, tmp_path: Path) -> None:
+    target = _write_store(base, repo, name="target", expires_at=NOW)
+    elsewhere = tmp_path / "elsewhere"
+    target.rename(elsewhere)
+    sessions = base / RETAINED_SESSIONS_DIRNAME
+    (sessions / "linked").symlink_to(elsewhere, target_is_directory=True)
+    (sessions / "plain-file").write_text("x", encoding="utf-8")
+
+    report = retained_sessions.sweep(base, clock=lambda: NOW + 10)
+
+    assert report == retained_sessions.StoreSweepReport()
+    assert (elsewhere / "session.json").exists() and (sessions / "plain-file").exists()
+
+
+def test_a_symlinked_sessions_directory_or_base_is_never_swept(base: Path, repo: Path, tmp_path: Path) -> None:
+    assert retained_sessions.sweep(base) == retained_sessions.StoreSweepReport()
+    store = _write_store(base, repo, expires_at=NOW)
+    real = tmp_path / "real-sessions"
+    (base / RETAINED_SESSIONS_DIRNAME).rename(real)
+    (base / RETAINED_SESSIONS_DIRNAME).symlink_to(real, target_is_directory=True)
+
+    assert retained_sessions.sweep(base, clock=lambda: NOW + 10) == retained_sessions.StoreSweepReport()
+    assert (real / store.name / "session.json").exists()
+
+    (base / RETAINED_SESSIONS_DIRNAME).unlink()
+    real.rename(base / RETAINED_SESSIONS_DIRNAME)
+    real_base = tmp_path / "real-base"
+    base.rename(real_base)
+    base.symlink_to(real_base, target_is_directory=True)
+
+    assert retained_sessions.sweep(base, clock=lambda: NOW + 10) == retained_sessions.StoreSweepReport()
+    assert (real_base / RETAINED_SESSIONS_DIRNAME / store.name / "session.json").exists()
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _recording_logger(name: str) -> tuple[logging.Logger, _Records]:
+    logger = logging.getLogger(name)
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    handler = _Records()
+    logger.addHandler(handler)
+    return logger, handler
+
+
+def test_keeping_a_session_also_sweeps_expired_ones(tmp_path: Path, base: Path, repo: Path) -> None:
+    old = _write_store(base, repo, name="old", expires_at=NOW - 1)
+    logger, records = _recording_logger("dobby-test-keep-ok")
+
+    issue = retained_sessions.retain_and_sweep(
+        _spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW, logger=logger
+    )
+
+    assert issue is None
+    assert not os.path.lexists(old) and (_store(base) / "session.json").exists()
+    assert not any(message.startswith(retained_sessions.RETENTION_ISSUE_PREFIX) for message in records.messages)
+
+
+def test_a_session_that_could_not_be_kept_is_logged_and_returned(tmp_path: Path, base: Path, repo: Path) -> None:
+    home = _runtime(tmp_path)
+    os.mkfifo(home / "sessions" / "odd")
+    logger, records = _recording_logger("dobby-test-keep-failed")
+
+    issue = retained_sessions.retain_and_sweep(_spec(repo), SESSION, home, clock=lambda: NOW, logger=logger)
+
+    assert issue is not None and issue in records.messages
+
+
+# ------------------------------------------------------------------ explaining
+
+
+def _finished(repo: Path, task_id: str = "run-1", **changes: object) -> Path:
+    """The run's records as a finished, eligible Codex run leaves them; its result.json."""
+    spec = _spec(repo, task_id)
+    write_json(spec.artifacts.result_json, _response(spec, StopReason.END_TURN).model_copy(update=changes).model_dump(mode="json"))
+    write_json(spec.artifacts.request_json, {"task_id": task_id, "request": {"danger": False}})
+    return spec.artifacts.result_json
+
+
+def _explained(repo: Path, task_id: str = "run-1", *, running: bool = False, clock=time.time) -> str:  # type: ignore[no-untyped-def]
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load_or_explain(task_id, repo, running=running, clock=clock)
+    return str(caught.value)
+
+
+def test_a_kept_session_needs_no_explaining(tmp_path: Path, repo: Path) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    assert retained_sessions.load_or_explain("run-1", repo, running=True, clock=lambda: NOW).session_id == SESSION
+
+
+def test_a_store_dobby_cannot_use_reads_as_not_kept(base: Path, repo: Path) -> None:
+    _finished(repo)
+    _write_store(base, repo, format=2)
+    assert _explained(repo) == "Run run-1 cannot be continued: Dobby could not keep its session (see that run's warnings)."
+
+
+@pytest.mark.parametrize("record", ["missing", "placeholder"])
+def test_a_run_with_no_final_result_reads_as_still_running(repo: Path, record: str) -> None:
+    from dobby_subagent_mcp.models import ResultArtifactState
+
+    result_json = _finished(repo, result_state=ResultArtifactState.PLACEHOLDER)
+    if record == "missing":
+        result_json.unlink()
+    assert _explained(repo) == (
+        "Run run-1 is still running; wait for it to finish (wait_run) before continuing it."
+    )
+
+
+def test_a_live_run_is_running_whatever_its_records_say(repo: Path) -> None:
+    _finished(repo)
+    assert _explained(repo, running=True) == retained_sessions.running_message("run-1")
+    assert _explained(repo, running=False) == "Run run-1 cannot be continued: its worker never started a session."
+
+
+def test_a_direct_review_is_no_multi_agent_review(repo: Path) -> None:
+    from dobby_subagent_mcp.models import ReviewDetails
+
+    _finished(repo, tool=ToolName.REVIEW, review_details=ReviewDetails())
+    assert _explained(repo) == "Run run-1 cannot be continued: its worker never started a session."
+
+
+def test_an_unkept_run_reads_as_expired_from_exactly_a_ttl_after_it_ended(repo: Path) -> None:
+    result_json = _finished(repo)
+    os.utime(result_json, (NOW, NOW))
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    assert _explained(repo, clock=lambda: expires - 1) == (
+        "Run run-1 cannot be continued: its worker never started a session."
+    )
+    assert _explained(repo, clock=lambda: expires) == (
+        f"Run run-1 cannot be continued: its session expired at {retained_sessions.utc_iso(expires)} "
+        f"(sessions are kept {RETAINED_SESSION_TTL_SECONDS // 3600} hours)."
+    )
+
+
+@pytest.mark.parametrize("request_json", [{"request": "danger"}, {}, {"request": {"danger": "true"}}])
+def test_only_a_real_danger_flag_reads_as_danger(repo: Path, request_json: dict) -> None:
+    result_json = _finished(repo)
+    write_json(result_json.parent / "request.json", request_json)
+    assert _explained(repo) == "Run run-1 cannot be continued: its worker never started a session."
+
+
+def test_a_run_directory_that_is_not_one_reads_as_not_found(repo: Path, tmp_path: Path) -> None:
+    runs = repo / ".dobby" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "run-1").symlink_to(tmp_path, target_is_directory=True)
+    assert _explained(repo) == retained_sessions.not_found_message("run-1")
+
+
+# ------------------------------------------------------------------ follow-up identity
+
+
+@pytest.mark.parametrize(("session_id", "valid"), [(SESSION, True), ("fake-thread", False), (SESSION.upper(), False)])
+def test_a_follow_up_names_only_a_codex_thread_id(session_id: str, valid: bool) -> None:
+    from pydantic import ValidationError
+
+    from dobby_subagent_mcp.models import FollowUp
+
+    if valid:
+        assert FollowUp(parent_task_id="p", session_id=session_id).session_id == session_id
+    else:
+        with pytest.raises(ValidationError):
+            FollowUp(parent_task_id="p", session_id=session_id)
+
+
+# ------------------------------------------------------------------ the shared lock's wait
+
+
+def test_restore_waits_for_a_writer_then_copies(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    holder = os.open(_store(base) / ".lock", os.O_RDWR)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    pauses: list[float] = []
+
+    def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        os.close(holder)  # the writer lets go
+
+    monkeypatch.setattr(retained_sessions, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(retained_sessions, "_sleep", pause)
+    home = tmp_path / "follow" / "codex-home"
+    home.mkdir(parents=True)
+
+    retained_sessions.restore("run-1", repo, home, clock=lambda: NOW)
+
+    assert pauses == [retained_sessions._RESTORE_LOCK_INTERVAL_SECONDS]
+    assert (home / ROLLOUT).exists()
+
+
+@pytest.mark.parametrize(("left", "pauses"), [(0.0, []), (0.01, [0.01])])
+def test_restore_gives_up_once_the_wait_is_spent(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, left: float, pauses: list[float]
+) -> None:
+    """The last pause is only what is left of the wait, and none is taken with nothing left."""
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    readings = iter([100.0, 100.0 + retained_sessions._RESTORE_LOCK_WAIT_SECONDS - left, 1_000.0])
+    taken: list[float] = []
+    monkeypatch.setattr(retained_sessions, "_monotonic", lambda: next(readings))
+    monkeypatch.setattr(retained_sessions, "_sleep", taken.append)
+    home = tmp_path / "follow" / "codex-home"
+    home.mkdir(parents=True)
+    holder = os.open(_store(base) / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(RunnerError, match="is busy"):
+            retained_sessions.restore("run-1", repo, home, clock=lambda: NOW)
+    finally:
+        os.close(holder)
+    assert taken == pytest.approx(pauses)
+
+
+# ------------------------------------------------------------------ the sweep's grace
+
+
+def test_a_store_without_a_record_is_young_until_exactly_the_grace(base: Path, repo: Path) -> None:
+    store = _write_store(base, repo)
+    (store / "session.json").unlink()
+    created = store.lstat().st_mtime
+
+    early = retained_sessions.sweep(base, clock=lambda: created + ownership.LOCKLESS_GRACE_SECONDS - 0.5)
+    assert early.young == [store] and store.exists()
+    due = retained_sessions.sweep(base, clock=lambda: created + ownership.LOCKLESS_GRACE_SECONDS)
+    assert due.removed == [store] and not os.path.lexists(store)
+
+
+def test_a_lockless_store_is_reported_from_exactly_the_grace(base: Path, repo: Path) -> None:
+    store = _write_store(base, repo)
+    (store / ".lock").unlink()
+    created = store.lstat().st_mtime
+
+    early = retained_sessions.sweep(base, clock=lambda: created + ownership.LOCKLESS_GRACE_SECONDS - 0.5)
+    assert early.young == [store] and early.left == []
+    due = retained_sessions.sweep(base, clock=lambda: created + ownership.LOCKLESS_GRACE_SECONDS)
+    assert due.young == [] and len(due.left) == 1 and store.exists()
+
+
+# ------------------------------------------------------------------ private trees
+
+
+def _chain(root: Path, depth: int) -> Path:
+    """``root/d1/d2/.../d<depth>/f``: a file ``depth`` directories below ``root``."""
+    directory = root
+    for level in range(1, depth + 1):
+        directory = directory / f"d{level}"
+    directory.mkdir(parents=True)
+    (directory / "f").write_text("x", encoding="utf-8")
+    return directory / "f"
+
+
+@pytest.mark.parametrize(("depth", "allowed"), [(2, True), (3, False)])
+def test_a_tree_nested_past_the_limit_is_neither_measured_nor_copied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, allowed: bool
+) -> None:
+    from dobby_subagent_mcp import fsutil
+
+    monkeypatch.setattr(fsutil, "_TREE_MAX_DEPTH", 2)
+    # Measured from the entry itself (depth 0), copied from inside it (depth 0).
+    _chain(tmp_path / "source" / "entry", depth - 1)
+    (tmp_path / "copy").mkdir()
+    source_fd = os.open(tmp_path / "source", os.O_RDONLY)
+    entry_fd = os.open(tmp_path / "source" / "entry", os.O_RDONLY)
+    dest_fd = os.open(tmp_path / "copy", os.O_RDONLY)
+    try:
+        if allowed:
+            assert fsutil.private_tree_size(source_fd, "entry", max_bytes=100) == (1, 1)
+            # The copy starts one level lower, so it reaches one level deeper.
+            assert fsutil.copy_private_tree(entry_fd, dest_fd, max_bytes=100) == 1
+        else:
+            with pytest.raises(fsutil.PrivateTreeError):
+                fsutil.private_tree_size(source_fd, "entry", max_bytes=100)
+            _chain(tmp_path / "deeper", 3)
+            deeper_fd = os.open(tmp_path / "deeper", os.O_RDONLY)
+            try:
+                with pytest.raises(fsutil.PrivateTreeError):
+                    fsutil.copy_private_tree(deeper_fd, dest_fd, max_bytes=100)
+            finally:
+                os.close(deeper_fd)
+    finally:
+        for fd in (source_fd, entry_fd, dest_fd):
+            os.close(fd)
+
+
+@pytest.mark.parametrize(("cap", "allowed"), [(10, True), (9, False)])
+def test_a_copy_stops_past_its_size_cap(tmp_path: Path, cap: int, allowed: bool) -> None:
+    from dobby_subagent_mcp import fsutil
+
+    source = tmp_path / "source"
+    (source / "a").mkdir(parents=True)
+    (source / "a" / "one").write_bytes(b"12345")
+    (source / "two").write_bytes(b"67890")
+    (tmp_path / "copy").mkdir()
+    source_fd = os.open(source, os.O_RDONLY)
+    dest_fd = os.open(tmp_path / "copy", os.O_RDONLY)
+    try:
+        if allowed:
+            assert fsutil.copy_private_tree(source_fd, dest_fd, max_bytes=cap) == 10
+            assert _tree(tmp_path / "copy") == _tree(source)
+        else:
+            with pytest.raises(fsutil.PrivateTreeError):
+                fsutil.copy_private_tree(source_fd, dest_fd, max_bytes=cap)
+    finally:
+        os.close(source_fd)
+        os.close(dest_fd)
+
+
+def test_a_copy_never_writes_through_a_linked_directory(tmp_path: Path) -> None:
+    from dobby_subagent_mcp import fsutil
+
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "sub" / "file").write_text("x", encoding="utf-8")
+    dest = tmp_path / "copy"
+    (dest / "sub").mkdir(parents=True)
+    target = tmp_path / "target"
+    target.mkdir()
+    source_fd = os.open(source, os.O_RDONLY)
+    try:
+        # A destination directory that is a link is refused, never written through.
+        (dest / "sub").rmdir()
+        (dest / "sub").symlink_to(target, target_is_directory=True)
+        dest_fd = os.open(dest, os.O_RDONLY)
+        try:
+            with pytest.raises(OSError):
+                fsutil.copy_private_tree(source_fd, dest_fd, max_bytes=100)
+        finally:
+            os.close(dest_fd)
+        assert list(target.iterdir()) == []
+    finally:
+        os.close(source_fd)

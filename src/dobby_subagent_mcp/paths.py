@@ -16,7 +16,7 @@ from typing import BinaryIO
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES, FileRead, read_regular_file
 from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv
-from dobby_subagent_mcp.models import DOBBY_DIRNAME, RUNS_DIRNAME, RunArtifacts
+from dobby_subagent_mcp.models import DOBBY_DIRNAME, RETAINED_SESSIONS_DIRNAME, RUNS_DIRNAME, RunArtifacts
 
 
 class PathResolutionError(ValueError):
@@ -594,6 +594,9 @@ def private_runtime_root(task_id: str, *, user_home: Path | None = None, run_dir
     from dobby_subagent_mcp import ownership
 
     run_id = _validate_task_id(task_id)
+    if run_id == RETAINED_SESSIONS_DIRNAME:
+        # Where finished runs' sessions are kept; never a runtime.
+        raise RunnerError(f"Run task id {task_id!r} is reserved for kept sessions")
     base = private_runtime_base(user_home)
     if is_inside_temp(base):
         raise RunnerError(

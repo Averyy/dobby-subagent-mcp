@@ -118,6 +118,9 @@ class WorkerOutcome:
     tokens: TokenUsage | None = None
     # Every session the run started was counted, so ``tokens`` is not a lower bound.
     tokens_complete: bool = False
+    # The worker's own session, a validated Codex thread id, that continue_run
+    # can fork; None when the worker never reported one (and for Gemini).
+    session_id: str | None = None
 
 
 class WorkerBackend(Protocol):

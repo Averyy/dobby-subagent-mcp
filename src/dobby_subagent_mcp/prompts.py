@@ -275,6 +275,49 @@ class PromptLoader:
             review_subagent_assignments=subagent_assignments,
         )
 
+    def render_follow_up(
+        self,
+        tool: ToolName,
+        request: InvocationRequest,
+        repo_root: Path,
+        sandbox_roots: list[Path],
+        advisory_read_only_roots: list[Path],
+        model: str,
+        reasoning_effort: str,
+        parent_task_id: str,
+        *,
+        worker_name: str = "Codex",
+        fetchaller_available: bool = False,
+        ghidra_available: bool = False,
+    ) -> RenderedPrompt:
+        """The prompt for a continue_run follow-up, sent into the continued run's own session.
+
+        The worker still holds its first message (the role, the rules and the
+        output contract), so this restates only what is new for this turn:
+        the roots and integrations, recomputed for the repository as it is
+        now, the budget, and the follow-up task. A follow-up is never a
+        multi-agent review, so it embeds no subagent assignments.
+        """
+        text = self.load("follow-up.md").strip().format(
+            parent_task_id=parent_task_id,
+            worker_name=worker_name,
+            tool_name=tool.value,
+            allow_edits="yes" if tool not in READ_ONLY_TOOLS else "no",
+            repo_root=str(repo_root),
+            sandbox_roots=self._format_paths(sandbox_roots),
+            writable_roots=self._format_paths(sandbox_roots if tool not in READ_ONLY_TOOLS else []),
+            advisory_read_only_roots=self._format_paths(advisory_read_only_roots),
+            fetchaller_available="yes" if fetchaller_available else "no",
+            ghidra_available="yes" if ghidra_available else "no",
+            model=model,
+            reasoning_effort=reasoning_effort,
+            timeout_seconds=request.timeout_seconds,
+            files=self._format_list(request.files),
+            important_context=request.important_context.strip() if request.important_context else "(none)",
+            task_prompt=request.prompt.strip(),
+        )
+        return RenderedPrompt(text=text + "\n", review_subagent_messages={}, review_subagent_assignments={})
+
     def _provider_text(self, text: str, provider: Provider, ghidra_helper_root: Path | None) -> str:
         if _GHIDRA_HELPER_TOKEN in text:
             if ghidra_helper_root is None:

@@ -992,7 +992,9 @@ def test_a_codex_worker_takes_the_schema_it_is_given(tmp_path: Path) -> None:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(codex_worker_module, "build_codex_command", capture)
             with pytest.raises(RunnerError, match="stop"):
-                worker.launch(object(), context, SimpleNamespace(review_subagent_assignments={}), "prompt")  # type: ignore[arg-type]
+                worker.launch(
+                    SimpleNamespace(follow_up=None), context, SimpleNamespace(review_subagent_assignments={}), "prompt"
+                )  # type: ignore[arg-type]
         assert seen == [context.private_root / "output-schema.json"]
         assert seen[0].read_text(encoding="utf-8") == '{"type": "object"}'
     finally:

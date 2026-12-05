@@ -36,7 +36,7 @@ from pathlib import Path
 
 from dobby_subagent_mcp.fsutil import read_regular_file
 from dobby_subagent_mcp.logging_utils import get_logger
-from dobby_subagent_mcp.models import DOBBY_DIRNAME, RUNS_DIRNAME
+from dobby_subagent_mcp.models import DOBBY_DIRNAME, RETAINED_SESSIONS_DIRNAME, RUNS_DIRNAME
 
 
 LOCK_FILENAME = ".lock"
@@ -280,7 +280,9 @@ def sweep_private_runtimes(
         if not stat.S_ISDIR(os.lstat(base).st_mode):
             return report
         with os.scandir(base) as entries:
-            names = sorted(entry.name for entry in entries)
+            # The kept sessions have their own lock and expiry, and their own
+            # sweep (``retained_sessions.sweep``); this is no runtime.
+            names = sorted(entry.name for entry in entries if entry.name != RETAINED_SESSIONS_DIRNAME)
     except OSError:
         return report
     for name in names:
@@ -510,14 +512,20 @@ def _mark_interrupted(run_dir: Path) -> bool:
 
 
 def start_startup_sweep(base: Path, *, logger: logging.Logger | None = None) -> threading.Thread:
-    """Sweep ``base`` in a daemon thread, so startup never waits for it."""
+    """Sweep ``base`` in a daemon thread, so startup never waits for it: orphaned runtimes, then expired sessions."""
     log = logger or _LOGGER
 
     def sweep() -> None:
+        from dobby_subagent_mcp import retained_sessions
+
         try:
             sweep_private_runtimes(base, logger=log)
         except Exception:
             log.exception("The startup sweep of private runtimes failed")
+        try:
+            retained_sessions.sweep(base, logger=log)
+        except Exception:
+            log.exception("The startup sweep of kept sessions failed")
 
     thread = threading.Thread(target=sweep, name="dobby-runtime-sweep", daemon=True)
     thread.start()

@@ -152,6 +152,7 @@ def blocked_response(
         review_details=review_details_for_spec(spec),
         reverse_engineer_details=reverse_engineer_failure_details(spec, launched=launched),
         isolation=current_isolation_details(spec),
+        parent_task_id=spec.parent_task_id,
     )
 
 
@@ -439,4 +440,5 @@ async def finalize_run(
         reverse_engineer_details=reverse_engineer_details_for_run(spec, events=outcome.events),
         cost=cost,
         isolation=current_isolation_details(spec),
+        parent_task_id=spec.parent_task_id,
     )

@@ -140,6 +140,12 @@ def _clear_ambient_recursion_guard(monkeypatch: pytest.MonkeyPatch):
 
 
 _REAL_USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+# The real functions, taken before any test runs. A test's own
+# ``monkeypatch.setattr`` of either is undone after this guard's teardown, so
+# it puts back the guard's wrapper, bound to that test's base: reading the
+# attribute at setup would chain every later test to that one stale base.
+_ORIGINAL_PRIVATE_RUNTIME_BASE = paths_module.private_runtime_base
+_ORIGINAL_IS_INSIDE_TEMP = paths_module.is_inside_temp
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -174,14 +180,17 @@ def _contained_private_runtime(
     redirected_temp = tmp_path_factory.mktemp("private-runtime")
     monkeypatch.setattr(tempfile, "tempdir", str(redirected_temp))
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    # Whatever an earlier test's teardown left behind, start from the real ones.
+    paths_module.private_runtime_base = _ORIGINAL_PRIVATE_RUNTIME_BASE
+    paths_module.is_inside_temp = _ORIGINAL_IS_INSIDE_TEMP
     if request.node.get_closest_marker("live") is not None:
         yield
         return
     contained_base = tmp_path_factory.mktemp("runtime-cache") / "dobby"
     basetemp = tmp_path_factory.getbasetemp().resolve()
     redirected_temp = redirected_temp.resolve()
-    original_base = paths_module.private_runtime_base
-    original_inside_temp = paths_module.is_inside_temp
+    original_base = _ORIGINAL_PRIVATE_RUNTIME_BASE
+    original_inside_temp = _ORIGINAL_IS_INSIDE_TEMP
 
     def guarded_base(user_home: Path | None = None) -> Path:
         base = original_base(user_home)
