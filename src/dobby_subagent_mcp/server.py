@@ -35,12 +35,14 @@ from dobby_subagent_mcp.models import (
     ModelInfo,
     ModelListResponse,
     ProviderModels,
+    REVIEW_REASONING_EFFORT,
     SUPPORTED_REVIEW_AGENTS_TEXT,
     ReviewAgent,
     RunListResponse,
     RunLookupResponse,
     ToolName,
     ToolResponse,
+    default_reasoning_effort,
     parse_review_agents_input,
 )
 from dobby_subagent_mcp import paths as paths_module
@@ -214,7 +216,8 @@ ReasoningEffortParam = Annotated[
     str | None,
     Field(
         description=(
-            f"Optional reasoning effort; defaults to `{DEFAULT_REASONING_EFFORT}`. Each model lists the levels "
+            f"Optional reasoning effort; defaults to `{REVIEW_REASONING_EFFORT}` for review and "
+            f"`{DEFAULT_REASONING_EFFORT}` for every other tool. Each model lists the levels "
             "it accepts (see list_models). Higher levels reason longer, so they are slower and use more quota. "
             "Following OpenAI's and Google's guidance: `low` for quick, well-scoped tasks; `medium` for "
             "everyday work, balancing speed and depth; `high` for multi-step work, tracing logic across files, "
@@ -336,6 +339,7 @@ def create_runner() -> DobbyRunner:
 
 def _request_from_params(
     *,
+    tool: ToolName,
     prompt: str,
     repo_root: str,
     files: list[str] | None = None,
@@ -351,7 +355,9 @@ def _request_from_params(
     agents: list[ReviewAgent] | None = None,
     danger: bool = DEFAULT_DANGER,
 ) -> InvocationRequest:
-    chosen_provider, chosen_model, chosen_effort = catalogs.choose(provider, model, reasoning_effort)
+    chosen_provider, chosen_model, chosen_effort = catalogs.choose(
+        provider, model, reasoning_effort, default_effort=default_reasoning_effort(tool)
+    )
     return InvocationRequest(
         prompt=prompt,
         repo_root=repo_root,
@@ -463,7 +469,11 @@ def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> M
                 ],
             )
         )
-    return ModelListResponse(default_reasoning_effort=DEFAULT_REASONING_EFFORT, providers=listed)
+    return ModelListResponse(
+        default_reasoning_effort=DEFAULT_REASONING_EFFORT,
+        review_default_reasoning_effort=REVIEW_REASONING_EFFORT,
+        providers=listed,
+    )
 
 
 def create_server(
@@ -545,6 +555,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.PLAN,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -582,6 +593,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.RESEARCH,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -619,6 +631,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.BRAINSTORM,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -657,6 +670,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.BUILD,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -696,6 +710,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.VALIDATE,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -742,6 +757,7 @@ def _build_server(
         # orchestrator needs the same budget whichever entry point launched it.
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.REVIEW,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -784,6 +800,7 @@ def _build_server(
     ) -> ToolResponse:
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=ToolName.REVERSE_ENGINEER,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -833,6 +850,7 @@ def _build_server(
         )
         request = await asyncio.to_thread(
             _request_from_params,
+            tool=tool,
             catalogs=catalogs,
             provider=provider,
             prompt=prompt,
@@ -855,7 +873,7 @@ def _build_server(
         description=(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
             "`codex debug models` and `agy models` and cached for 10 minutes. Only the newest models are offered; "
-            "each Codex model's description says what it is for. Use it to choose provider and model for a "
+            "each model's description says what it is for. Use it to choose provider and model for a "
             "worker tool or start_run. A provider whose catalog cannot be read reports why in error."
         ),
     )

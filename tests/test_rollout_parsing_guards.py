@@ -71,7 +71,7 @@ def test_direct_and_orchestrated_review_pick_different_effort(tmp_path: Path) ->
         ),
     )
 
-    assert direct.reasoning_effort == "medium"
+    assert direct.reasoning_effort == "high"
     assert orchestrated.reasoning_effort == "low"
     assert direct.model == orchestrated.model == "gpt-6.1-sol"
 

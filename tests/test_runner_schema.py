@@ -584,7 +584,7 @@ def test_private_runtime_cleanup_failure_is_returned_and_escalates_response(
 
 
 @pytest.mark.parametrize("tool", list(ToolName))
-def test_every_tool_defaults_to_medium_effort(tmp_path: Path, tool: ToolName) -> None:
+def test_review_defaults_to_high_effort_and_every_other_tool_to_medium(tmp_path: Path, tool: ToolName) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
     runner = DobbyRunner(
@@ -594,8 +594,11 @@ def test_every_tool_defaults_to_medium_effort(tmp_path: Path, tool: ToolName) ->
     )
 
     spec = runner._resolve(tool, _request(repo_root=str(tmp_path)))
+    chosen = runner._resolve(tool, _request(repo_root=str(tmp_path), reasoning_effort="low"))
 
-    assert spec.reasoning_effort == "medium"
+    assert spec.reasoning_effort == ("high" if tool == ToolName.REVIEW else "medium")
+    assert spec.request.reasoning_effort is None
+    assert chosen.reasoning_effort == "low"
 
 
 @pytest.mark.parametrize("missing", ["provider", "model"])
@@ -714,7 +717,7 @@ def test_runner_requires_valid_structured_output(tmp_path: Path, monkeypatch: py
         codex_worker_module.load_worker_result(artifacts, allow_missing=False)
 
 
-def test_single_agent_review_uses_the_chosen_model_at_medium_effort(tmp_path: Path) -> None:
+def test_single_agent_review_uses_the_chosen_model_at_high_effort(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
@@ -734,7 +737,7 @@ def test_single_agent_review_uses_the_chosen_model_at_medium_effort(tmp_path: Pa
     )
 
     assert spec.model == "chosen-model"
-    assert spec.reasoning_effort == "medium"
+    assert spec.reasoning_effort == "high"
 
 
 def test_multi_agent_review_uses_low_parent_reasoning_by_default(tmp_path: Path) -> None:
@@ -785,7 +788,7 @@ def test_multi_agent_review_passes_timeout_and_agents_through_uncapped(tmp_path:
     assert spec.requested_timeout_seconds == 1200
     assert spec.request.timeout_seconds == 1200
     assert spec.request.agents == []
-    assert spec.reasoning_effort == "medium"
+    assert spec.reasoning_effort == "high"
 
 
 def test_runner_rejects_agents_for_non_review_tools(tmp_path: Path) -> None:

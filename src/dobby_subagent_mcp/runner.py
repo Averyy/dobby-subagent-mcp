@@ -34,7 +34,6 @@ from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.ownership import cleanup_private_runtime, cleanup_scratch_root
 from dobby_subagent_mcp.models import (
     DANGER_TOOLS,
-    DEFAULT_REASONING_EFFORT,
     MUTATING_TOOLS,
     READ_ONLY_TOOLS,
     RUN_ID_ENV,
@@ -47,6 +46,7 @@ from dobby_subagent_mcp.models import (
     StopReason,
     ToolName,
     ToolResponse,
+    default_reasoning_effort,
 )
 from dobby_subagent_mcp.paths import (
     LOG_MAX_BYTES,
@@ -692,7 +692,7 @@ class DobbyRunner:
             # reasoning is configured independently in _review_agent_overrides.
             reasoning_effort = "low"
         else:
-            reasoning_effort = request.reasoning_effort or DEFAULT_REASONING_EFFORT
+            reasoning_effort = request.reasoning_effort or default_reasoning_effort(tool)
 
         return ResolvedInvocation(
             tool=tool,

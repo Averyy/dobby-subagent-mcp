@@ -133,8 +133,15 @@ def parse_review_agents_input(value: object) -> list[ReviewAgent] | None:
     return parsed
 
 
-# The one effort default. Model and provider deliberately have none.
+# The effort defaults, for a call that omits reasoning_effort. Model and
+# provider deliberately have none. Review runs at `high`, as OpenAI advises for
+# reviewer and security agents.
 DEFAULT_REASONING_EFFORT = "medium"
+REVIEW_REASONING_EFFORT = "high"
+
+
+def default_reasoning_effort(tool: ToolName) -> str:
+    return REVIEW_REASONING_EFFORT if tool == ToolName.REVIEW else DEFAULT_REASONING_EFFORT
 DEFAULT_TIMEOUT_SECONDS = 600
 # Floor for any explicit timeout. The prompt-side exploration tiers assume
 # budgets below this are unreachable, and the README restates the bound, so
@@ -462,7 +469,8 @@ class ProviderModels(BaseModel):
 
 
 class ModelListResponse(BaseModel):
-    default_reasoning_effort: str = Field(description="Used when a call omits reasoning_effort.")
+    default_reasoning_effort: str = Field(description="Used when a call to any tool but review omits reasoning_effort.")
+    review_default_reasoning_effort: str = Field(description="Used when a review call omits reasoning_effort.")
     providers: list[ProviderModels]
 
 

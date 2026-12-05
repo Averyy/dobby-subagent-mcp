@@ -13,6 +13,7 @@ All notable user-facing changes to Dobby Subagent MCP are recorded here.
 - **Security:** Codex's `stderr.log` no longer records MCP transport-worker failures, which can quote an HTTP MCP server's URL with its credentials. Dobby sets `RUST_LOG`, which drops the filter `codex exec` normally applies to them.
 - Codex's `ultra` effort is no longer offered: it runs at `xhigh` and hands parts of the task to subagents of the model's own choosing, which a multi-agent review's evidence check rejects.
 - Each model option says what it is for, including Google's guidance for each Gemini model, and the `model` and `reasoning_effort` descriptions say how to choose, following OpenAI's and Google's guidance.
+- `review` defaults to `high` effort, as OpenAI recommends for reviewer agents; every other tool stays at `medium`. A Codex multi-agent review's reviewers follow it, and its coordinator stays at `low`. `list_models` reports the new default as `review_default_reasoning_effort`.
 
 ## 0.2.0 - 2026-12-05
 

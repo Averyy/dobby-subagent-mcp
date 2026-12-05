@@ -9,6 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from dobby_subagent_mcp import __version__
 from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp.catalog import Catalog, CatalogService, ModelOption
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.models import DEFAULT_TOOL_TIMEOUT_SECONDS, InvocationRequest, Provider, ReviewAgent, ToolName
 from conftest import static_catalogs
@@ -364,21 +365,21 @@ def test_absent_important_context_is_none_not_empty_string() -> None:
     """
     assert (
         _request_from_params(
-            catalogs=static_catalogs(), provider="codex", model="test-model",
+            catalogs=static_catalogs(), tool=ToolName.PLAN, provider="codex", model="test-model",
             prompt="p", repo_root="/tmp/repo", timeout_seconds=600
         ).important_context
         is None
     )
     assert (
         _request_from_params(
-            catalogs=static_catalogs(), provider="codex", model="test-model",
+            catalogs=static_catalogs(), tool=ToolName.PLAN, provider="codex", model="test-model",
             prompt="p", repo_root="/tmp/repo", timeout_seconds=600, important_context=""
         ).important_context
         is None
     )
     assert (
         _request_from_params(
-            catalogs=static_catalogs(), provider="codex", model="test-model",
+            catalogs=static_catalogs(), tool=ToolName.PLAN, provider="codex", model="test-model",
             prompt="p",
             repo_root="/tmp/repo",
             timeout_seconds=600,
@@ -386,6 +387,25 @@ def test_absent_important_context_is_none_not_empty_string() -> None:
         ).important_context
         == "ticket ABC-1"
     )
+
+
+def test_an_omitted_effort_is_checked_against_the_tools_own_default() -> None:
+    """Review defaults to `high`, so a model without it needs an explicit effort there."""
+    catalogs = CatalogService(
+        {Provider.CODEX: lambda: Catalog(Provider.CODEX, (ModelOption("m", ("low", "medium"), ""),), "m")}
+    )
+
+    def request(tool: ToolName, effort: str | None = None) -> InvocationRequest:
+        return _request_from_params(
+            catalogs=catalogs, tool=tool, provider="codex", model="m", reasoning_effort=effort,
+            prompt="p", repo_root="/tmp/repo", timeout_seconds=600,
+        )
+
+    with pytest.raises(InvocationValidationError, match=r"`high` \(the default\). Supported: `low`, `medium`"):
+        request(ToolName.REVIEW)
+    # Left unset so request.json records what was asked; the runner applies the default.
+    assert request(ToolName.PLAN).reasoning_effort is None
+    assert request(ToolName.REVIEW, "medium").reasoning_effort == "medium"
 
 
 def test_explicit_null_important_context_is_accepted_over_the_wire() -> None:
@@ -596,6 +616,7 @@ def test_readme_restates_the_published_defaults() -> None:
     from dobby_subagent_mcp.models import (
         DEFAULT_REASONING_EFFORT,
         DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
+        REVIEW_REASONING_EFFORT,
         MAX_WAIT_RUN_TIMEOUT_SECONDS,
         MIN_TIMEOUT_SECONDS,
         MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
@@ -626,7 +647,10 @@ def test_readme_restates_the_published_defaults() -> None:
 
     # Provider and model are the caller's choice; only effort has a default.
     assert "`provider` and `model` are required and have no default" in readme
-    assert f"`reasoning_effort` is optional and defaults to `{DEFAULT_REASONING_EFFORT}`" in readme
+    assert (
+        f"`reasoning_effort` is optional and defaults to `{REVIEW_REASONING_EFFORT}` for `review`, as OpenAI "
+        f"recommends for reviewer agents, and `{DEFAULT_REASONING_EFFORT}` for every other tool"
+    ) in readme
     for provider in Provider:
         assert f"`{provider.value}`" in readme
 

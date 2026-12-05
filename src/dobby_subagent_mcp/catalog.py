@@ -22,7 +22,7 @@ from threading import Lock, Thread
 import time
 
 from dobby_subagent_mcp.errors import InvocationValidationError
-from dobby_subagent_mcp.models import DEFAULT_REASONING_EFFORT, Provider
+from dobby_subagent_mcp.models import Provider
 from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_codex_config_path
 
 
@@ -52,14 +52,14 @@ _UNOFFERED_CODEX_EFFORTS = frozenset({"ultra"})
 # without one is listed as usual, and a note for a model agy no longer lists
 # is never shown.
 _GEMINI_MODEL_PURPOSES = {
-    "gemini-4-hydrogen": "Fastest and cheapest, Google's choice for everyday coding and routine edits",
+    "gemini-4-hydrogen": "Fastest and cheapest, Google's choice for everyday coding and routine edits.",
     "gemini-4-neon": (
         "Deeper reasoning than Hydrogen and faster than Carbon, for complex work such as multi-file "
-        "refactoring and repository-wide debugging"
+        "refactoring and repository-wide debugging."
     ),
     "gemini-4-carbon": (
         "Slowest and most thorough, for long, deep work such as security audits and "
-        "deep research, or when Neon gets stuck"
+        "deep research, or when Neon gets stuck."
     ),
 }
 
@@ -408,8 +408,14 @@ class CatalogService:
         provider: str | None,
         model: str | None,
         reasoning_effort: str | None,
+        *,
+        default_effort: str,
     ) -> tuple[Provider, str, str]:
-        """Validate one caller's choice. Nothing is inferred or substituted."""
+        """Validate one caller's choice. Nothing is inferred or substituted.
+
+        ``default_effort`` is the calling tool's default, checked against the
+        model's levels when the caller passed no effort.
+        """
         known = ", ".join(f"`{p.value}`" for p in self.providers)
         if not provider:
             raise InvocationValidationError(
@@ -432,7 +438,7 @@ class CatalogService:
             raise InvocationValidationError(
                 f"Unknown {chosen.value} model `{model}`. Options:\n{catalog.describe()}"
             )
-        effort = reasoning_effort or DEFAULT_REASONING_EFFORT
+        effort = reasoning_effort or default_effort
         if effort not in option.efforts:
             levels = ", ".join(f"`{e}`" for e in option.efforts)
             source = "" if reasoning_effort else " (the default)"

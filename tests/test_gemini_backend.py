@@ -3247,8 +3247,9 @@ def test_review_details_and_timeout_warning_are_provider_aware(tmp_path: Path, u
     assert "Codex" not in finalize_module.timeout_warning(gemini_spec)
     assert finalize_module.timeout_warning(codex_spec).startswith("Codex run timed out")
 
-    # Gemini orchestrated review preserves caller's reasoning_effort; Codex uses low.
-    assert gemini_spec.reasoning_effort == "medium"
+    # Gemini orchestrated review keeps the review effort (here the default,
+    # `high`); Codex's coordinator uses low.
+    assert gemini_spec.reasoning_effort == "high"
     assert codex_spec.reasoning_effort == "low"
 
 

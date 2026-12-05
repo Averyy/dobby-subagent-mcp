@@ -9,7 +9,7 @@ import tomllib
 
 from dobby_subagent_mcp.backends.base import WriteRoots
 from dobby_subagent_mcp.errors import RunnerError
-from dobby_subagent_mcp.models import DEFAULT_REASONING_EFFORT, READ_ONLY_TOOLS, ResolvedInvocation, ToolName
+from dobby_subagent_mcp.models import READ_ONLY_TOOLS, ResolvedInvocation, ToolName, default_reasoning_effort
 from dobby_subagent_mcp.paths import (
     looks_like_live_ghidra_socket_dir,
     parse_toml_config,
@@ -388,7 +388,7 @@ def _review_agent_overrides(
 
     # No short-timeout downgrade: the validated timeout floor is 300 seconds,
     # so the old <=120 branch here could never fire.
-    child_reasoning_effort = spec.request.reasoning_effort or DEFAULT_REASONING_EFFORT
+    child_reasoning_effort = spec.request.reasoning_effort or default_reasoning_effort(spec.tool)
     overrides.append(
         (
             "agents.default_subagent_reasoning_effort",

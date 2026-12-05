@@ -110,7 +110,7 @@ Worker tools and `start_run` take:
 | --- | --- |
 | `prompt` | Required. One task with a concrete outcome. |
 | `provider`, `model` | Required. See [Choosing a worker](#choosing-a-worker). |
-| `reasoning_effort` | Optional, default `medium`. |
+| `reasoning_effort` | Optional, default `high` for `review` and `medium` for every other tool. |
 | `files` | Files to start from; the worker widens scope only when they are not enough. |
 | `important_context` | High-priority background, delivered verbatim. |
 | `timeout_seconds` | Run budget. See [Defaults](#defaults). |
@@ -122,7 +122,7 @@ An unknown argument name is rejected, so a misspelled `files` cannot silently tu
 
 ### Choosing a worker
 
-`provider` and `model` are required and have no default. `provider` is `codex` or `gemini`. `reasoning_effort` is optional and defaults to `medium` for every tool; it must be a level the model supports.
+`provider` and `model` are required and have no default. `provider` is `codex` or `gemini`. `reasoning_effort` is optional and defaults to `high` for `review`, as OpenAI recommends for reviewer agents, and `medium` for every other tool; it must be a level the model supports.
 
 Dobby carries no model list. Options are read live, cached for 10 minutes, and returned by `list_models`:
 
@@ -144,7 +144,7 @@ Which to pick, as of December 2026, following OpenAI's and Google's own guidance
 - **Codex:** `gpt-6.2-sol` for everyday coding, pull request review and revising code after feedback; `gpt-6.2-astra` for the hardest work, such as tracing a bug across services or a research question across sources.
 - **Gemini:** `gemini-4-hydrogen`, the fastest and cheapest, for everyday coding and routine edits; `gemini-4-neon` for complex work such as multi-file refactoring and repository-wide debugging; `gemini-4-carbon`, the slowest, for long, deep work such as security audits and deep research, or when Neon gets stuck.
 
-Which effort level: higher levels reason longer, so they are slower and use more quota. `low` suits quick, well-scoped tasks; `medium`, Dobby's default, balances speed and depth for everyday work; `high` suits multi-step work, tracing logic across files, and reviews or security checks (OpenAI recommends it for reviewer agents, and it is Google's default for Neon and Hydrogen); `xhigh` is for hard problems where `high` falls short; Codex's `max` gives the single hardest task the most reasoning, which most tasks do not need.
+Which effort level: higher levels reason longer, so they are slower and use more quota. `low` suits quick, well-scoped tasks; `medium`, Dobby's default outside `review`, balances speed and depth for everyday work; `high`, the `review` default, suits multi-step work, tracing logic across files, and reviews or security checks (OpenAI recommends it for reviewer agents, and it is Google's default for Neon and Hydrogen); `xhigh` is for hard problems where `high` falls short; Codex's `max` gives the single hardest task the most reasoning, which most tasks do not need.
 
 ### Defaults
 

@@ -683,7 +683,7 @@ def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
     assert 'agents.default_subagent_model="gpt-5.5"' in config_values
     assert any(
         value
-        == 'agents.default_subagent_reasoning_effort="medium"'
+        == 'agents.default_subagent_reasoning_effort="high"'
         for value in config_values
     )
     assert not any(value.startswith("agents.dobby_review_security.model=") for value in config_values)

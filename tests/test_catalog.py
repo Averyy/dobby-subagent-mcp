@@ -228,7 +228,7 @@ def test_an_older_model_is_refused_with_the_current_options() -> None:
     service = CatalogService({Provider.CODEX: lambda: parse_codex_catalog(_versioned_codex_payload())})
 
     with pytest.raises(InvocationValidationError) as raised:
-        service.choose("codex", "gpt-6-sol", None)
+        service.choose("codex", "gpt-6-sol", None, default_effort="medium")
 
     message = str(raised.value)
     assert message.startswith("`gpt-6-sol` is an older codex model, and Dobby offers only the newest. Options:\n")
@@ -236,7 +236,7 @@ def test_an_older_model_is_refused_with_the_current_options() -> None:
     assert "gpt-6-sol [" not in message
     # A model the CLI never listed is still just unknown.
     with pytest.raises(InvocationValidationError, match="Unknown codex model `gpt-9-sol`"):
-        service.choose("codex", "gpt-9-sol", None)
+        service.choose("codex", "gpt-9-sol", None, default_effort="medium")
 
 
 def test_each_model_says_what_it_is_for() -> None:
@@ -271,7 +271,7 @@ def test_codex_ultra_is_not_offered() -> None:
     assert catalog.models[0].efforts == ("low", "max")
     service = CatalogService({Provider.CODEX: lambda: catalog})
     with pytest.raises(InvocationValidationError, match="does not support reasoning_effort `ultra`"):
-        service.choose("codex", "gpt-7-sol", "ultra")
+        service.choose("codex", "gpt-7-sol", "ultra", default_effort="medium")
 
 
 def test_the_configured_codex_model_comes_from_the_users_config_even_through_a_link(
@@ -335,14 +335,21 @@ def test_unreadable_gemini_catalog_is_an_error(payload: str) -> None:
 )
 def test_invalid_choice_names_the_options(provider, model, effort, message: str) -> None:
     with pytest.raises(InvocationValidationError, match=message) as caught:
-        static_catalogs().choose(provider, model, effort)
+        static_catalogs().choose(provider, model, effort, default_effort="medium")
 
     assert "low" in str(caught.value)
 
 
 def test_valid_choice_defaults_only_the_effort() -> None:
-    assert static_catalogs().choose("gemini", "gemini-test", None) == (Provider.GEMINI, "gemini-test", "medium")
-    assert static_catalogs().choose("codex", "gpt-x", "high") == (Provider.CODEX, "gpt-x", "high")
+    catalogs = static_catalogs()
+    assert catalogs.choose("gemini", "gemini-test", None, default_effort="medium") == (
+        Provider.GEMINI, "gemini-test", "medium"
+    )
+    assert catalogs.choose("gemini", "gemini-test", None, default_effort="high") == (
+        Provider.GEMINI, "gemini-test", "high"
+    )
+    # A caller's own effort beats the tool's default.
+    assert catalogs.choose("codex", "gpt-x", "low", default_effort="high") == (Provider.CODEX, "gpt-x", "low")
 
 
 def test_model_without_the_default_effort_asks_for_one() -> None:
@@ -351,7 +358,7 @@ def test_model_without_the_default_effort_asks_for_one() -> None:
     )
 
     with pytest.raises(InvocationValidationError, match=r"`medium` \(the default\). Supported: `high`"):
-        service.choose("codex", "m", None)
+        service.choose("codex", "m", None, default_effort="medium")
 
 
 def test_one_broken_catalog_does_not_take_down_the_other() -> None:
@@ -362,9 +369,9 @@ def test_one_broken_catalog_does_not_take_down_the_other() -> None:
     service = CatalogService({Provider.CODEX: lambda: working.get(Provider.CODEX), Provider.GEMINI: broken})
 
     assert "gemini: unavailable (agy is not signed in)" in service.describe()
-    assert service.choose("codex", "test-model", None)[1] == "test-model"
+    assert service.choose("codex", "test-model", None, default_effort="medium")[1] == "test-model"
     with pytest.raises(InvocationValidationError, match="gemini model catalog is unavailable"):
-        service.choose("gemini", "gemini-test", None)
+        service.choose("gemini", "gemini-test", None, default_effort="medium")
 
 
 def test_catalog_is_cached_until_it_expires() -> None:
@@ -395,6 +402,7 @@ async def test_list_models_tool_reports_options_and_the_effort_default() -> None
     listed = await tool.run({"provider": "gemini"}, Context())
 
     assert listed.default_reasoning_effort == "medium"
+    assert listed.review_default_reasoning_effort == "high"
     assert [(p.provider, p.suggested_model) for p in listed.providers] == [(Provider.GEMINI, "gemini-test")]
 
 
@@ -480,7 +488,7 @@ def test_choose_raises_validation_error_for_unconfigured_provider() -> None:
     )
 
     with pytest.raises(InvocationValidationError, match="Provider `gemini` is not available in this server") as caught:
-        service.choose("gemini", "gemini-test", None)
+        service.choose("gemini", "gemini-test", None, default_effort="medium")
 
     assert "`codex`" in str(caught.value)
     assert "Unknown provider" not in str(caught.value)
