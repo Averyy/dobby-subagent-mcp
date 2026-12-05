@@ -1,340 +1,326 @@
-# Codex Dobby MCP
+# Dobby Subagent MCP
 
-A local stdio MCP server that lets Claude delegate scoped work to Codex with structured results, persistent artifacts, and guardrails around filesystem access, review fan-out, and reverse-engineering workflows.
+A local stdio MCP server that lets Claude, or any MCP client, hand one scoped task at a time to a worker CLI and get a structured result back. Planning, research and review stay read-only, builds stay inside the repository, multi-lens reviews are verified from the reviewers' own session records, and every run leaves inspectable logs.
 
-It gives Claude a sharper tool surface than a raw shell handoff: planning stays read-only, builds stay scoped, reviews can require specialist subagents, and every run leaves behind inspectable logs and outputs. It's especially useful for long-running analysis, Ghidra sessions, and deeper code review passes.
+| Provider | Worker | Platforms |
+| --- | --- | --- |
+| `codex` | OpenAI models through `codex exec` | macOS, Linux |
+| `gemini` | Google models through the Antigravity CLI (`agy`) | macOS |
 
 ## Tools
 
-| Tool | Description |
+| Tool | What it does |
 | --- | --- |
-| `plan` | Break down a task and propose a scoped plan without editing files. |
-| `research` | Investigate code, docs, and context in read-only mode and report findings. |
-| `brainstorm` | Evaluate an idea, scope an MVP, and recommend whether it is worth building. |
-| `build` | Implement a change, run focused verification, and report results. |
-| `validate` | Run existing repo validation commands (build, test, lint) and report the results. |
-| `review` | Review code or changes directly for one selected agent, or fan out to one Codex subagent per selected review agent when multiple agents are selected. |
-| `reverse_engineer` | Use reverse-engineering tooling and broader roots to investigate binaries. |
-| `start_run` | Start any Dobby tool in the background and return immediately with a task id. |
-| `get_run` | Fetch the status or final result for a background run by task id. |
-| `wait_run` | Block until one or more background runs finish (or a timeout elapses), then return the first result. |
-| `list_runs` | List recent runs for a repo so you can recover task ids and results after timeouts. |
+| `plan` | Break down a task and propose a scoped plan. |
+| `research` | Investigate code, docs and context, and report findings with evidence. |
+| `brainstorm` | Evaluate an idea, scope an MVP, and recommend whether to build it. |
+| `build` | Implement a change, run focused verification, and report diffs. |
+| `validate` | Run the repository's existing build, test or lint commands and report results. |
+| `review` | Review code with one lens directly, or fan out to one subagent per lens. |
+| `reverse_engineer` | Investigate binaries, with Ghidra when it is configured. |
+| `list_models` | List each provider's models and reasoning efforts, read live from its CLI. |
+| `start_run` | Start any worker tool in the background and return a `task_id`. |
+| `wait_run` | Block until a background run, or the first of several, finishes. |
+| `get_run` | Return a run's status, or its final result, without blocking. |
+| `list_runs` | List a repository's recent runs, to recover task ids. |
+| `cancel_run` | Stop a background run this server started. |
 
 ## Requirements
 
-- Python 3.12+
-- `uv`
-- MCP Python SDK 2.x (`mcp[cli]>=2.0.0,<3`), installed automatically as a dependency
-- Codex CLI installed and authenticated. Multi-agent review requires a CLI that lists `multi_agent_v2` in `codex features list`; Dobby verifies this before fan-out. The rollout parser retains a `0.147.0` compatibility fixture, and the authenticated live baseline is `codex-cli 0.169.0` (verified 2026-11-14).
-- A git worktree for the target repo
+- Python 3.12+ and `uv`.
+- A git worktree for the target repository.
+- The CLI of each provider you use; the other is not needed:
+  - **Codex:** `codex-cli` 0.169.0 or newer (live-tested on 0.171.0), signed in with file-based credentials (`cli_auth_credentials_store = "file"`, the default) or `CODEX_API_KEY`. Codex keys keyring credentials by the `CODEX_HOME` path, which Dobby's private per-run home does not share, so a keyring setup (`"keyring"`, or `"auto"` without an `auth.json`) fails before launch with that explanation.
+  - **Gemini:** macOS and `agy` 1.5.23 or newer, signed in.
 
-Anticipated input errors, such as invalid repository paths or review agents on a non-review tool, retain their validation detail with supported MCP SDK 2.x releases. Unexpected programming errors use the SDK's error handling.
+Dobby checks the CLI's version before every run, from the run's private scratch directory, never the repository.
 
-### Project trust
+### Codex project trust
 
-Codex 0.169 requires explicit project trust before loading project-local configuration and MCP servers, including `codex exec --sandbox workspace-write`. If you intend to enable a project's configuration, save trust using `codex exec --trust` in that repo from your normal Codex environment before invoking Dobby. Explicitly untrusted projects require updating their saved trust setting first. See the [Codex change](https://github.com/openai/codex/pull/60041).
+Codex 0.169 and later load project-local configuration and MCP servers only for trusted projects, including in `workspace-write` exec runs. To enable them, run `codex exec --trust` in the target repository from your normal Codex environment before using Dobby; trust saved inside a Dobby run is discarded with its runtime, and an explicitly untrusted project needs its saved setting changed first. When Codex reports disabled project configuration, Dobby adds a warning to the response, even on success. It never grants trust itself. See the [Codex change](https://github.com/openai/codex/pull/60041).
 
-Dobby copies the parent Codex configuration into each private runtime, preserving saved trust. A trust grant saved only inside a Dobby run disappears when its temporary runtime is deleted. When Codex reports disabled project-local configuration, Dobby includes an actionable message in response `warnings`, even if the worker succeeds. Dobby does not grant trust automatically.
+### Optional MCP integrations
 
-### Optional MCP dependencies
+- [fetchaller-mcp](https://github.com/Averyy/fetchaller-mcp) lets `research` and `brainstorm` search and fetch the web. It is also left on for `plan`, `build` and `reverse_engineer`.
+- [ghidra-mcp](https://github.com/bethington/ghidra-mcp) gives `reverse_engineer` Ghidra.
 
-Some tools work best (or only work) when specific MCP servers are available in the parent environment:
-
-- **`research` and `brainstorm`**: [fetchaller-mcp](https://github.com/Averyy/fetchaller-mcp) MCP server for web search, URL fetching, and Reddit browsing. Without it, these tools fall back to codebase-only analysis.
-- **`reverse_engineer`**: [ghidra-mcp](https://github.com/bethington/ghidra-mcp) bridge for binary analysis via Ghidra. Without it, reverse engineering is limited to whatever other tools are available in the sandbox.
-
-Dobby auto-detects these integrations from the active Codex MCP config. If an integration is not installed or not configured for the run, Dobby does not try to use it: the worker prompt explicitly tells Codex not to call it and to continue with the best non-integration path available.
+Dobby finds them in the provider's MCP config: `$CODEX_HOME/config.toml` and the repository's `.codex/config.toml` for Codex, `~/.gemini/config/mcp_config.json` for Gemini. A missing integration is not an error; the prompt tells the worker not to call it. Anything that widens a sandbox, such as the Ghidra helper directory, comes only from your own config, never the repository's, which a worker can write.
 
 ## Install
 
-Install the published package from [PyPI](https://pypi.org/project/codex-dobby-mcp/):
+`dobby-subagent-mcp` is not published to PyPI yet. Install it from a checkout:
 
 ```bash
-uv tool install codex-dobby-mcp
-codex-dobby-mcp
+uv tool install .
 ```
 
-One-off local execution without installing:
-
-```bash
-uvx codex-dobby-mcp
-```
-
-To install a local source checkout as a tool, run `uv tool install .` from that checkout.
-
-Development checkout:
-
-```bash
-uv sync
-```
-
-## Run From Source Checkout
-
-```bash
-uv run codex-dobby-mcp
-```
-
-Every tool requires an explicit absolute `repo_root`. Dobby does not use MCP metadata or the server process's cwd as an implicit target: stdio clients do not reliably transmit their active workspace, and source-checkout launchers often run from Dobby's own repo. Requiring the root prevents a request from silently running against the Dobby checkout or another unrelated worktree.
-
-Example launch with an installed tool:
+Register it with your MCP client under the key `dobby`:
 
 ```json
 {
   "mcpServers": {
-    "codex-dobby": {
-      "command": "codex-dobby-mcp"
-    }
+    "dobby": { "command": "dobby-subagent-mcp" }
   }
 }
 ```
 
-Example launch from a source checkout:
+To run from the checkout instead, use `"command": "uv"` with `"args": ["--project", "/ABSOLUTE/PATH/TO/dobby-subagent-mcp", "run", "dobby-subagent-mcp"]`. Remove any registration of the server's pre-0.2.0 name first: that server does not honour Dobby's recursion guard.
 
-```json
-{
-  "mcpServers": {
-    "codex-dobby": {
-      "command": "uv",
-      "args": ["--project", "/ABSOLUTE/PATH/TO/codex-dobby-mcp", "run", "codex-dobby-mcp"]
-    }
-  }
-}
-```
+### Recommended Claude Code setup
 
-## Recommended Claude Code setup
-
-If you use Dobby from Claude Code, add this to your `CLAUDE.md` so Claude delegates correctly:
+Add this to your `CLAUDE.md` so Claude delegates correctly:
 
 ```markdown
-## Delegating Work to Dobby (codex-dobby MCP)
+## Delegating Work to Dobby (dobby MCP)
 
-Offload grunt work — build/test, code review, research, planning, implementation, brainstorming, reverse engineering — to the `codex-dobby` MCP tools instead of doing it inline. Saves tokens and context.
+Offload grunt work — build/test, code review, research, planning, implementation, brainstorming, reverse engineering — to the `dobby` MCP tools instead of doing it inline. Saves tokens and context.
 
 - Give focused prompts with a concrete outcome. One task per call — if you have multiple things to ask, make multiple Dobby calls (in parallel when independent) instead of bundling them into one vague prompt.
-- Call `mcp__codex-dobby__*` directly. Never wrap them in a general-purpose Agent/Task subagent.
-- Always pass the absolute path of the current repository as `repo_root` on every Dobby call, including `get_run`, `wait_run`, and `list_runs`.
+- Call `mcp__dobby__*` directly. Never wrap them in a general-purpose Agent/Task subagent.
+- Pass the absolute path of the current repository as `repo_root` on every Dobby call except `list_models`, including `get_run`, `wait_run`, `list_runs` and `cancel_run`.
+- Name `provider` and `model` on every worker call; call `mcp__dobby__list_models` for current options.
 - Don't lower `timeout_seconds` below the default. Err too long — a short timeout kills the run; a long one costs nothing because Dobby returns as soon as it's ready.
-- For `review`, omit `agents` or pass one lens for a direct single-agent review. Pass two or more of `generalist`, `security`, `performance`, `architecture`, `correctness`, `ux`, and `regression` for v2 fan-out; use `timeout_seconds=1200` for multi-agent review.
-- For long work, start it with `mcp__codex-dobby__start_run` and then either block on `mcp__codex-dobby__wait_run` (parent sleeps in the tool call) or poll `mcp__codex-dobby__get_run` (parent keeps working). On Claude Code, `/loop` or `ScheduleWakeup` can schedule the polls for you so the parent is free between checks.
-- Always wait for `start_run` to return its `task_id` before calling `wait_run` or `get_run`; do not race the start and lookup calls in parallel.
-- To check on a background run, call `wait_run`/`get_run` with its `task_id` and `repo_root`. A Dobby run takes no further input once started; to change scope, start a new run. Dobby exposes no background-run cancellation tool.
+- For `review`, omit `agents` or pass one lens for a direct single-agent review. Pass two or more of `generalist`, `security`, `performance`, `architecture`, `correctness`, `ux`, and `regression` for fan-out; use `timeout_seconds=1200` for multi-agent review.
+- For long work, start it with `mcp__dobby__start_run`, wait for its `task_id`, then either block on `mcp__dobby__wait_run` or poll `mcp__dobby__get_run` (on Claude Code, `/loop` or `ScheduleWakeup` can schedule the polls). Never race a `start_run` and its lookup.
+- A Dobby run takes no further input once started; to change scope, start a new run. To stop one, call `mcp__dobby__cancel_run`.
 ```
 
-## Requests
+### Environment variables
 
-Every tool requires `repo_root`, the absolute path to the target git worktree. Worker tools also take `prompt`; their other common params are `files`, `important_context`, `timeout_seconds`, `extra_roots`, `model`, and `reasoning_effort`. Tool-specific: `danger` (`build`, `reverse_engineer`), `agents` (`review`).
-
-`review` agents: `generalist` (default), `security`, `performance`, `architecture`, `correctness`, `ux`, `regression`. Zero or one effective agent runs directly. Pass two or more for explicit multi-agent v2 fan-out, normally with `timeout_seconds=1200`. Multi-agent review costs more tokens and latency than a direct review because it runs a parent plus every selected child, so select only lenses that materially help the task.
-
-`start_run` takes the same params as the target tool, plus required `tool`. If `timeout_seconds` is omitted, it defaults to that target tool's normal timeout, except multi-agent review automatically uses 1200 seconds. Non-empty `agents` are only accepted when `tool` is `review`; other tools reject them with a validation error. Independent `start_run` calls may execute in parallel, but wait for each call's own response before looking up its returned `task_id`.
-
-`get_run` params: `task_id`, `repo_root`.
-
-`wait_run` params: `repo_root`, optional `task_id` (single run), optional `task_ids` (list — first-to-finish wins), `timeout_seconds` (default 540s / 9 min, clamped to `[1, 100_000]` / ~27.8 hours — matching Claude Code's `MCP_TOOL_TIMEOUT` default of `100000000` ms). Omit both `task_id` and `task_ids` to wait on every currently-live run for the repo. Passing both is rejected; an empty `task_ids` list is rejected. On timeout returns a `running` lookup whose `pending_task_ids` lists the ids still outstanding, and whose `summary` instructs the caller to re-call `wait_run` with that list until one finishes. Pick `timeout_seconds` below your MCP client's own `tools/call` ceiling — Claude Code defaults to ~28 hours (so the full clamp is usable); Codex CLI 0.169 defaults to 300s per `[mcp_servers.<id>].tool_timeout_sec` (so raise that in `~/.codex/config.toml` before using long waits from Codex); Claude Desktop / Cursor / Cline / Continue vary and may cap low.
-
-`list_runs` params: `repo_root`, optional `limit`.
-
-For clients with a short `tools/call` ceiling, prefer `start_run` + `get_run`/`list_runs` for long `review`, `research`, `build`, `validate`, or `reverse_engineer` work. Where the ceiling is raised (Claude Code defaults to ~28h, Codex CLI with `tool_timeout_sec` overridden), `start_run` + `wait_run` is usually fewer round-trips than polling.
-
-Codex CLI 0.169's [300-second default](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/codex-mcp/src/rmcp_client.rs#L122) is shorter than Dobby's 540-second default `wait_run`. Raise the server's `tool_timeout_sec` before using default or longer waits, or pass a `wait_run` timeout below the client limit.
-
-## Defaults
-
-Default model is `gpt-6.1-sol` for all tools and review subagents. Any explicit `timeout_seconds` must be at least 300s.
-
-Pass `model` to pick a different one. The tool schema advertises these known IDs, but the field is a free string, so any other ID Codex accepts is passed through unchanged:
-
-| `model` | Notes |
+| Variable | Effect |
 | --- | --- |
-| `gpt-6.1-sol` | Default. Latest workhorse model for coding and everyday work. |
-| `gpt-6-astra` | Frontier intelligence for the most demanding work. |
-| `gpt-6.1-terra` | GPT-6.1 Terra Codex model. |
-| `gpt-6-sol` | Previous-generation workhorse model. |
-| `gpt-6-luna` | Fast and affordable model for easier tasks. Does not support `ultra`. |
+| `CODEX_BINARY`, `AGY_BINARY` | Worker CLI to run. Otherwise the one on `PATH`, then `/opt/homebrew/bin/codex` or `~/.local/bin/agy`. |
+| `CODEX_HOME` | The Codex home runs are seeded from (default `~/.codex`). |
+| `CLAUDE_CONFIG_DIR` | Where helper files a Codex config references are mirrored from (default `~/.claude`). |
+| `CODEX_API_KEY` | Codex credentials without an `auth.json`. |
+| `XDG_CACHE_HOME` | Linux: the private runtime base is `$XDG_CACHE_HOME/dobby` (default `~/.cache/dobby`). |
+| `RUST_LOG` | Codex log filter. When unset, Dobby uses codex exec's default plus an SSE trace target. |
+| `DOBBY_ACTIVE` | Set to `1` in every worker. Dobby refuses to run where it is set, so it never calls itself. |
+| `DOBBY_RUN_ID` | Set in every worker to its task id. |
 
-`reasoning_effort` accepts `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`.
+## Calling the tools
 
-| Tool | Timeout | Reasoning | Sandbox |
-| --- | --- | --- | --- |
-| `plan` | 600s | medium | read-only |
-| `research` | 1200s | medium | read-only |
-| `brainstorm` | 600s | medium | read-only |
-| `review` | 600s direct, 1200s multi-agent | medium | read-only |
-| `validate` | 600s | medium | `-s workspace-write` |
-| `build` | 1200s | high | `-s workspace-write` |
-| `reverse_engineer` | 1800s | high | `-s workspace-write` |
+Every tool except `list_models` requires `repo_root`, the absolute path of the target git worktree's top level. A directory inside the worktree is rejected: git reports changes from the top level, so a subdirectory root would miss them. Dobby never infers it from MCP metadata or its own working directory, which is often Dobby's own checkout. `list_models` accepts `repo_root` and ignores it.
 
-These defaults start GPT-6.1 Sol at medium for most technical work, following [OpenAI's model selection guidance](https://developers.openai.com/api/docs/guides/model-selection). Build and reverse engineering use high for code-writing and deeper analysis. Pass `reasoning_effort` to override a default for a specific task: lower it (`low`) for easy, well-scoped work such as a quick lookup or a simple `research` question, and raise it for hard or high-stakes ones.
+Worker tools and `start_run` take:
 
-`build` and `reverse_engineer` switch to `danger-full-access` when `danger=true`.
+| Param | |
+| --- | --- |
+| `prompt` | Required. One task with a concrete outcome. |
+| `provider`, `model` | Required. See [Choosing a worker](#choosing-a-worker). |
+| `reasoning_effort` | Optional, default `medium`. |
+| `files` | Files to start from; the worker widens scope only when they are not enough. |
+| `important_context` | High-priority background, delivered verbatim. |
+| `timeout_seconds` | Run budget. See [Defaults](#defaults). |
+| `extra_roots` | Extra directories, absolute or inside the repository: readable by read-only tools, writable by mutating ones. |
+| `agents` | `review` only. See [Review](#review). |
+| `danger` | `build` and `reverse_engineer` with `provider="codex"` only. |
 
-`start_run`, `get_run`, and `list_runs` are control-plane tools and return immediately. `start_run` uses the selected target tool's timeout budget. `wait_run` is also a control-plane tool, but it intentionally blocks up to its own `timeout_seconds` (capped at 100_000s / ~27.8h, matching Claude Code's `MCP_TOOL_TIMEOUT` default) waiting for a background run to finish.
+An unknown argument name is rejected, so a misspelled `files` cannot silently turn into a whole-repository run. Input errors keep their detail as MCP tool errors.
 
-## Behavior
+### Choosing a worker
 
-- Child Codex runs inherit the parent's environment, but Dobby seeds a private per-run `CODEX_HOME` under the system temp directory (`.../codex-dobby/<task-id>/codex-home`) instead of pointing children at the user's global Codex home directly.
-- `research` prefers codebase evidence and uses fetchaller MCP tools when available. If fetchaller is not installed or not configured for the run, the worker is told not to call it and to continue without web MCP support.
-- `validate` runs in the `workspace-write` sandbox with `approval_policy="never"` because validation often needs temp or cache writes; the worker prompt still forbids source edits and commits.
-- `review` uses a direct single-lens path for one agent, or explicitly enables Codex multi-agent v2 for multiple. The v2 parent spawns one deterministic task per selected custom reviewer with the exact custom role, a canonical assignment bound to the requested repo/task/files/context, and `fork_turns="none"`, then collects parent-observed completion results. Codex 0.147 intentionally persists the `message` tool argument as opaque provider ciphertext, so Dobby requires every other spawn field to remain exact, provisionally accepts a single opaque message value matching the expected ciphertext shape, and binds it to a SHA-256 assignment identity attested by the independently correlated child terminal result. Before accepting the execution manifest, Dobby also cross-checks root v2 mode, canonical child task/thread/role, verified child identity and no child collaboration calls, one strict read-only terminal JSON result, and an identical completed payload observed by the parent through v2 agent state. Global evidence failures quarantine all findings. The wrapper strips the internal attestation and reconstructs returned findings, next steps, warnings, and per-agent summaries from verified child results instead of trusting parent-authored synthesis. Review runs disable every inherited MCP server, and Dobby caps v2 session slots and rejects any reviewer collaboration call. Codex 0.164 keeps children in v2 mode and may omit started events, so Dobby correlates each spawn output with the child session path. Single-agent review defaults to `gpt-6.1-sol` at `medium` reasoning. Multi-agent review uses the resolved model with a `low`-reasoning orchestration parent and `medium` reviewer children by default; an explicit reasoning override applies to reviewers while the parent stays `low`.
-- `reverse_engineer` includes a Ghidra MCP workflow only when Ghidra is installed and configured for the run. When Dobby can discover Ghidra from the active Codex configs (`CODEX_HOME/config.toml` and repo-local `.codex/config.toml`), it adds the configured Ghidra MCP helper repo as a writable helper root. When a live Ghidra UDS socket runtime directory is discoverable, Dobby also mounts that runtime path so child reverse-engineering workers can reach the already-running Ghidra instance. In that live-UDS case, Dobby enables workspace-write network access and passes the discovered socket roots through `network.allow_unix_sockets` for the child Codex run. If Ghidra is not installed or not configured, the worker is told not to call `mcp__ghidra__*`.
-- `reverse_engineer` responses include `reverse_engineer_details.ghidra`, which reports whether Ghidra was configured, whether the run used direct MCP calls or the mounted helper fallback, and which Ghidra calls were observed.
-- `start_run` launches the selected Dobby tool in the server process and returns a `task_id` immediately. `get_run` first checks any still-live in-memory run, then falls back to the run artifacts on disk.
-- `wait_run` awaits the same live in-memory task via `asyncio.wait_for` with `asyncio.shield`, so if the caller is cancelled (client disconnect, outer MCP timeout) the underlying background run keeps going and can still be recovered with `get_run`/`wait_run`. If the task isn't in the live registry — e.g. the server restarted — `wait_run` falls through to the on-disk artifact lookup without polling.
-- Multi-task `wait_run` (`task_ids=[...]` or no ids → all-live) uses `asyncio.wait(..., return_when=FIRST_COMPLETED)` over shielded futures and returns the first run to finish. The response's `pending_task_ids` lists the still-outstanding ids; callers should re-call `wait_run(task_ids=pending_task_ids)` until it's empty. On timeout the primary entry is the first id in the input list; `pending_task_ids` holds every id still waiting.
-- Result artifacts are replaced atomically, so `get_run` sees either the startup placeholder or the final persisted response instead of a partially written `result.json`.
-- Synchronous worker tool calls (`review`, `research`, etc.) can still hit the caller's outer `tools/call` ceiling. Prefer `start_run` + `wait_run` / `get_run` when that's a concern.
-- If an orchestrated review parent times out after one or more children delivered valid results, Dobby reconstructs a partial manifest and salvages those findings from the private Codex session rollouts. Undelivered, malformed, or blocked child output is not counted as usable coverage.
+`provider` and `model` are required and have no default. `provider` is `codex` or `gemini`. `reasoning_effort` is optional and defaults to `medium` for every tool; it must be a level the model supports.
 
-## Filesystem and Safety
+Dobby carries no model list. Options are read live, cached for 10 minutes, and returned by `list_models`:
 
-- Read-only tools run in Codex `read-only`. Dobby still mounts the per-run artifact directory plus any in-repo `extra_roots`; `extra_roots` outside the repo are exposed as additional read-only roots, not writable roots.
-- Mutating tools run in workspace-write and mount `extra_roots` writable via `--add-dir`.
-- Mutating tools also ensure `.codex-dobby/` is present in `.gitignore`. Unsafe `.gitignore` targets, such as symlinks or multiply-linked files, fail closed.
-- External worktree mutations during a read-only run (you editing files in another terminal, another process touching the repo) are surfaced as a warning, not an error. Codex's OS-level read-only sandbox blocks codex itself from writing, so detected changes are by definition external. The run still escalates to `stop_reason: sandbox_violation` only when the worker self-reports having modified files that the wrapper also observed.
-- Child Codex runs no longer need write access to the parent `~/.codex/sessions`. Dobby seeds the child home from `CODEX_HOME/auth.json` and `CODEX_HOME/config.toml` when those files exist, mirrors referenced helper files from `CODEX_HOME` and `CLAUDE_CONFIG_DIR` into a current-user-owned `0700` private runtime, then points the child at that temp home. Existing task directories are rejected. Orchestrated review forces `history.persistence="save-all"` only in this isolated runtime because rollout evidence is required. Dobby deletes the runtime in finalization; if deletion fails, the persisted response is changed to `status: "error"`, names the retained sensitive path, and uses `completeness: "blocked"`. The server process therefore needs read access to the parent Codex and Claude config files plus read/write access to the temp runtime directory.
-- `CODEX_DOBBY_ACTIVE=1` is set on child runs and Dobby refuses to run if already set. Every inherited MCP server is disabled for review, preventing recursive calls through renamed or wrapped Dobby entries. Other tool roles retain useful MCPs but disable recognizable Dobby entries.
-- Commits are forbidden. A mutating worker that creates or moves a commit returns `status: "error"`.
-- Artifact access fails closed on invalid `task_id` values and symlinked artifact roots or paths. Wrapper writes also fail closed on unsafe `.gitignore` targets.
+| | `codex` | `gemini` |
+| --- | --- | --- |
+| Source | `codex debug models` | `agy models` |
+| `model` | catalog slug | family, such as `gemini-4-neon` (the effort suffix is `reasoning_effort`) |
+| Not offered | hidden entries | non-Gemini models and orchestrators |
+| Suggested | the model in your Codex config, else the catalog's first | the model in your `agy` settings, else the first listed |
 
-## Artifacts
+A missing or invalid choice fails before any worker starts, and the error lists the valid options. The server instructions list the options as of startup; a catalog not loaded within 10 seconds is named as still loading.
 
-Each run writes to `<target-root>/.codex-dobby/runs/<task-id>/`: `request.json`, `prompt.txt`, `stdout.log`, `stderr.log`, `last_message.txt`, `result.json`, `output-schema.json`, `events.jsonl`. Multi-agent `review` logs are also JSONL inside `stdout.log`. `events.jsonl` is the durable record of streaming progress events for the run (one ACP-shaped event per line; see [Streaming progress](#streaming-progress) below). Treat `.codex-dobby/` as unredacted local logs.
+### Defaults
 
-Worker-facing tools (`plan`, `research`, `brainstorm`, `build`, `validate`, `review`, `reverse_engineer`) return `task_id`, `tool`, `status`, `summary`, `completeness`, `important_facts`, `next_steps`, `files_changed` (this run only), `file_diffs` (mutating tools only — see [File diffs](#file-diffs)), `artifact_paths`, `sandbox_violations`, `repo_root`, `exit_code`, `duration_ms`, `warnings`, `raw_output_available`, `model`, `reasoning_effort`, `result_state`, and `stop_reason` (see [Stop reasons](#stop-reasons)). `review` responses also include `review_details`: the raw requested and normalized effective reviewers, the orchestration protocol, evidence source, per-task manifest, integrity flag, coverage flag, and completed/partial/blocked/failed counts. For multi-agent review, `manifest_validated: true` proves that the manifest matches independently correlated Codex rollouts; it does **not** mean every reviewer finished. `coverage_complete: true` is the separate all-lenses-completed signal. Scope is not delivered through the orchestrating parent. Dobby writes a per-run copy of each reviewer's agent definition into the child's private runtime with that lens's canonical assignment inlined, and names it in the child's own configuration, so the parent chooses which reviewer starts but not what it reviews. A child that receives a task payload carrying a different canonical assignment is required to review the assignment Dobby gave it and report the discrepancy in `warnings`. The digest each child attests is a consistency check on top of that, not the only binding — on its own it would prove a child **saw** the assignment identity rather than **received** the assignment, since the parent knows the digest too. Together with the rollout correlation this rules out substituted reviewer roles, inherited parent context, nested delegation, undeclared sessions, and fabricated child results. Scope substitution is bound rather than made impossible: the child holds the authoritative assignment, but enforcement is an instruction the reviewer model follows, so a child persuaded by a crafted task payload while still echoing the expected digest would pass every mechanical check. Direct reviews use `coverage_complete: null`. Any lens that delivers no usable result (failed or blocked) also adds a `next_steps` entry naming it and how to re-run it alone with `review` and `agents=["<lens>"]`, which takes the direct path with no child orchestration. When one lens fails an integrity check the run reports `status: error` and `completeness: blocked`, but `important_facts` may still carry findings from the lenses that passed — that content was independently verified from their own delivered payloads, and the failing lens contributes nothing, not even its summary. A successful verified fan-out reports `execution_evidence: "codex_session_rollouts"`. The public JSONL CLI stream still omits those v2 events, so Dobby reads the private rollout files before deleting the temporary runtime. `reverse_engineer` responses also include `reverse_engineer_details.ghidra`, with `mode`, `summary`, and the observed `mcp_calls` and `helper_calls`.
+Any explicit `timeout_seconds` must be at least 300s.
 
-## Streaming progress
+| Tool | Timeout | Sandbox |
+| --- | --- | --- |
+| `plan` | 600s | read-only |
+| `research` | 1200s | read-only |
+| `brainstorm` | 600s | read-only |
+| `review` | 600s direct, 1200s multi-agent | read-only |
+| `validate` | 600s | workspace-write |
+| `build` | 1200s | workspace-write |
+| `reverse_engineer` | 1800s | workspace-write |
 
-Every run writes ACP-shaped events to `<run-dir>/events.jsonl`, regardless of whether anyone is listening. When the MCP caller passes a `progressToken` in the `tools/call` `_meta`, Dobby also forwards each event live as an MCP `notifications/progress`. The numeric `progress` field is an event counter, `message` is a short human-readable label (the tool title or event type), and the structured event lives in `_meta.acpEvent` for clients that want it. Clients that don't pass a token receive nothing — runs continue normally.
+`danger=true` runs `build` or `reverse_engineer` with Codex's `danger-full-access`, without a sandbox. Every other tool, including `start_run` with another tool, rejects it, and `provider="gemini"` rejects it everywhere.
 
-Event vocabulary borrows ACP's `session/update` payload shapes: `agent_message_chunk` for streamed model text, `tool_call` / `tool_call_update` for tool invocations (with `kind` ∈ `read|edit|delete|move|search|execute|think|fetch|other`), and `plan` for worker outlines. The codex `--json` event types we map (and ignore) are documented in `src/codex_dobby_mcp/events.py`.
+### Review
 
-For background runs (`start_run` + `wait_run`), live events are forwarded only to whichever `wait_run` caller is currently subscribed. The full history stays available in `events.jsonl` regardless.
+`review` agents: `generalist` (default), `security`, `performance`, `architecture`, `correctness`, `ux`, `regression`. Zero or one effective agent runs directly. Pass two or more for fan-out to one subagent per lens, normally with `timeout_seconds=1200`. Fan-out runs a parent plus one child per lens, so pick only lenses that help. A lens that delivers nothing usable adds a `next_steps` entry saying how to re-run it alone, which takes the direct path. `agents` on any other tool is rejected.
 
-## Stop reasons
+### Background runs
 
-Each `ToolResponse` carries a `stop_reason` that classifies why the run ended. The first five values mirror ACP's `StopReason` enum verbatim:
+`start_run` takes a worker tool's params plus required `tool`, starts it in the server process, and returns an `AsyncRunHandle` (`task_id`, `tool`, `state`, `summary`, `repo_root`, `artifact_paths`, `provider`, `model`, `reasoning_effort`). An omitted `timeout_seconds` is that tool's default, except that multi-agent review automatically uses 1200 seconds. Independent `start_run` calls may run in parallel, but wait for each one's response before looking up its `task_id`.
 
-- `end_turn` — model finished naturally (the typical success case)
-- `max_tokens` — *reserved*; defined for a future ACP bridge but not currently emitted (codex surfaces no token-budget signal the runner maps)
-- `max_turn_requests` — *reserved*; defined but not currently emitted
-- `refusal` — worker explicitly refused the task (worker output set `refused: true`)
-- `cancelled` — Dobby was cancelled or killed before completion
+`wait_run(repo_root, task_id | task_ids, timeout_seconds)` blocks until a background run finishes: pass `task_id` for one run, `task_ids` for whichever of several finishes first, or neither for every run live for the repository when called. Passing both, or an empty `task_ids`, is rejected. It returns the `get_run` shape plus `pending_task_ids`, the runs still unfinished; re-call `wait_run(task_ids=pending_task_ids)` until that is empty. On timeout `state` is `running`. Runs are shielded from the waiter, so a cancelled or timed-out wait loses nothing, and a run not live in this server, for example after a restart, is answered from its artifacts at once.
 
-Plus four Dobby-specific extensions for failure modes ACP doesn't model:
+`timeout_seconds` is default 540s / 9 min, clamped to `[1, 100_000]`. Keep it below your client's own `tools/call` timeout. Claude Code's `MCP_TOOL_TIMEOUT` defaults to 100,000,000 ms, about 28 hours, which is why the wait is capped at 100_000s. Codex CLI's default is [300 seconds](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/codex-mcp/src/rmcp_client.rs#L125), below Dobby's default wait, so raise it first (`tool_timeout_sec = 100000` under `[mcp_servers.dobby]` in `~/.codex/config.toml`) or pass a shorter wait. Other clients vary. A client that gives up on a call never stops the run.
 
-- `timeout` — run hit `timeout_seconds`
-- `stall` — codex went idle for too long and Dobby killed it
-- `sandbox_violation` — read-only tool tried to write, mutating tool tried to commit
-- `error` — codex exited non-zero or returned malformed output
+`get_run(repo_root, task_id)` returns a `RunLookupResponse` without blocking: `state`, `summary`, `provider`, `tool`, `status`, `result_state`, `stop_reason`, `artifact_paths`, `warnings`, and the final `result` once finished. `list_runs(repo_root, limit=10)` lists the newest runs in `.dobby/runs/` with the same summary fields.
 
-Legacy run artifacts written before this field existed are still readable; `stop_reason` is optional on `RunLookupResponse`.
+`cancel_run(repo_root, task_id)` stops a background run this server started: it kills the worker's process group, writes a final `stop_reason: cancelled` result, removes the run's private runtime, and returns the `get_run` shape, waiting at most about 5 seconds for the run to unwind. An unknown or finished run is left alone, with a warning.
 
-## File diffs
+Run states:
 
-Mutating tools (`build`, `validate`, `reverse_engineer`) populate a `file_diffs: list[FileDiff]` field with one entry per changed file:
+- `running`: the run is live in this server.
+- `finished`: a final result is available.
+- `unknown`: the run directory exists without a readable final result. With `result_state: placeholder`, the server that ran it died without cleaning up; the next server start marks it final.
+- `not_found`: no such run, or an invalid `task_id`.
+
+A synchronous worker call can still hit the client's `tools/call` ceiling, so prefer `start_run` with `wait_run` or `get_run` for long work. Live tracking is in-process: a server restart loses running work, but finished results stay readable from `.dobby/runs/`.
+
+## Results
+
+Worker tools return a `ToolResponse`: `task_id`, `tool`, `status` (`success` or `error`), `summary`, `completeness` (`full`, `partial` or `blocked`), `important_facts`, `next_steps`, `files_changed` (this run only), `file_diffs`, `artifact_paths`, `sandbox_violations`, `repo_root`, `exit_code`, `duration_ms`, `warnings`, `raw_output_available`, `provider`, `model`, `reasoning_effort`, `result_state`, `stop_reason`, plus `review_details` for `review` and `reverse_engineer_details` for `reverse_engineer`. `sandbox_violations` lists sandbox and permission problems the run hit, such as a declined command, whatever its stop reason.
+
+A run Dobby stops on a timeout or stall before the worker answers still returns what its progress events show: the tail of the worker's narration and its last completed tool calls in `important_facts`, marked as reconstructed in `warnings`.
+
+### Stop reasons
+
+The first three are ACP's `StopReason` values; the rest are Dobby's.
+
+- `end_turn`: the worker delivered a result and nothing failed.
+- `refusal`: the worker set `refused: true`; `completeness` is `blocked`.
+- `cancelled`: Dobby stopped the run, and the summary says why: the MCP request was cancelled or the client disconnected, `cancel_run`, the server stopped (`Dobby server stopped (SIGTERM)`, or `(stdin closed)`), or a later server start found the run orphaned. Also used when `agy` itself ends with `CANCELED` or `INTERRUPTED`, and by the placeholder result written at start.
+- `timeout`: the run used up `timeout_seconds`, which also bounds the CLI check and the pre-run repository snapshot.
+- `stall`: Codex only. No stdout or stderr for 180 s (effort `minimal`, `low` or `medium`) or 300 s (any other effort), so Dobby killed the worker.
+- `sandbox_violation`: a mutating run moved or removed `HEAD` (a commit, reset or deleted branch), a read-only run reported changing files that Dobby also saw change, or `agy` ended its turn with no answer after denying a permission. Always paired with a `sandbox_violations` entry.
+- `error`: anything else that failed: a preflight check (platform, private runtime, Codex keyring credentials, a missing or too-old CLI), a non-zero exit, missing or invalid structured output, failed review evidence, a post-run check that ran out of time, or a private runtime that could not be deleted.
+
+`stop_reason` does not decide `status` alone: a review that timed out with usable findings, or a multi-agent review whose parent failed after reviewers delivered verified findings, returns `status: success` and `completeness: partial` beside a `timeout` or `error` stop reason.
+
+### Review details
+
+`review_details` reports the requested and effective lenses, `orchestration_protocol` (`multi_agent_v2`, `agy_subagents`, or null for a direct review), `execution_evidence` (`direct_parent`, `codex_session_rollouts` or `agy_transcripts`), the per-lens `execution_manifest`, `manifest_validated`, `coverage_complete`, and completed, partial, blocked and failed lens counts.
+
+For a multi-agent review Dobby builds the manifest itself from session records it verifies after the run; the parent reports none. The parent only starts reviewers, and the findings, next steps, warnings and per-lens summaries are rebuilt from each child's own verified result, never from the parent's synthesis.
+
+- `manifest_validated: true` means no lens's evidence failed an integrity check. It does not mean every reviewer finished; `coverage_complete: true` does. A direct review has `coverage_complete: null`.
+- A lens that never delivered, or whose result failed its assignment attestation, is lost coverage: it is `failed`, and the other lenses' verified findings still return as a partial success.
+- A lens whose evidence contradicts what Dobby asked for (started twice, the wrong role or arguments, a collaborating child, a parent message or follow-up task sent to it after its spawn, file changes) fails integrity: it contributes no text at all, its summary is a neutral placeholder, and the run reports `manifest_validated: false` with `status: error`, though `important_facts` may still hold the other lenses' verified findings.
+- Evidence that cannot be trusted as a whole (an unexpected or nested session, an unselected subagent, a parent message to no selected lens or to all of them at once, unreadable records) discards every finding.
+- A `blocked` child is not usable coverage.
+
+Each reviewer gets its scope from Dobby, not the parent: Dobby writes a per-run agent definition with that lens's canonical assignment inlined into the private runtime. A child whose task message carries a different assignment must review the one Dobby gave it and report the conflict in `warnings`. Each child also attests the assignment's SHA-256 at the start of its summary. The digest is only a consistency check: the parent knows it too, so on its own it would prove a child saw the assignment's identity, not that it reviewed that scope. Scope substitution is bound rather than made impossible: enforcement is an instruction the reviewer model follows, so a child persuaded by a crafted task payload while still echoing the expected digest would pass every mechanical check.
+
+### Reverse-engineering details
+
+`reverse_engineer_details.ghidra` reports whether Ghidra was configured, a `mode` (`not_configured`, `prelaunch_failure`, `no_activity`, `startup_only`, `direct_mcp` or `helper_fallback`), a summary, and the observed `mcp_calls` and `helper_calls`, read from the run's progress events.
+
+### File diffs
+
+Mutating tools return one `file_diffs` entry per changed file inside the repository:
 
 ```jsonc
 {
   "path": "/abs/repo/src/foo.py",
   "oldText": "...",      // null for new files
   "newText": "...",      // null for deleted files
-  "truncated": false     // true for files Dobby couldn't represent as text
+  "truncated": false     // true for files over 2 MB or binary; both texts are then null
 }
 ```
 
-Field names use ACP's camelCase shape (`oldText`/`newText`) on the wire, in `result.json`, and in `events.jsonl`. The Pydantic model uses Pythonic snake_case fields internally with camelCase aliases, and every serialization path passes `by_alias=True` so on-disk and on-the-wire shapes match. Worker JSON also uses camelCase (the `oldText`/`newText` schema is enforced).
+Names follow ACP's camelCase `diff` shape on the wire, in `result.json` and in `events.jsonl`. Diffs come from before-and-after snapshots, with one 60-second budget for every `git show` in a run; files past it get no diff and are named in `warnings`. A worker may also supply `file_diffs` for changes the snapshot cannot reconstruct. Read-only tools always return `file_diffs: []`.
 
-Files larger than 2 MB or that look binary are reported with `truncated: true` and both texts left as `null`. Files outside the repo root are not diffed. The wrapper detects diffs from snapshot deltas; workers may also attach `file_diffs` in their structured output, which Dobby uses to fill in gaps the wrapper couldn't capture (e.g. a stashed snippet of a very large file).
+## Streaming progress
 
-Read-only tools always have `file_diffs: []`.
+Every run writes ACP-shaped events to `events.jsonl`. When the `tools/call` request carries a `progressToken`, Dobby also sends each event as an MCP `notifications/progress`: `progress` counts events, `message` is a short label, and the event itself is in `_meta.acpEvent`. Events use ACP `session/update` shapes: `agent_message_chunk`, `tool_call` and `tool_call_update` (with `kind` one of `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`, and `rawInput` where known), and `plan`.
 
-## Async control tool return shapes
+Live delivery never slows the worker and is best-effort: a client more than 1024 events behind misses the newest notifications, and one that stops responding is abandoned once the run's timeout is spent. `events.jsonl` always records every event. A line that is not JSON or nests too deeply is skipped, as is a line still unfinished after 1 MiB, up to its newline; `stdout.log` keeps every byte.
 
-- `start_run` returns an `AsyncRunHandle` with `task_id`, `tool`, `state`, `summary`, `repo_root`, `artifact_paths`, `model`, and `reasoning_effort`
-- `get_run` returns a `RunLookupResponse` with `task_id`, `state`, `summary`, `repo_root`, optional `tool`, optional `status`, optional `result_state`, optional `stop_reason`, optional final `result`, artifact metadata, and warnings
-- `wait_run` returns the same `RunLookupResponse` shape as `get_run` plus an optional `pending_task_ids` list (populated whenever the caller passed `task_ids` or used the all-live mode). On timeout `state` is `running` and `result` is unset, on completion `state` is `finished` with the final `result` populated
-- `list_runs` returns the resolved `repo_root` plus recent run summaries for that repo
+For a background run, events go only to a `wait_run` caller currently waiting on it, tagged with `_meta.taskId` and `_meta.perTaskCount`. Earlier events are not replayed; read `events.jsonl`.
 
-## Async Runs
+## Files on disk
 
-If your MCP client gives up on long blocking tool calls before Dobby finishes, use the async path:
+Each run writes `<repo_root>/.dobby/runs/<task-id>/`: `request.json`, `prompt.txt`, `stdout.log`, `stderr.log`, `last_message.txt`, `result.json`, `output-schema.json` and `events.jsonl`. `result.json` is replaced atomically: it holds a placeholder from the start until the final result. Treat `.dobby/` as unredacted local logs. Mutating tools add `.dobby/` to `.gitignore`, and refuse a `.gitignore` that is a symlink, has several hard links, is not a regular file or is larger than 4 MiB; they never read it past that size. Invalid task ids and symlinked artifact paths fail closed.
 
-```json
-{
-  "tool": "start_run",
-  "arguments": {
-    "tool": "review",
-    "prompt": "Review the current uncommitted state",
-    "repo_root": "/ABSOLUTE/PATH/TO/TARGET-REPO",
-    "files": ["src/foo.ts", "ui/main.ts"]
-  }
-}
+A mutating worker can write its run directory, so Dobby treats every artifact it reads back as untrusted. It reads one only as a regular file: never through a symlink, never a FIFO or a device, and never past a size cap far above what real runs write (`stdout.log`, `stderr.log` and `events.jsonl` 256 MiB, of which only the end is read past the cap; `result.json` 256 MiB; `last_message.txt` and `request.json` 16 MiB). Anything else reads as unreadable, with a warning naming the file. Dobby creates each log fresh and replaces every other artifact by renaming a new file over it, so it never opens what a worker left at that path. If the run directory itself was replaced, for example by a symlink, Dobby neither reads the run's logs and result from the replacement nor writes anything into it, and the run fails with `status: error` saying so. A Gemini mutating run cannot write `.dobby/` at all; a Codex one can still edit other runs' artifacts, including the `result.json` that `get_run` returns.
+
+Each run also gets a private runtime outside the repository and outside system temp, mode `0700`:
+
+```text
+~/Library/Caches/dobby/<task-id>/     Linux: ${XDG_CACHE_HOME:-~/.cache}/dobby/<task-id>/
+  .lock           locked by the run for its whole life
+  owner.json      task id, run directory, server pid, worker pid and process group, start time
+  scratch/        the worker's TMPDIR and per-run caches, writable
+  codex-home/     Codex: copied auth.json, rewritten config.toml, sessions, per-run review agents
+  claude-config/  Codex: helper files the Codex config references
+  home/           Gemini: private HOME with a link to your keychain folder
+  workspace/      Gemini: agy's empty working directory
+  settings.json   Gemini: the run's permission rules
 ```
 
-This returns quickly with a `task_id`. Then poll or recover the result:
+A runtime is always created fresh, never adopted, and removed when the run ends, without following the keychain link. If it cannot be removed, the run fails with `status: error` naming the path, because it holds copied credentials; a scratch tree that cannot be removed is only a warning. The base must be owned by you and not be a symlink.
 
-```json
-{
-  "tool": "get_run",
-  "arguments": {
-    "task_id": "<task-id>",
-    "repo_root": "/ABSOLUTE/PATH/TO/TARGET-REPO"
-  }
-}
-```
+## Stopping and recovery
 
-If you lost the id because a previous blocking call timed out, `list_runs` reads `.codex-dobby/runs/` and shows recent task ids and summaries.
+Every stop Dobby controls leaves a final `stop_reason: cancelled` result saying why: an MCP cancellation or client disconnect, `cancel_run`, or the server stopping.
 
-If you'd rather block than poll, call `wait_run`:
+SIGTERM, SIGINT, SIGHUP and stdin EOF stop the server cleanly. It kills every worker's process group, gives runs about 1.5 seconds to unwind, writes the results they did not, removes their private runtimes, and exits; a watchdog finishes the job after about 3 seconds if that stalls. A placeholder `result.json` therefore means a server died without cleaning up, for example on SIGKILL.
 
-```json
-{
-  "tool": "wait_run",
-  "arguments": {
-    "task_id": "<task-id>",
-    "repo_root": "/ABSOLUTE/PATH/TO/TARGET-REPO"
-  }
-}
-```
+On startup Dobby sweeps the runtime base in the background. A runtime whose lock is free belongs to a dead server: its worker group is killed only when a live member's command line names that run's runtime or run directory, the runtime is removed, and a placeholder result becomes a final `cancelled` result saying it was interrupted, but only in a directory shaped like the run's own `<repo>/.dobby/runs/<task-id>`, whatever `owner.json` claims. Runtimes locked by a live server are skipped. One without a lock file is never deleted, only reported once it is more than two minutes old. One with a lock but no `owner.json` may be a claim still in progress, so it is skipped without touching its lock until it is two minutes old, then removed as an orphan.
 
-To be woken by whichever of several runs finishes first, pass `task_ids` instead:
+## Safety
 
-```json
-{
-  "tool": "wait_run",
-  "arguments": {
-    "task_ids": ["<task-id-1>", "<task-id-2>", "<task-id-3>"],
-    "repo_root": "/ABSOLUTE/PATH/TO/TARGET-REPO"
-  }
-}
-```
+These apply to both providers.
 
-Omit both `task_id` and `task_ids` to wait on every currently-live run for the repo. On completion / timeout semantics, see the `wait_run` params in [Requests](#requests) — the short version: the response's `pending_task_ids` tells you what to re-call `wait_run` with.
+- **No recursion.** Workers get `DOBBY_ACTIVE=1`, and Dobby refuses to run inside one.
+- **MCP allowlist.** MCP servers run outside the worker's sandbox, so each role keeps only the servers it uses: `fetchaller` for `plan`, `research`, `brainstorm` and `build`; `fetchaller` and `ghidra` for `reverse_engineer`; none for `validate` and `review`. Every other configured server is turned off, and so is anything recognisable as Dobby, even under an allowed name.
+- **No commits.** Commits are forbidden. A mutating run that moves or removes `HEAD` returns `status: error` with `stop_reason: sandbox_violation`.
+- **Read-only attribution.** A read-only worker's sandbox blocks its writes, so a change Dobby observes during the run is someone else's, such as you editing in another terminal: it is a warning. It is a sandbox violation only when the worker also reports changing that file.
+- **Process groups.** Every worker runs in its own session. Stopping one sends SIGTERM to its process group, so a git child can release `index.lock`, then SIGKILL after a grace period; a group Dobby has killed, or whose worker it has reaped, is never signalled again. After the worker exits, a descendant still holding its output pipes gets a brief grace before the group is killed, so the run reports the real exit code instead of waiting out its timeout. A descendant that left the group (for example with `setsid`) is abandoned after a short drain, with a warning.
+- **Dobby's own git.** Snapshots, `HEAD` lookups and diffs run `git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null`, and `git show` runs with `--no-textconv`, so configuration a worker planted cannot run code outside the sandbox, and an interrupted snapshot never leaves `index.lock` behind. `git status` reads no `.gitattributes` from the worktree (git 2.40 or newer), so a worker cannot make it run a clean filter, and it never runs git inside a submodule, whose `.git` file a worker could redirect. An edit inside a submodule is reported as the submodule's path, found from file metadata, without a per-file diff. The snapshot helper is a separate Python process started in isolated mode outside the repository, so a module a worker wrote there (a `json.py`, say) is never imported.
+- **Log failures.** If a worker's output cannot be written to its log, for example on a full disk, Dobby keeps reading and mapping it so the worker is never blocked, and says so in `warnings`.
+- **Config files.** Dobby reads each config it parses (your Codex `config.toml`, the repository's `.codex/config.toml`, `agy`'s MCP config and settings) only as a regular file of at most 1 MiB, so a FIFO or a huge file there cannot freeze or exhaust the server. A symlink to one of your own configs is followed, as a dotfiles setup needs; a symlink at the repository's `.codex` or `.codex/config.toml` never is, because a worker could plant one.
+- **Snapshots.** Change detection hashes only regular files. A FIFO, socket or device in the repository is fingerprinted by its type and metadata without being opened, so a FIFO a worker left where a tracked file was cannot hang later snapshots.
 
-States reported by `get_run` and `wait_run`:
+## Codex workers
 
-- `running`: the server still has the run alive in memory
-- `finished`: a final `ToolResponse` is available and `result_state` is `final`
-- `unknown`: the run directory exists but no readable final result is available; if `result_state` is `placeholder`, only the startup placeholder artifact was written
-- `not_found`: there is no matching run directory, or the supplied `task_id` is invalid
+- **Private home.** Each run gets its own `CODEX_HOME` (`<runtime>/codex-home`), seeded from your `auth.json` and `config.toml` with paths rewritten, plus helper files the config references under `CODEX_HOME` or `CLAUDE_CONFIG_DIR`; the home itself and its `sessions/` are never copied. Saved project trust carries over. The server needs read access to those files. Codex runs in the repository with `approval_policy="never"`, `--json`, and the `apps` and `plugins` connectors off.
+- **Unreadable config.** If your `config.toml` or the repository's `.codex/config.toml` exists but Dobby cannot read it safely (a symlink in the repository, a FIFO, over 1 MiB) or parse it as UTF-8 TOML, the run fails before launch with `status: error` naming the file: Codex could start MCP servers from it that Dobby could not turn off. A repository whose `.codex` is a symlink to shared config therefore cannot run Codex workers until it is a real directory.
+- **Sandbox.** Read-only tools run in `read-only`, which reads anywhere and writes nowhere, so they get no `--add-dir`. Mutating tools run in `workspace-write` with each extra root and the scratch directory added by `--add-dir`. `validate` is workspace-write because validation writes caches and build output; its prompt forbids source edits.
+- **Environment.** The worker keeps your environment, since Codex needs its credentials and its `shell_environment_policy` filters them from shell commands. `TMPDIR`, `UV_CACHE_DIR` and `XDG_CACHE_HOME` point into scratch.
+- **Stalls.** Dobby sets `RUST_LOG` so Codex keeps writing its SSE trace to stderr during long reasoning, and kills a run that is silent past the [stall threshold](#stop-reasons).
+- **Progress.** Events are mapped from codex-cli 0.171's `exec --json` shapes in `src/dobby_subagent_mcp/backends/codex/events.py`. Sandbox denials are read from the same stream.
+- **Multi-agent review.** The parent runs at `low` effort with `multi_agent_v2` enabled and spawns one task per selected custom reviewer with the exact custom role, a canonical assignment bound to the requested repo, task, files and context, and `fork_turns="none"`. Reviewers run at `reasoning_effort`, and spawned threads are capped at the number of selected lenses. Codex persists the `message` tool argument as opaque provider ciphertext (a Fernet token in codex-cli 0.171), so Dobby requires every other spawn field to remain exact, provisionally accepts a single message value with the Fernet token structure, and binds it to a SHA-256 assignment identity attested by the independently correlated child terminal result. From the private session rollouts, which it forces Codex to keep and reads before deleting the runtime, Dobby verifies root v2 mode; each child's task, thread, role and v2 mode, correlated through its start record (an `item_completed` `SubAgentActivity` item, or the legacy `sub_agent_activity` event) and its spawn output; no child collaboration calls; no parent collaboration calls beyond spawning, listing, waiting for and interrupting reviewers, so a parent `send_message` or `followup_task` fails the lens it names (or the whole review, when it names no selected lens); one strict read-only terminal JSON result; and the identical completed payload the parent observed. `execution_evidence` is then `codex_session_rollouts`. If the parent times out after children delivered, their findings are salvaged from the rollouts.
+- **Ghidra.** `reverse_engineer` mounts as writable roots the helper repository your own Codex `ghidra` server config names in `$CODEX_HOME/config.toml` (its `helper_dir`, or the directory of `bridge_mcp_ghidra.py`) and any live Ghidra socket directory. The repository's `.codex/config.toml` never adds a writable root, trusted project or not. When a mounted root holds `bridge_mcp_ghidra.py`, the prompt offers it as a fallback for missing dynamic Ghidra tools. A live socket also turns on workspace-write network access, because connecting to a Unix socket is a network operation to Codex's sandbox and Codex has no narrower grant that works without its managed proxy.
 
-Important limitation: live background tracking is in-process. If the server restarts, running background work is lost. Completed results remain recoverable from `.codex-dobby/runs/`.
+## Gemini workers
+
+- **Private runtime.** Each run gets its own `HOME`, so `agy` sees only configuration Dobby wrote for the run. Your keychain folder is linked in so `agy` stays signed in. Only the role's allowed MCP servers are copied from `~/.gemini/config/mcp_config.json`, and each one that starts a process gets your real `HOME` in its `env` unless you set one, so it finds its own configuration.
+- **Sandbox.** `agy`'s terminal sandbox plus per-run permission rules; no auto-approval flag is ever passed. The repository is never `agy`'s working directory or an `--add-dir`, because `agy` starts MCP servers a workspace declares outside the sandbox even when the folder is untrusted, so repository instruction files are not loaded automatically and the prompt tells the worker to read them. Read-only tools cannot write the repository, and shell commands have no network.
+- **Temp and git.** Reads and writes in the system temp directories (the resolved `tempfile.gettempdir()`, `/private/tmp` and `/tmp`) are denied unless one holds a granted root. Mutating runs cannot write the git directory, common git directory or `.git` entry of the repository, or of any writable root that is a git worktree, nor `.dobby/` in the repository or any writable root, so they cannot touch run artifacts. Nor can they write `.codex/` or `.agents/` there, whether or not they exist yet: a later Codex run would load MCP servers from a planted `.codex/config.toml` and start them outside its sandbox.
+- **Environment.** Variables whose names look like credentials (containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `COOKIE`, starting `AWS_`, `AZURE_`, `GCP_` or `GOOGLE_APPLICATION_CREDENTIALS`, plus `SSH_AUTH_SOCK` and `GPG_AGENT_INFO`) are not passed to `agy`, and neither is `VIRTUAL_ENV`. `TMPDIR` and the uv, npm, Go, cargo and XDG caches are per run in scratch and start empty.
+- **Toolchains.** Builds may read your real uv Python installs, rustup toolchains and `~/.cargo/bin`, but never write a real cache. With no network, builds rely on an environment that is already synced (an installed `.venv`, `node_modules`, vendored crates). Only uv and git have been verified.
+- **Limits.** `agy`'s web search needs no permission, even in read-only runs. Ghidra on this backend is untested. `danger` is not supported.
+- **Denials.** `agy` can report success with an empty answer after denying a permission; Dobby returns that as `stop_reason: sandbox_violation`.
+- **No stall detection.** `agy` is silent while a tool runs, so a Gemini run is bounded by its `timeout_seconds` alone.
+- **Multi-lens review.** One `agy` subagent per lens, each defined in the private runtime with its assignment inlined and limited to reading files, running sandboxed commands and messaging the parent. Findings come only from each subagent's own transcript; there is no parent-observed copy to compare. `review_details` reports `orchestration_protocol: "agy_subagents"` and `execution_evidence: "agy_transcripts"`. The parent and the reviewers share one `reasoning_effort`, because `agy` takes one effort per session. Every `invoke_subagent` call and every announced subagent must name a selected lens, or every finding is discarded. A call may pass `Prompt`, `Role` and `TypeName`, plus a `Model` equal to the run's model (optionally with its effort suffix) or an empty `Workspace`; anything else, or starting a lens twice, fails that lens's integrity check. So does a parent `send_message` to a started lens's conversation; a parent message to any other recipient, including the `@children` broadcast, discards every finding. When Dobby stops a run at its timeout, a subagent directory whose identity never reached the stream is only a warning if its transcript shows no message and no forbidden tool, and there are no more such directories than lenses that never reported one.
 
 ## Development
 
 ```bash
+uv sync
 uv run pytest
-uv build --offline --no-build-isolation
-uv run mcp dev src/codex_dobby_mcp/server.py:app
-uv run python -m codex_dobby_mcp
+uvx ruff check src tests scripts
+uv run mcp dev src/dobby_subagent_mcp/server.py:app
+uv run python -m dobby_subagent_mcp
 ```
 
-The default suite includes a sanitized production-shape rollout corpus captured from a successful `codex-cli 0.147.0` multi-agent v2 run and synthetic coverage for the `0.164.0` child-session shape. The authenticated two-lens smoke test passed on `codex-cli 0.169.0` on 2026-11-14 with `manifest_validated: true` and `coverage_complete: true`. Before deploying against a new Codex CLI release, also run the authenticated opt-in smoke test:
+The default suite covers the `0.164.0`+ multi-agent v2 child-session shape with synthetic rollouts and a sanitized real codex-cli 0.171.0 review capture (`tests/fixtures/codex-0.171-v2-review`), and the `codex exec --json` event shapes with a fixture built from codex-cli 0.171's `exec_events.rs`. The live suites last passed against `codex-cli 0.171.0` (2026-12-03 and 2026-12-04) and `agy 1.5.23`.
+
+Tests marked `live` run against a real worker CLI and skip when it is missing. CI's `live-codex-flags` lane runs those not marked `live_auth` against the latest published `@openai/codex` with `DOBBY_REQUIRE_LIVE=1`, which turns their skips into failures, so upstream flag drift is caught. Tests marked `live_auth` need a signed-in CLI and run only locally:
 
 ```bash
-CODEX_DOBBY_RUN_LIVE_V2=1 uv run pytest -m live tests/test_live_codex_v2.py
+DOBBY_RUN_LIVE_V2=1 uv run pytest -m live tests/test_live_codex_v2.py
+DOBBY_RUN_LIVE_GEMINI=1 uv run pytest -m live tests/test_live_gemini.py
 ```
 
-Tests marked `live` validate the flags Dobby emits against the real `codex exec --help`. On a machine without codex they skip cleanly. CI runs them in a dedicated lane against the latest published `@openai/codex` with `DOBBY_REQUIRE_LIVE=1`, which turns any skip of a no-auth live test — including a missing codex — into a hard failure, so upstream flag drift is caught and the lane can never silently degrade into a skip. Tests additionally marked `live_auth` need an authenticated Codex CLI and remain local-only.
+Mutation testing is described in `AGENTS.md`.
 
-Release tags must exactly match `project.version`; for version `0.1.4`, publish tag `v0.1.4`. The publish workflow checks this before both testing and building. A release candidate is ready only after the normal test suite, the live v2 smoke test, `uv build`, and an installed-wheel MCP initialize check all pass. `AGENTS.md`, `CHANGELOG.md`, release checks, tests, and the sanitized v2 corpus are included in the source distribution so downstream maintainers and coding agents receive the same operating guidance.
+Release tags must exactly match `project.version`; for version `0.2.0`, tag `v0.2.0`. The publish workflow checks this before testing and building. A release is ready only after the full suite, both authenticated live suites, `uv build`, and an MCP initialize check of the installed wheel over stdio, which must advertise Dobby's version, all pass. The source distribution includes `AGENTS.md`, `CHANGELOG.md`, `scripts/` and `tests/`.

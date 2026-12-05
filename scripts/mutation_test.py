@@ -11,13 +11,18 @@ Subcommands:
 ``sweep``
     Mutate every executed site — optionally only lines changed since a git ref
     (``--since origin/main``) — and score the suite against them in parallel
-    throwaway worktrees. ``--check`` fails on survivors that the recorded
-    baseline (``scripts/mutation_baseline.json``) does not excuse.
+    throwaway worktrees. Each mutant first runs only the test files that
+    execute its statement (for a parameter default, the function's body), and
+    the whole suite only when those pass, so every test file must pass on its
+    own. A survivor the recorded baseline (``scripts/mutation_baseline.json``)
+    does not list is confirmed by a second whole-suite run. ``--check`` fails
+    on survivors that baseline does not excuse; ``--shard K/N`` scores every
+    Nth mutant, to split a sweep across jobs.
 
 ``verify``
     Apply hand-written line-level mutations one at a time, serially, and
     require the named tests to fail. The spec is a JSON list of objects with
-    keys ``file`` (basename under ``src/codex_dobby_mcp``), ``line`` (1-based),
+    keys ``file`` (path relative to ``src/dobby_subagent_mcp``), ``line`` (1-based),
     ``new`` (replacement source line), and ``label``. Serial and
     restore-after-each by design: a batch loop lets state leak between mutants,
     and a false "killed" is worse than useless.
@@ -54,14 +59,15 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, RLock
 
 REPO = Path(__file__).resolve().parents[1]
-PACKAGE_DIR = Path("src/codex_dobby_mcp")
+PACKAGE_DIR = Path("src/dobby_subagent_mcp")
 EXCLUDED_FILES = {"__init__.py", "__main__.py", "_version.py"}
 DEFAULT_BASELINE = REPO / "scripts" / "mutation_baseline.json"
 SUITE_TIMEOUT_SECONDS = 600
@@ -79,17 +85,35 @@ CMP_SWAP: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.NotIn: ast.In,
 }
 
+# The user's global excludes file must not leave a new package file out of
+# the snapshot; the repository's own .gitignore still applies.
+_NO_GLOBAL_EXCLUDES = ("-c", "core.excludesFile=")
+
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
 class Site:
-    """One mutable location, identified by its index in the shared visit order."""
+    """One mutable location, identified by its index in the shared visit order.
+
+    ``statement_line`` is the line coverage reports for the enclosing
+    statement. Coverage names a multi-line statement only by its first line
+    (the first decorator's, for a decorated definition), so a site further
+    down, such as the second operand of a wrapped condition, counts as
+    executed through it.
+
+    ``function_body`` is set for a site in a function's parameters, such as a
+    default value: the definition runs at import, under every test file, but
+    the value matters only when the function is called, so the tests that
+    can kill it are those that ran the body (first and last line).
+    """
 
     index: int
     lineno: int
     end_lineno: int
     op: str
+    statement_line: int
+    function_body: tuple[int, int] | None
 
 
 @dataclass(frozen=True)
@@ -117,11 +141,47 @@ class MutantVisitor(ast.NodeTransformer):
     def __init__(self, target: int | None = None) -> None:
         self.target = target
         self.sites: list[Site] = []
+        self._statement_lines: list[int] = []
+        # The body of the function (None for a lambda) whose parameters are
+        # visited next: ``args`` is the first field every such node visits.
+        self._next_parameters_of: tuple[int, int] | None = None
+        self._parameters_of: tuple[int, int] | None = None
+
+    def visit(self, node: ast.AST) -> ast.AST:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._next_parameters_of = (node.body[0].lineno, node.end_lineno or node.body[-1].lineno)
+        elif isinstance(node, ast.Lambda):
+            self._next_parameters_of = None
+        if not isinstance(node, ast.stmt):
+            return super().visit(node)
+        decorators = getattr(node, "decorator_list", None) or []
+        self._statement_lines.append(min([node.lineno, *(d.lineno for d in decorators)]))
+        try:
+            return super().visit(node)
+        finally:
+            self._statement_lines.pop()
+
+    def visit_arguments(self, node: ast.arguments) -> ast.AST:
+        outer, self._parameters_of = self._parameters_of, self._next_parameters_of
+        try:
+            return self.generic_visit(node)
+        finally:
+            self._parameters_of = outer
 
     def _site(self, node: ast.expr, op: str) -> bool:
         index = len(self.sites)
         end = node.end_lineno if node.end_lineno is not None else node.lineno
-        self.sites.append(Site(index=index, lineno=node.lineno, end_lineno=end, op=op))
+        statement = self._statement_lines[-1] if self._statement_lines else node.lineno
+        self.sites.append(
+            Site(
+                index=index,
+                lineno=node.lineno,
+                end_lineno=end,
+                op=op,
+                statement_line=statement,
+                function_body=self._parameters_of,
+            )
+        )
         return self.target == index
 
     def visit_Compare(self, node: ast.Compare) -> ast.AST:
@@ -172,14 +232,16 @@ def snapshot_tree(workdir: Path) -> str:
     commit is deliberately left dangling; ``git gc`` collects it eventually.
     """
     head = _git("rev-parse", "HEAD")
-    status = _git("status", "--porcelain")
+    # --untracked-files=all: under status.showUntrackedFiles=no a tree whose
+    # only changes are new files would read as clean and be scored as HEAD.
+    status = _git(*_NO_GLOBAL_EXCLUDES, "status", "--porcelain", "--untracked-files=all")
     if not status:
         print(f"Scoring: clean checkout at HEAD {head[:12]}", flush=True)
         return head
     tmp_index = workdir / "snapshot-index"
     env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
     _git("read-tree", "HEAD", env=env)
-    _git("add", "-A", env=env)
+    _git(*_NO_GLOBAL_EXCLUDES, "add", "-A", env=env)
     tree = _git("write-tree", env=env)
     snapshot = _git(
         # -c identity so this works on CI runners with no git user configured.
@@ -250,10 +312,23 @@ def _test_env() -> dict[str, str]:
     return {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
 
 
+# Process groups of the running pytest runs, which each lead their own session.
+_LIVE_LOCK = RLock()  # reentrant: the SIGTERM handler can interrupt a holder on the main thread
+_LIVE_GROUPS: set[int] = set()
+_STOPPING = Event()
+
+
 def _run_pytest(
-    wt: Path, extra_args: list[str], timeout: int = SUITE_TIMEOUT_SECONDS
+    wt: Path,
+    extra_args: list[str],
+    timeout: int = SUITE_TIMEOUT_SECONDS,
+    *,
+    coverage_data: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run pytest in a worktree with the guards every run needs.
+
+    With ``coverage_data`` the run is measured over the package and its data
+    written to that file.
 
     ``--basetemp`` is load-bearing under concurrency: pytest otherwise allocates
     ``/tmp/pytest-of-<user>/pytest-<N>`` by scanning for the highest N and
@@ -263,45 +338,89 @@ def _run_pytest(
     kills. A fixed per-worktree basetemp disables the numbering and pruning
     entirely, and also keeps ``verify`` (single worktree) consistent with any
     other pytest run happening on the machine.
+
+    Each run gets its own session, so a mutant that signals pytest's own
+    process group (a worker launched without its own session, say) cannot kill
+    this driver and every other run along with it. In exchange, nothing a
+    terminal or CI sends to the driver's group reaches the runs, so a timeout,
+    an exception, or ``_stop_live_runs`` kills the run's whole group itself.
     """
-    return subprocess.run(
-        [
-            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-            "--basetemp", str(wt / ".pytest-basetemp"), *extra_args,
-        ],
-        cwd=wt,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_test_env(),
+    measure = (
+        ["-m", "coverage", "run", "--data-file", str(coverage_data), "--source", str(PACKAGE_DIR)]
+        if coverage_data is not None
+        else []
     )
+    argv = [
+        sys.executable, *measure, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        "--basetemp", str(wt / ".pytest-basetemp"), *extra_args,
+    ]
+    with _LIVE_LOCK:
+        if _STOPPING.is_set():
+            raise SystemExit(143)
+        process = subprocess.Popen(
+            argv,
+            cwd=wt,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_test_env(),
+            start_new_session=True,
+        )
+        _LIVE_GROUPS.add(process.pid)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        _kill_group(process.pid)
+        process.communicate()
+        raise
+    finally:
+        with _LIVE_LOCK:
+            _LIVE_GROUPS.discard(process.pid)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
-def coverage_baseline(wt: Path) -> dict[str, set[int]]:
-    """Run the UNMUTATED suite once under coverage; exit 2 if it fails.
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
-    Two guards in one pass:
 
-    - Clean baseline. A mutation "kills" a test only if the test passes WITHOUT
-      it. Without this gate a simply-broken test scores as killing every mutant
-      — the exact failure mode mutation testing exists to catch. Adding the gate
-      immediately exposed one genuinely broken test.
-    - Executed lines. Mutants are only generated on lines this same run
-      executed, so results never depend on code the suite cannot reach (plain
-      coverage already reports unexecuted lines; mutation testing adds nothing
-      there).
+def _stop_live_runs() -> None:
+    """Start no more pytest runs and kill every running one, with its children."""
+    with _LIVE_LOCK:
+        _STOPPING.set()
+        for pgid in list(_LIVE_GROUPS):
+            _kill_group(pgid)
+
+
+def package_key(path: Path, root: Path) -> str | None:
+    """Name a source file by its posix path inside the package, or None if outside.
+
+    Every file identifier (plan, coverage, diff, baseline, verify spec) uses
+    this form. Basenames would collide between subpackages, and for a top-level
+    module the two forms are identical.
     """
-    probe = subprocess.run([sys.executable, "-c", "import coverage"], capture_output=True)
-    if probe.returncode != 0:
-        print("The 'coverage' package is missing. Run: uv sync --group mutation", file=sys.stderr)
-        raise SystemExit(2)
+    absolute = path if path.is_absolute() else root / path
+    try:
+        return absolute.resolve().relative_to((root / PACKAGE_DIR).resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+class BaselineBroken(Exception):
+    """The unmutated suite, or one of its test files on its own, does not pass."""
+
+
+def _tail(text: str, count: int = 15) -> str:
+    return "\n".join(text.strip().splitlines()[-count:])
+
+
+def _collect_test_files(wt: Path) -> list[str]:
+    """Every test file the suite collects, relative to the worktree."""
     try:
         proc = subprocess.run(
-            [
-                sys.executable, "-m", "coverage", "run", "--source", str(PACKAGE_DIR),
-                "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                "--basetemp", str(wt / ".pytest-basetemp"),
-            ],
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
             cwd=wt,
             capture_output=True,
             text=True,
@@ -309,25 +428,115 @@ def coverage_baseline(wt: Path) -> dict[str, set[int]]:
             env=_test_env(),
         )
     except subprocess.TimeoutExpired:
-        print("BASELINE TIMED OUT on unmutated source — results would be meaningless.", file=sys.stderr)
-        raise SystemExit(2) from None
+        raise BaselineBroken("collecting the suite timed out") from None
     if proc.returncode != 0:
-        print("BASELINE FAILS on unmutated source — results would be meaningless:", file=sys.stderr)
-        print("\n".join(proc.stdout.strip().splitlines()[-15:]), file=sys.stderr)
-        raise SystemExit(2)
-    summary = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-    print(f"baseline clean: {summary}", flush=True)
-    cov_json = wt / "coverage-executed.json"
-    subprocess.run(
-        [sys.executable, "-m", "coverage", "json", "-o", str(cov_json)],
+        raise BaselineBroken(f"collecting the suite fails:\n{_tail(proc.stdout)}")
+    return sorted({line.split("::", 1)[0] for line in proc.stdout.splitlines() if "::" in line})
+
+
+def _suite_passes(wt: Path) -> str:
+    """Run the whole unmutated suite; its summary line."""
+    try:
+        proc = _run_pytest(wt, [])
+    except subprocess.TimeoutExpired:
+        raise BaselineBroken("the whole suite timed out") from None
+    if proc.returncode != 0:
+        raise BaselineBroken(f"the whole suite fails:\n{_tail(proc.stdout)}")
+    return _tail(proc.stdout, 1)
+
+
+def _file_coverage(wt: Path, test_file: str) -> dict[str, set[int]]:
+    """Run one unmutated test file alone under coverage; the package lines it executed."""
+    data = wt / ".coverage-baseline"
+    try:
+        proc = _run_pytest(wt, [test_file], coverage_data=data)
+    except subprocess.TimeoutExpired:
+        raise BaselineBroken(f"{test_file} timed out on its own") from None
+    if proc.returncode != 0:
+        raise BaselineBroken(
+            f"{test_file} fails on its own (a mutant first runs only the test files that "
+            f"execute it, so each must pass alone):\n{_tail(proc.stdout)}"
+        )
+    report_path = wt / "coverage-executed.json"
+    report = subprocess.run(
+        [sys.executable, "-m", "coverage", "json", "--data-file", str(data), "-o", str(report_path)],
         cwd=wt,
         capture_output=True,
         text=True,
-        check=True,
         env=_test_env(),
     )
-    data = json.loads(cov_json.read_text())
-    return {Path(name).name: set(info["executed_lines"]) for name, info in data["files"].items()}
+    if report.returncode != 0:
+        if "No data to report" in report.stdout + report.stderr:
+            return {}
+        raise BaselineBroken(f"coverage could not report on {test_file}:\n{_tail(report.stderr)}")
+    files = json.loads(report_path.read_text())["files"]
+    return {
+        key: set(info["executed_lines"])
+        for name, info in files.items()
+        if (key := package_key(Path(name), wt)) is not None
+    }
+
+
+def suite_baseline(pool: WorktreePool) -> tuple[dict[str, dict[int, set[str]]], list[str]]:
+    """Gate on the UNMUTATED suite and map each executed line to its test files; exit 2 if broken.
+
+    Returns that map and every test file the suite collects.
+
+    - Clean baseline. A mutation "kills" a test only if the test passes WITHOUT
+      it. Without this gate a simply-broken test scores as killing every mutant
+      — the exact failure mode mutation testing exists to catch. Adding the gate
+      immediately exposed one genuinely broken test. The whole suite must
+      pass, and so must each test file on its own, because a mutant first
+      runs only the files that execute it.
+    - Executed lines. Mutants are only generated on lines some test file
+      executed, so results never depend on code the suite cannot reach (plain
+      coverage already reports unexecuted lines; mutation testing adds nothing
+      there).
+    - Test selection. Each file is measured alone, so a line maps to every test
+      file that executed it — an import-time line (a decorator, a default) to
+      every file importing its module.
+
+    The whole-suite run and the per-file runs share the worktree pool.
+    """
+    probe = subprocess.run([sys.executable, "-c", "import coverage"], capture_output=True)
+    if probe.returncode != 0:
+        print("The 'coverage' package is missing. Run: uv sync --group mutation", file=sys.stderr)
+        raise SystemExit(2)
+
+    def job(test_file: str | None) -> tuple[str | None, object]:
+        wt = pool.lease()
+        try:
+            return test_file, _suite_passes(wt) if test_file is None else _file_coverage(wt, test_file)
+        finally:
+            pool.release(wt)
+
+    coverers: dict[str, dict[int, set[str]]] = {}
+    executor = ThreadPoolExecutor(max_workers=len(pool.paths))
+    try:
+        test_files = _collect_test_files(pool.paths[0])
+        # The whole suite and then the largest files first: the longest runs
+        # start early, so the pool drains evenly.
+        by_size = sorted(test_files, key=lambda name: -(pool.paths[0] / name).stat().st_size)
+        for test_file, outcome in executor.map(job, [None, *by_size]):
+            if test_file is None:
+                print(f"baseline clean: {outcome}", flush=True)
+                continue
+            assert isinstance(outcome, dict)
+            for key, lines in outcome.items():
+                per_line = coverers.setdefault(key, {})
+                for line in lines:
+                    per_line.setdefault(line, set()).add(test_file)
+    except BaselineBroken as exc:
+        _stop_live_runs()
+        print(f"BASELINE FAILS on unmutated source — results would be meaningless: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    except BaseException:
+        _stop_live_runs()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+    print(f"each of the {len(test_files)} test files also passes on its own", flush=True)
+    return coverers, test_files
 
 
 def changed_lines(since_ref: str, snapshot: str) -> dict[str, set[int]]:
@@ -346,13 +555,19 @@ def changed_lines(since_ref: str, snapshot: str) -> dict[str, set[int]]:
     that class over time. Three-dot (merge-base) semantics so commits that
     merely advanced the base branch are never counted as this change's lines.
     """
-    diff = _git("diff", "--unified=0", f"{since_ref}...{snapshot}", "--", str(PACKAGE_DIR))
+    # Pinned format: the user's diff.noprefix, prefixes, color, relative
+    # paths or external driver would otherwise leave nothing to parse, and
+    # a --check that finds no changed lines passes vacuously.
+    diff = _git(
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+        "--unified=0", f"{since_ref}...{snapshot}", "--", str(PACKAGE_DIR),
+    )
     out: dict[str, set[int]] = {}
     current: str | None = None
     for line in diff.splitlines():
         if line.startswith("+++ "):
             target = line[4:]
-            current = Path(target[2:]).name if target.startswith("b/") else None
+            current = package_key(Path(target[2:]), REPO) if target.startswith("b/") else None
         elif current is not None and (match := HUNK_RE.match(line)):
             start = int(match.group(1))
             count = int(match.group(2)) if match.group(2) is not None else 1
@@ -363,47 +578,65 @@ def changed_lines(since_ref: str, snapshot: str) -> dict[str, set[int]]:
 
 def build_plan(
     snapshot_wt: Path,
-    executed: dict[str, set[int]],
+    coverers: dict[str, dict[int, set[str]]],
     changed: dict[str, set[int]] | None,
-) -> tuple[list[Mutant], dict[str, str]]:
+    test_files: Iterable[str],
+) -> tuple[list[Mutant], dict[str, str], dict[Mutant, tuple[str, ...]]]:
     """Enumerate mutants on executed (and, if limited, changed) lines.
 
     Sources are read once from the snapshot worktree and cached; every later
     restore writes this cached pristine text rather than re-reading a file that
-    a failed earlier restore could have left mutated.
+    a failed earlier restore could have left mutated. Each mutant is paired
+    with the test files that executed any line of its expression, or of the
+    function body for a parameter default. A selection naming every one of
+    ``test_files`` is left empty: running them first would only repeat the
+    whole suite.
     """
+    every_file = set(test_files)
     plan: list[Mutant] = []
     sources: dict[str, str] = {}
-    for path in sorted((snapshot_wt / PACKAGE_DIR).glob("*.py")):
+    selections: dict[Mutant, tuple[str, ...]] = {}
+    package_root = snapshot_wt / PACKAGE_DIR
+    for path in sorted(package_root.rglob("*.py")):
         if path.name in EXCLUDED_FILES:
             continue
+        name = path.relative_to(package_root).as_posix()
         source = path.read_text()
-        sources[path.name] = source
+        sources[name] = source
         recorder = MutantVisitor(target=None)
         recorder.visit(ast.parse(source))
-        live = executed.get(path.name, set())
-        allowed = None if changed is None else changed.get(path.name, set())
+        live = coverers.get(name, {})
+        allowed = None if changed is None else changed.get(name, set())
         source_lines = source.splitlines()
         for site in recorder.sites:
-            if site.lineno not in live:
+            if site.lineno not in live and site.statement_line not in live:
                 continue
-            if allowed is not None and not any(
-                lineno in allowed for lineno in range(site.lineno, site.end_lineno + 1)
-            ):
+            span = range(site.lineno, site.end_lineno + 1)
+            if allowed is not None and not any(lineno in allowed for lineno in span):
                 continue
-            plan.append(
-                Mutant(
-                    file=path.name,
-                    index=site.index,
-                    line=site.lineno,
-                    op=site.op,
-                    text=source_lines[site.lineno - 1].strip(),
-                )
+            mutant = Mutant(
+                file=name,
+                index=site.index,
+                line=site.lineno,
+                op=site.op,
+                text=source_lines[site.lineno - 1].strip(),
             )
-    return plan, sources
+            plan.append(mutant)
+            deciding: Iterable[int]
+            if site.function_body is not None:
+                first, last = site.function_body
+                deciding = range(first, last + 1)
+            else:
+                deciding = (site.statement_line, *span)
+            selected = set().union(*(live.get(lineno, set()) for lineno in deciding))
+            selections[mutant] = () if selected >= every_file else tuple(sorted(selected))
+    return plan, sources, selections
 
 
-def _execute_mutant(wt: Path, mutant: Mutant, pristine: str) -> dict[str, object]:
+def _execute_mutant(
+    wt: Path, mutant: Mutant, pristine: str, test_files: tuple[str, ...] = ()
+) -> dict[str, object]:
+    """Score one mutant against ``test_files``, or the whole suite when none are named."""
     tree = ast.parse(pristine)
     mutated = MutantVisitor(target=mutant.index).visit(tree)
     ast.fix_missing_locations(mutated)
@@ -417,7 +650,7 @@ def _execute_mutant(wt: Path, mutant: Mutant, pristine: str) -> dict[str, object
     target.write_text(code)
     try:
         try:
-            proc = _run_pytest(wt, ["-x"])
+            proc = _run_pytest(wt, ["-x", *test_files])
         except subprocess.TimeoutExpired:
             # A mutant that hangs the suite was caught by it: a timeout is a kill.
             return {**asdict(mutant), "status": "killed", "detail": "timeout (killed)"}
@@ -438,25 +671,82 @@ def _execute_mutant(wt: Path, mutant: Mutant, pristine: str) -> dict[str, object
         target.write_text(pristine)
 
 
-def run_mutant(pool: WorktreePool, mutant: Mutant, pristine: str) -> dict[str, object]:
+def run_mutant(
+    pool: WorktreePool,
+    mutant: Mutant,
+    pristine: str,
+    test_files: tuple[str, ...],
+    known: KnownSurvivors,
+) -> dict[str, object]:
+    """Score one mutant: the test files that execute it first, then the whole suite.
+
+    Almost every kill comes from a file that executes the mutated line, so
+    running those alone first makes most kills cheap. Only when they all pass
+    does the whole suite run, which also catches kills by tests that reach the
+    line only in a subprocess (the stdio server, the snapshot worker), where
+    coverage does not see it; such a kill's detail says so.
+    """
+    started = time.monotonic()
     wt = pool.lease()
     try:
-        result = _execute_mutant(wt, mutant, pristine)
-        if result["status"] == "survived":
-            # A kill is positive evidence: a test failed. A survivor is an
-            # absence of evidence, and any flake in the run looks exactly like
-            # one. Confirm every survivor with a second full run — survivors
-            # are the minority, so this costs little.
-            again = _execute_mutant(wt, mutant, pristine)
-            if again["status"] != "survived":
-                return {**again, "detail": f"flaky: survived once, then {again['status']}"}
-        return result
+        result = _score_mutant(wt, mutant, pristine, test_files, known)
     finally:
         pool.release(wt)
+    return {**result, "seconds": round(time.monotonic() - started, 1)}
+
+
+def _score_mutant(
+    wt: Path, mutant: Mutant, pristine: str, test_files: tuple[str, ...], known: KnownSurvivors
+) -> dict[str, object]:
+    if test_files:
+        first = _execute_mutant(wt, mutant, pristine, test_files)
+        if first["status"] != "survived":
+            return first
+    result = _execute_mutant(wt, mutant, pristine)
+    if result["status"] == "killed" and test_files:
+        return {**result, "detail": f"whole suite only: {result['detail']}"}
+    if result["status"] != "survived" or known.claim(mutant):
+        return result
+    # A kill is positive evidence: a test failed. A survivor is an absence of
+    # evidence, and any flake in the run looks exactly like one. Confirm every
+    # survivor the baseline does not already record with a second full run.
+    again = _execute_mutant(wt, mutant, pristine)
+    if again["status"] != "survived":
+        return {**again, "detail": f"flaky: survived once, then {again['status']}"}
+    return result
 
 
 def _survivor_key(entry: dict[str, object]) -> tuple[object, object, object]:
     return (entry["file"], entry["op"], entry["text"])
+
+
+class KnownSurvivors:
+    """The recorded baseline's survivors, each excusing one matching survivor from confirmation.
+
+    Matching is by the baseline's key, as a multiset. A survivor the baseline
+    already records changes nothing whether or not a rerun confirms it, so it
+    skips the rerun.
+    """
+
+    def __init__(self, recorded: Iterable[dict[str, object]]) -> None:
+        self._left = Counter(_survivor_key(entry) for entry in recorded)
+        self._lock = Lock()
+
+    @classmethod
+    def load(cls, baseline_path: Path) -> KnownSurvivors:
+        """The survivors in ``baseline_path``; none when it is missing or unreadable."""
+        try:
+            return cls(json.loads(baseline_path.read_text())["survivors"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            return cls([])
+
+    def claim(self, mutant: Mutant) -> bool:
+        key = _survivor_key(asdict(mutant))
+        with self._lock:
+            if self._left[key] <= 0:
+                return False
+            self._left[key] -= 1
+            return True
 
 
 def _check_baseline(
@@ -557,6 +847,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # wrong-tree-state failure this tool is loud about everywhere else.
         print("--update-baseline requires a full sweep; refusing to record a --since run.", file=sys.stderr)
         return 2
+    if args.update_baseline and args.shard:
+        print("--update-baseline requires a full sweep; refusing to record one --shard.", file=sys.stderr)
+        return 2
     owns_workdir = args.workdir is None
     workdir = Path(tempfile.mkdtemp(prefix="dobby-mutation-")) if owns_workdir else args.workdir
     workdir.mkdir(parents=True, exist_ok=True)
@@ -566,14 +859,20 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     try:
         pool.create(args.workers)
         print(f"{args.workers} worktree(s) ready under {workdir}", flush=True)
-        executed = coverage_baseline(pool.paths[0])
+        coverers, test_files = suite_baseline(pool)
         changed = changed_lines(args.since, snapshot) if args.since else None
         if changed is not None:
             total = sum(len(lines) for lines in changed.values())
             print(f"--since {args.since}: {total} changed line(s) in {len(changed)} source file(s)", flush=True)
-        plan, sources = build_plan(pool.paths[0], executed, changed)
+        plan, sources, selections = build_plan(pool.paths[0], coverers, changed, test_files)
         scope = "changed, executed lines" if changed is not None else "executed lines"
+        if args.shard:
+            shard, shards = args.shard
+            # Every shard enumerates the same plan from the same snapshot.
+            plan = plan[shard - 1 :: shards]
+            scope = f"{scope}, shard {shard} of {shards}"
         print(f"{len(plan)} mutant(s) on {scope}", flush=True)
+        known = KnownSurvivors.load(args.baseline)
         for name, count in sorted(Counter(m.file for m in plan).items()):
             print(f"  {name:24} {count}", flush=True)
         results: list[dict[str, object]] = []
@@ -582,7 +881,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             total_planned = len(plan)
 
             def task(mutant: Mutant) -> None:
-                result = run_mutant(pool, mutant, sources[mutant.file])
+                result = run_mutant(pool, mutant, sources[mutant.file], selections[mutant], known)
                 with progress_lock:
                     results.append(result)
                     done = len(results)
@@ -600,9 +899,17 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                             flush=True,
                         )
 
-            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            executor = ThreadPoolExecutor(max_workers=args.workers)
+            try:
                 for _ in executor.map(task, plan):
                     pass
+            except BaseException:
+                # SIGTERM or Ctrl-C: kill the running mutants and drop the
+                # queued ones rather than letting shutdown run them all.
+                _stop_live_runs()
+                raise
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
         survived = [r for r in results if r["status"] == "survived"]
         killed = [r for r in results if r["status"] == "killed"]
         noop = [r for r in results if r["status"] == "noop"]
@@ -615,6 +922,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         )
         if noop:
             print(f"({len(noop)} no-op mutant(s) excluded from the score)", flush=True)
+        suite_only = sum(1 for r in killed if str(r["detail"]).startswith("whole suite only:"))
+        if suite_only:
+            print(f"({suite_only} kill(s) came only from the whole suite, not the selected test files)", flush=True)
         by_file: dict[str, list[dict[str, object]]] = {}
         for entry in survived:
             by_file.setdefault(str(entry["file"]), []).append(entry)
@@ -770,6 +1080,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
             shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _shard(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)/(\d+)", text)
+    if match is None or not 1 <= int(match.group(1)) <= int(match.group(2)):
+        raise argparse.ArgumentTypeError(f"expected K/N with 1 <= K <= N, got {text!r}")
+    return int(match.group(1)), int(match.group(2))
+
+
 def _handle_sigterm(_signum: int, _frame: object) -> None:
     # Convert SIGTERM (e.g. a cancelled CI job) into SystemExit so the finally
     # blocks unregister every worktree instead of leaving them in the repo.
@@ -787,6 +1104,12 @@ def main(argv: list[str] | None = None) -> int:
     sweep.add_argument("--check", action="store_true", help="exit 1 on survivors the baseline does not excuse")
     sweep.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     sweep.add_argument("--update-baseline", action="store_true", help="record this full sweep as the new baseline")
+    sweep.add_argument(
+        "--shard",
+        type=_shard,
+        metavar="K/N",
+        help="score only every Nth planned mutant, starting with the Kth (1-based), to split a sweep across jobs",
+    )
     sweep.add_argument("--json", type=Path, metavar="PATH", help="write full per-mutant results as JSON")
     sweep.add_argument("--workdir", type=Path, help="directory for throwaway worktrees (default: fresh temp dir)")
     sweep.set_defaults(func=cmd_sweep)

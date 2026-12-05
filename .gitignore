@@ -10,7 +10,8 @@ wheels/
 # Virtual environments
 .venv
 
-# codex-dobby artifacts
+# dobby artifacts
+.dobby/
 .codex-dobby/
 
 # Local scratch data

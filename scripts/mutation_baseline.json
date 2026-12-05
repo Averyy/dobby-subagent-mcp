@@ -1,27 +1,103 @@
 {
- "recorded": "2026-08-16",
- "commit": "05ebfe54106c567b4baced93ae08de633776bf2f",
+ "recorded": "2026-12-04",
+ "commit": "d98b33939fbda0a858e6eb360cf68baae2bfcea9",
  "tool": "scripts/mutation_test.py",
  "note": "Full-sweep baseline. Survivors listed here are expected and do not fail the CI mutation lane; the subset proven semantically unkillable is documented in TODO.md under 'Known-equivalent mutants'. Refresh with: uv run python scripts/mutation_test.py sweep --update-baseline",
- "mutants": 812,
- "killed": 743,
- "survived": 69,
- "score_percent": 91.5,
+ "mutants": 1525,
+ "killed": 1505,
+ "survived": 20,
+ "score_percent": 98.7,
  "per_file": {
+  "acp_events.py": {
+   "killed": 14,
+   "survived": 0
+  },
+  "backends/base.py": {
+   "killed": 2,
+   "survived": 4
+  },
+  "backends/codex/command.py": {
+   "killed": 42,
+   "survived": 1
+  },
+  "backends/codex/diagnostics.py": {
+   "killed": 55,
+   "survived": 0
+  },
+  "backends/codex/events.py": {
+   "killed": 34,
+   "survived": 0
+  },
+  "backends/codex/rollouts.py": {
+   "killed": 206,
+   "survived": 5
+  },
+  "backends/codex/runtime.py": {
+   "killed": 45,
+   "survived": 1
+  },
+  "backends/codex/worker.py": {
+   "killed": 31,
+   "survived": 0
+  },
+  "backends/gemini/command.py": {
+   "killed": 16,
+   "survived": 1
+  },
+  "backends/gemini/events.py": {
+   "killed": 24,
+   "survived": 0
+  },
+  "backends/gemini/results.py": {
+   "killed": 18,
+   "survived": 1
+  },
+  "backends/gemini/review.py": {
+   "killed": 141,
+   "survived": 0
+  },
+  "backends/gemini/runtime.py": {
+   "killed": 15,
+   "survived": 1
+  },
+  "backends/gemini/worker.py": {
+   "killed": 4,
+   "survived": 0
+  },
   "background_runs.py": {
-   "killed": 44,
-   "survived": 9
+   "killed": 81,
+   "survived": 0
   },
-  "codex_cli.py": {
-   "killed": 36,
+  "binaries.py": {
+   "killed": 8,
+   "survived": 0
+  },
+  "catalog.py": {
+   "killed": 39,
+   "survived": 2
+  },
+  "collections_util.py": {
+   "killed": 1,
+   "survived": 0
+  },
+  "finalize.py": {
+   "killed": 61,
+   "survived": 0
+  },
+  "fsutil.py": {
+   "killed": 13,
    "survived": 1
   },
-  "events.py": {
-   "killed": 49,
-   "survived": 1
+  "git_commands.py": {
+   "killed": 7,
+   "survived": 0
   },
   "gitignore.py": {
-   "killed": 12,
+   "killed": 16,
+   "survived": 0
+  },
+  "jsonl.py": {
+   "killed": 8,
    "survived": 0
   },
   "logging_utils.py": {
@@ -32,29 +108,57 @@
    "killed": 15,
    "survived": 0
   },
+  "ownership.py": {
+   "killed": 62,
+   "survived": 0
+  },
   "paths.py": {
-   "killed": 59,
-   "survived": 2
+   "killed": 73,
+   "survived": 0
+  },
+  "process.py": {
+   "killed": 47,
+   "survived": 0
   },
   "prompts.py": {
-   "killed": 9,
-   "survived": 2
+   "killed": 21,
+   "survived": 1
+  },
+  "repo_state.py": {
+   "killed": 83,
+   "survived": 0
+  },
+  "result_contract.py": {
+   "killed": 16,
+   "survived": 0
+  },
+  "reverse_engineer_details.py": {
+   "killed": 24,
+   "survived": 0
   },
   "review_agents.py": {
    "killed": 2,
    "survived": 1
   },
+  "review_common.py": {
+   "killed": 28,
+   "survived": 0
+  },
   "runner.py": {
-   "killed": 475,
-   "survived": 51
+   "killed": 178,
+   "survived": 1
   },
   "safeguards.py": {
-   "killed": 2,
+   "killed": 8,
    "survived": 0
   },
   "server.py": {
-   "killed": 32,
-   "survived": 2
+   "killed": 45,
+   "survived": 0
+  },
+  "shutdown.py": {
+   "killed": 14,
+   "survived": 0
   },
   "snapshot_worker.py": {
    "killed": 2,
@@ -63,94 +167,112 @@
  },
  "survivors": [
   {
-   "file": "background_runs.py",
-   "line": 176,
-   "op": "And->Or",
-   "text": "if event_sink is not None and not entry.task.done():"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 208,
-   "op": "IsNot->Is",
-   "text": "if subscriber_queue is not None and entry is not None and subscriber_queue in entry.subscribers:"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 208,
-   "op": "IsNot->Is",
-   "text": "if subscriber_queue is not None and entry is not None and subscriber_queue in entry.subscribers:"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 212,
-   "op": "drop not",
-   "text": "if forward_task is not None and not forward_task.done():"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 256,
-   "op": "IsNot->Is",
-   "text": "if event_sink is not None:"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 277,
-   "op": "drop not",
-   "text": "if not fut.done():"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 383,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, response.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 394,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, response.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "background_runs.py",
-   "line": 665,
-   "op": "drop not",
-   "text": "if not spec.ghidra_available:"
-  },
-  {
-   "file": "codex_cli.py",
-   "line": 18,
+   "file": "backends/base.py",
+   "line": 33,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
-   "file": "events.py",
-   "line": 143,
-   "op": "Or->And",
-   "text": "if isinstance(path, str) and (isinstance(old_text, str) or isinstance(new_text, str)):"
-  },
-  {
-   "file": "paths.py",
-   "line": 237,
-   "op": "Or->And",
-   "text": "if not path.exists() or not path.is_dir():"
-  },
-  {
-   "file": "paths.py",
-   "line": 410,
+   "file": "backends/base.py",
+   "line": 48,
    "op": "True->False",
-   "text": "serialized = json.dumps(payload, indent=2, sort_keys=True) + \"\\n\""
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/base.py",
+   "line": 65,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/base.py",
+   "line": 80,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/command.py",
+   "line": 26,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/rollouts.py",
+   "line": 32,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/rollouts.py",
+   "line": 94,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/rollouts.py",
+   "line": 184,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/codex/rollouts.py",
+   "line": 594,
+   "op": "And->Or",
+   "text": "if isinstance(call_id, str) and isinstance(call_name, str):"
+  },
+  {
+   "file": "backends/codex/rollouts.py",
+   "line": 692,
+   "op": "And->Or",
+   "text": "if item.get(\"type\") == \"response_item\" and payload.get(\"type\") == \"agent_message\":"
+  },
+  {
+   "file": "backends/codex/runtime.py",
+   "line": 39,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/gemini/command.py",
+   "line": 50,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/gemini/results.py",
+   "line": 13,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "backends/gemini/runtime.py",
+   "line": 46,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "catalog.py",
+   "line": 43,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "catalog.py",
+   "line": 50,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
+  },
+  {
+   "file": "fsutil.py",
+   "line": 37,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
   },
   {
    "file": "prompts.py",
-   "line": 389,
-   "op": "Or->And",
-   "text": "if not isinstance(instructions, str) or not instructions.strip():"
-  },
-  {
-   "file": "prompts.py",
-   "line": 404,
-   "op": "GtE->Gt",
-   "text": "if wrap_up_seconds >= available_seconds:"
+   "line": 275,
+   "op": "True->False",
+   "text": "sort_keys=True,"
   },
   {
    "file": "review_agents.py",
@@ -160,321 +282,9 @@
   },
   {
    "file": "runner.py",
-   "line": 110,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 166,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 221,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 232,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 295,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, preflight_response.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "runner.py",
-   "line": 300,
-   "op": "False->True",
-   "text": "cancelled = False"
-  },
-  {
-   "file": "runner.py",
-   "line": 302,
+   "line": 1002,
    "op": "And->Or",
-   "text": "if spec.tool == ToolName.REVIEW and review_uses_orchestrator("
-  },
-  {
-   "file": "runner.py",
-   "line": 359,
-   "op": "IsNot->Is",
-   "text": "if scratch_issue is not None and response is not None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 400,
-   "op": "And->Or",
-   "text": "elif ("
-  },
-  {
-   "file": "runner.py",
-   "line": 462,
-   "op": "False->True",
-   "text": "timeout_hit = False"
-  },
-  {
-   "file": "runner.py",
-   "line": 542,
-   "op": "True->False",
-   "text": "recovered_review_from_rollouts = True"
-  },
-  {
-   "file": "runner.py",
-   "line": 545,
-   "op": "Is->IsNot",
-   "text": "if worker_result is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 738,
-   "op": "And->Or",
-   "text": "if exit_code not in (0, None) and not stall_hit and not timeout_hit:"
-  },
-  {
-   "file": "runner.py",
-   "line": 744,
-   "op": "Is->IsNot",
-   "text": "if stop_reason is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 756,
-   "op": "drop not",
-   "text": "elif not review_execution_diagnostics.all_completed:"
-  },
-  {
-   "file": "runner.py",
-   "line": 757,
-   "op": "True->False",
-   "text": "recoverable_orchestration_only = True"
-  },
-  {
-   "file": "runner.py",
-   "line": 800,
-   "op": "Is->IsNot",
-   "text": "if stop_reason is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 807,
-   "op": "Is->IsNot",
-   "text": "if stop_reason is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 809,
-   "op": "In->NotIn",
-   "text": "if tool in READ_ONLY_TOOLS and spec.gitignore_updated:"
-  },
-  {
-   "file": "runner.py",
-   "line": 838,
-   "op": "Eq->NotEq",
-   "text": "elif recoverable_orchestration_only and completeness == Completeness.FULL:"
-  },
-  {
-   "file": "runner.py",
-   "line": 890,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, response.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "runner.py",
-   "line": 981,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, stub.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "runner.py",
-   "line": 1008,
-   "op": "True->False",
-   "text": "write_json(spec.artifacts.result_json, response.model_dump(mode=\"json\", by_alias=True))"
-  },
-  {
-   "file": "runner.py",
-   "line": 1109,
-   "op": "And->Or",
-   "text": "elif tool == ToolName.REVIEW and review_uses_orchestrator(request.agents):"
-  },
-  {
-   "file": "runner.py",
-   "line": 1414,
-   "op": "Lt->LtE",
-   "text": "if len(entry) < 4:"
-  },
-  {
-   "file": "runner.py",
-   "line": 1846,
-   "op": "And->Or",
-   "text": "if isinstance(item, dict) and _is_consumed_rollout_record(item):"
-  },
-  {
-   "file": "runner.py",
-   "line": 1910,
-   "op": "Or->And",
-   "text": "if not isinstance(root_thread_id, str) or not root_thread_id:"
-  },
-  {
-   "file": "runner.py",
-   "line": 1921,
-   "op": "Or->And",
-   "text": "rendered_versions = \", \".join("
-  },
-  {
-   "file": "runner.py",
-   "line": 1963,
-   "op": "And->Or",
-   "text": "if isinstance(call_id, str) and isinstance(call_name, str):"
-  },
-  {
-   "file": "runner.py",
-   "line": 2030,
-   "op": "And->Or",
-   "text": "if item.get(\"type\") == \"response_item\" and payload.get(\"type\") == \"agent_message\":"
-  },
-  {
-   "file": "runner.py",
-   "line": 2293,
-   "op": "Or->And",
-   "text": "rendered_roles = \", \".join(role or \"<missing>\" for role in evidence.child_roles)"
-  },
-  {
-   "file": "runner.py",
-   "line": 2702,
-   "op": "drop not",
-   "text": "if not candidates and isinstance(payload, str):"
-  },
-  {
-   "file": "runner.py",
-   "line": 3076,
-   "op": "Gt->GtE",
-   "text": "i = j + 1 if j > i + 1 else i + 1"
-  },
-  {
-   "file": "runner.py",
-   "line": 3142,
-   "op": "True->False",
-   "text": "payload = worker_result.model_dump(mode=\"json\", by_alias=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 3316,
-   "op": "And->Or",
-   "text": "if process_task.done() and not process_task.cancelled():"
-  },
-  {
-   "file": "runner.py",
-   "line": 3428,
-   "op": "IsNot->Is",
-   "text": "if scratch_root is not None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3430,
-   "op": "IsNot->Is",
-   "text": "if private_root is not None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3507,
-   "op": "Or->And",
-   "text": "if not source.is_file() or not os.access(source, os.R_OK):"
-  },
-  {
-   "file": "runner.py",
-   "line": 3583,
-   "op": "Lt->LtE",
-   "text": "while end < len(payload) and payload[end] not in _CONFIG_PATH_DELIMITERS:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3632,
-   "op": "Eq->NotEq",
-   "text": "elif reference.parent == source_root:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3648,
-   "op": "True->False",
-   "text": "target_item.parent.mkdir(parents=True, exist_ok=True)"
-  },
-  {
-   "file": "runner.py",
-   "line": 3820,
-   "op": "True->False",
-   "text": "path.mkdir(parents=True, mode=0o700)"
-  },
-  {
-   "file": "runner.py",
-   "line": 3859,
-   "op": "IsNot->Is",
-   "text": "if self._handle is not None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3903,
-   "op": "False->True",
-   "text": "line = (json.dumps(event, ensure_ascii=False) + \"\\n\").encode(\"utf-8\")"
-  },
-  {
-   "file": "runner.py",
-   "line": 3950,
-   "op": "Is->IsNot",
-   "text": "if getattr(process, \"returncode\", None) is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 3971,
-   "op": "False->True",
-   "text": "stall_flag: list[bool] = [False]"
-  },
-  {
-   "file": "runner.py",
-   "line": 3999,
-   "op": "Is->IsNot",
-   "text": "if getattr(process, \"returncode\", None) is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 4003,
-   "op": "And->Or",
-   "text": "if stall_flag[0] and cleanup_timeout is None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 4027,
-   "op": "GtE->Gt",
-   "text": "if idle >= threshold_seconds:"
-  },
-  {
-   "file": "runner.py",
-   "line": 4082,
-   "op": "IsNot->Is",
-   "text": "if tracker is not None:"
-  },
-  {
-   "file": "runner.py",
-   "line": 4172,
-   "op": "False->True",
-   "text": "return (None, False)"
-  },
-  {
-   "file": "server.py",
-   "line": 145,
-   "op": "True->False",
-   "text": "tool.parameters = arg_model.model_json_schema(by_alias=True)"
-  },
-  {
-   "file": "server.py",
-   "line": 246,
-   "op": "Or->And",
-   "text": "message = event.get(\"title\") or event.get(\"type\")"
+   "text": "if emitter is not None and event_sink is not None:"
   }
  ]
 }

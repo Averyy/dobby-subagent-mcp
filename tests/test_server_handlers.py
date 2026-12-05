@@ -13,8 +13,8 @@ from typing import Any
 
 import pytest
 
-from codex_dobby_mcp import server as server_module
-from codex_dobby_mcp.models import (
+from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp.models import (
     AsyncRunHandle,
     RunListResponse,
     RunLookupResponse,
@@ -24,7 +24,7 @@ from codex_dobby_mcp.models import (
 
 
 def _response(tool: ToolName) -> ToolResponse:
-    return ToolResponse(
+    return ToolResponse(provider="codex",
         task_id="t1",
         tool=tool,
         status="success",
@@ -38,10 +38,9 @@ def _response(tool: ToolName) -> ToolResponse:
 
 
 class _RecordingRunner:
-    """Stands in for CodexRunner so a handler can be driven without codex."""
+    """Stands in for DobbyRunner so a handler can be driven without codex."""
 
-    def __init__(self, spawn_root: Path):
-        self.spawn_root = spawn_root
+    def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
     async def run(self, tool, request, *, event_sink=None):
@@ -60,7 +59,7 @@ class _RecordingBackground:
 
     def start(self, spec):
         self.calls.append(("start", (spec,), {}))
-        return AsyncRunHandle(
+        return AsyncRunHandle(provider="codex",
             task_id="bg1",
             tool=spec["tool"],
             state="running",
@@ -96,17 +95,17 @@ def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
 
-    runner = _RecordingRunner(repo)
+    runner = _RecordingRunner()
     background: dict[str, _RecordingBackground] = {}
 
-    monkeypatch.setattr(server_module, "create_runner", lambda spawn_root=None: runner)
+    monkeypatch.setattr(server_module, "create_runner", lambda: runner)
 
     def fake_bg(r):
         background["obj"] = _RecordingBackground(r)
         return background["obj"]
 
     monkeypatch.setattr(server_module, "BackgroundRunManager", fake_bg)
-    server = server_module.create_server(repo)
+    server = server_module.create_server()
     tools = {t.name: t for t in server._tool_manager.list_tools()}
     return server, tools, runner, background["obj"], repo
 
@@ -135,7 +134,9 @@ async def test_each_tool_dispatches_its_own_tool_name(
     from mcp.server.mcpserver import Context
 
     _server, tools, runner, _bg, repo = wired
-    await tools[tool_name].run({"prompt": "do it", "repo_root": str(repo)}, Context())
+    await tools[tool_name].run(
+        {"prompt": "do it", "repo_root": str(repo), "provider": "codex", "model": "test-model"}, Context()
+    )
 
     assert [c["tool"] for c in runner.calls] == [expected]
     assert runner.calls[0]["request"].prompt == "do it"
@@ -155,6 +156,7 @@ async def test_tool_arguments_reach_the_invocation_request(wired) -> None:
             "files": ["a.py", "b.py"],
             "important_context": '{"ticket": "ABC-1"}',
             "timeout_seconds": 900,
+            "provider": "codex",
             "model": "gpt-x",
             "reasoning_effort": "low",
         },
@@ -175,7 +177,7 @@ async def test_start_run_prepares_then_hands_off_to_the_background_manager(wired
 
     _server, tools, runner, bg, repo = wired
     handle = await tools["start_run"].run(
-        {"tool": "review", "prompt": "look", "repo_root": str(repo),
+        {"tool": "review", "prompt": "look", "repo_root": str(repo), "provider": "codex", "model": "test-model",
          "agents": ["security", "correctness"]},
         Context(),
     )
@@ -324,6 +326,19 @@ async def test_wait_sink_counter_is_monotonic_across_tasks() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_sink_message_prefers_the_title_then_the_type() -> None:
+    """The wait sink's human-readable message follows the same rule as the worker sink's."""
+    session = _FakeSession()
+    sink = server_module._build_wait_event_sink(_FakeCtx({"progress_token": "tok-4"}, session))
+    assert sink is not None
+
+    await sink({"type": "tool_call", "title": "ls -la"}, 1, "task-A")
+    await sink({"type": "agent_message_chunk"}, 2, "task-A")
+
+    assert [n.params.message for n in session.sent] == ["ls -la", "agent_message_chunk"]
+
+
+@pytest.mark.asyncio
 async def test_wait_sink_message_is_none_for_a_non_string_title() -> None:
     """The wait sink normalises its message exactly like the worker sink.
 
@@ -352,8 +367,8 @@ def test_every_tool_publishes_danger_false_by_default() -> None:
     Asserting on the *published schema* covers every site at once, whatever
     the Python default is spelled as.
     """
-    from codex_dobby_mcp.models import DEFAULT_DANGER
-    from codex_dobby_mcp.server import create_server
+    from dobby_subagent_mcp.models import DEFAULT_DANGER
+    from dobby_subagent_mcp.server import create_server
 
     assert DEFAULT_DANGER is False
 
@@ -382,12 +397,12 @@ async def test_omitting_danger_keeps_every_mutating_tool_sandboxed(wired) -> Non
 
     for name in ("build", "reverse_engineer"):
         runner.calls.clear()
-        await tools[name].run({"prompt": "p", "repo_root": str(repo)}, Context())
+        await tools[name].run({"provider": "codex", "model": "test-model", "prompt": "p", "repo_root": str(repo)}, Context())
         assert runner.calls[0]["request"].danger is False, name
 
     # validate never offers the flag, so its request must still be sandboxed.
     runner.calls.clear()
-    await tools["validate"].run({"prompt": "p", "repo_root": str(repo)}, Context())
+    await tools["validate"].run({"provider": "codex", "model": "test-model", "prompt": "p", "repo_root": str(repo)}, Context())
     assert runner.calls[0]["request"].danger is False
 
 
@@ -402,7 +417,7 @@ def test_every_tool_publishes_its_own_timeout_default() -> None:
     DEFAULT_DANGER pins False) covers every signature at once, however the
     default is spelled.
     """
-    from codex_dobby_mcp.models import (
+    from dobby_subagent_mcp.models import (
         DEFAULT_TOOL_TIMEOUT_SECONDS,
         MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
     )
@@ -454,7 +469,7 @@ def test_wait_run_publishes_its_default_and_clamp() -> None:
     behaviour. The clamp bound is also restated in prose, which must not drift
     from the value the handler enforces.
     """
-    from codex_dobby_mcp.models import (
+    from dobby_subagent_mcp.models import (
         DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
         MAX_WAIT_RUN_TIMEOUT_SECONDS,
     )

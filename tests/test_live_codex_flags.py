@@ -6,12 +6,10 @@ import subprocess
 
 import pytest
 
-from codex_dobby_mcp.codex_cli import build_codex_command
-from codex_dobby_mcp.models import InvocationRequest, ToolName
-from codex_dobby_mcp.server import create_runner
+from dobby_subagent_mcp.backends.codex.command import build_codex_command
+from dobby_subagent_mcp.models import InvocationRequest, ToolName
+from dobby_subagent_mcp.server import create_runner
 
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # danger is only exposed on the mutating tools, so only those combinations
 # exist to test; generating the impossible ones just to skip them would leave
@@ -37,7 +35,7 @@ def _accepted_flags(codex_binary: str) -> set[str]:
 @pytest.mark.live
 @pytest.mark.parametrize(("tool", "danger"), _FLAG_CASES)
 def test_generated_flags_are_accepted_by_the_installed_codex(
-    codex_binary: str, tool: ToolName, danger: bool
+    codex_binary: str, tool: ToolName, danger: bool, tmp_path: Path
 ) -> None:
     """Every flag Dobby emits must exist in the installed codex CLI.
 
@@ -46,12 +44,18 @@ def test_generated_flags_are_accepted_by_the_installed_codex(
     happily asserted the flag was present. Unit tests cannot catch that; only
     the real CLI can say what it accepts.
     """
-    runner = create_runner(REPO_ROOT)
+    # A throwaway repository: preparing a run creates .dobby/runs/<id>, which
+    # must never accumulate in the real checkout.
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True, timeout=60)
+    repo_root = repo_root.resolve()
+    runner = create_runner()
     spec = runner.prepare(
         tool,
-        InvocationRequest(
+        InvocationRequest(provider="codex", model="gpt-6.1-sol",
             prompt="flag surface check",
-            repo_root=str(REPO_ROOT),
+            repo_root=str(repo_root),
             danger=danger,
         ),
     )

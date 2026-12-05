@@ -1,19 +1,20 @@
 [project]
-name = "codex-dobby-mcp"
-version = "0.1.4"
-description = "Local stdio MCP delegation server that routes Claude-orchestrated tasks through codex exec"
+name = "dobby-subagent-mcp"
+version = "0.2.0"
+description = "Local stdio MCP server that delegates scoped tasks to Codex or Gemini (Antigravity) worker subagents"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
     { name = "Avery Levitt", email = "avery23@gmail.com" }
 ]
-keywords = ["mcp", "codex", "claude", "automation", "developer-tools"]
+keywords = ["mcp", "codex", "gemini", "antigravity", "subagent", "claude", "automation", "developer-tools"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -29,12 +30,12 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Averyy/codex-dobby-mcp"
-Repository = "https://github.com/Averyy/codex-dobby-mcp"
-Issues = "https://github.com/Averyy/codex-dobby-mcp/issues"
+Homepage = "https://github.com/Averyy/dobby-subagent-mcp"
+Repository = "https://github.com/Averyy/dobby-subagent-mcp"
+Issues = "https://github.com/Averyy/dobby-subagent-mcp/issues"
 
 [project.scripts]
-codex-dobby-mcp = "codex_dobby_mcp.server:main"
+dobby-subagent-mcp = "dobby_subagent_mcp.server:main"
 
 [build-system]
 requires = ["uv_build>=0.11.6,<0.12.0"]
@@ -70,8 +71,8 @@ asyncio_mode = "auto"
 # that silently drops out of the CI live lane's `-m` selection.
 addopts = ["--strict-markers"]
 markers = [
-    "live: tests that exercise the real codex CLI; skipped when it is absent unless DOBBY_REQUIRE_LIVE=1 makes that a failure",
-    "live_auth: live tests that additionally need an authenticated Codex CLI; opt in with CODEX_DOBBY_RUN_LIVE_V2=1, never run in CI",
+    "live: tests that exercise a real worker CLI (codex or agy); skipped when it is absent, except that DOBBY_REQUIRE_LIVE=1 fails the skip of any live test not also marked live_auth",
+    "live_auth: live tests that also need a signed-in worker CLI; opt in with DOBBY_RUN_LIVE_V2=1 (Codex) or DOBBY_RUN_LIVE_GEMINI=1 (Gemini); never run in CI, and DOBBY_REQUIRE_LIVE does not fail their skips",
 ]
 
 [tool.uv.build-backend]

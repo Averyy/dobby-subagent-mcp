@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from codex_dobby_mcp.models import (
+from fake_process import StreamingFake
+from dobby_subagent_mcp import repo_state as repo_state_module
+from dobby_subagent_mcp.models import (
     AsyncRunState,
     InvocationRequest,
     ReviewAgent,
@@ -18,8 +20,13 @@ from codex_dobby_mcp.models import (
     StopReason,
     ToolName,
 )
-from codex_dobby_mcp.review_agents import review_agents_root
-from codex_dobby_mcp.runner import CodexRunner, _build_repo_snapshot
+from dobby_subagent_mcp.review_agents import review_agent_assets_root
+from dobby_subagent_mcp.runner import (
+    DobbyRunner,
+)
+from dobby_subagent_mcp.repo_state import (
+    _build_repo_snapshot,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +39,7 @@ def stub_snapshot_helper(monkeypatch: pytest.MonkeyPatch) -> None:
             use_metadata_fingerprints=use_metadata_fingerprints,
         )
 
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)
 
 
 @pytest.fixture(autouse=True)
@@ -59,18 +66,17 @@ def _make_repo(tmp_path: Path, *, with_initial_commit: bool = True) -> Path:
     return repo_root
 
 
-def _make_runner(repo_root: Path) -> CodexRunner:
+def _make_runner(repo_root: Path) -> DobbyRunner:
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    return CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    return DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
 
-class _FakeProcess:
+class _FakeProcess(StreamingFake):
     """Minimal subprocess stand-in used by these tests.
 
     The simple stdin/stdout/stderr-less surface routes the runner into its
@@ -99,7 +105,6 @@ def _worker_payload(**overrides: object) -> dict[str, object]:
         "warnings": [],
         "refused": False,
         "file_diffs": [],
-        "review_execution": None,
     }
     payload.update(overrides)
     return payload
@@ -122,7 +127,7 @@ def _install_fake_codex(
         output_path.write_text(json.dumps(payload), encoding="utf-8")
         return _FakeProcess(returncode=returncode, stderr=stderr)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
 
 # --- stop_reason ----------------------------------------------------------
@@ -134,7 +139,7 @@ async def test_stop_reason_end_turn_on_clean_run(tmp_path: Path, monkeypatch: py
     runner = _make_runner(repo_root)
     _install_fake_codex(monkeypatch)
 
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.SUCCESS
     assert result.stop_reason == StopReason.END_TURN
@@ -155,7 +160,7 @@ async def test_stop_reason_refusal_when_worker_signals_refused(
         ),
     )
 
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="something"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="something"))
 
     assert result.status == RunStatus.SUCCESS
     assert result.stop_reason == StopReason.REFUSAL
@@ -172,9 +177,9 @@ async def test_stop_reason_error_on_nonzero_exit(
         # do not write last_message — codex failed before producing one
         return _FakeProcess(returncode=2, stderr=b"boom\n")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.ERROR
     assert result.stop_reason == StopReason.ERROR
@@ -185,23 +190,31 @@ async def test_stop_reason_cancelled_in_placeholder_stub(tmp_path: Path) -> None
     repo_root = _make_repo(tmp_path)
     runner = _make_runner(repo_root)
 
+    in_flight: list[dict] = []
+
     async def cancel_immediately(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        (run_dir,) = (repo_root / ".dobby" / "runs").iterdir()
+        in_flight.append(json.loads((run_dir / "result.json").read_text(encoding="utf-8")))
         raise asyncio.CancelledError()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner._create_process_with_deadline", cancel_immediately)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._create_process_with_deadline", cancel_immediately)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+            await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
-    runs_root = repo_root / ".codex-dobby" / "runs"
+    # While the run is in flight, only the placeholder exists.
+    assert in_flight[0]["result_state"] == ResultArtifactState.PLACEHOLDER.value
+    assert in_flight[0]["stop_reason"] == StopReason.CANCELLED.value
+    # A clean cancel then leaves a final result, so a placeholder means an uncontrolled death.
+    runs_root = repo_root / ".dobby" / "runs"
     run_dirs = list(runs_root.iterdir())
     assert len(run_dirs) == 1
-    stub = json.loads((run_dirs[0] / "result.json").read_text(encoding="utf-8"))
-    assert stub["result_state"] == ResultArtifactState.PLACEHOLDER.value
-    assert stub["stop_reason"] == StopReason.CANCELLED.value
+    final = json.loads((run_dirs[0] / "result.json").read_text(encoding="utf-8"))
+    assert final["result_state"] == ResultArtifactState.FINAL.value
+    assert final["stop_reason"] == StopReason.CANCELLED.value
 
 
 @pytest.mark.asyncio
@@ -225,10 +238,11 @@ async def test_readonly_external_worktree_changes_are_warning_only(
     # Worker output reports no files_changed (it's a read-only research run)
     # so any wrapper-detected changes must have come from outside codex.
     _install_fake_codex(monkeypatch, side_effect=touch_file_during_run)
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.SUCCESS
     assert result.stop_reason == StopReason.END_TURN
+    assert result.sandbox_violations == []
     assert any(
         "External worktree changes observed during the run" in w
         for w in result.warnings
@@ -250,10 +264,13 @@ async def test_readonly_with_worker_claimed_changes_is_sandbox_violation(
 
     payload = _worker_payload(files_changed=["claimed.txt"])
     _install_fake_codex(monkeypatch, side_effect=write_and_claim, worker_payload=payload)
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.ERROR
     assert result.stop_reason == StopReason.SANDBOX_VIOLATION
+    assert result.sandbox_violations == [
+        "Read-only tool reported worktree changes the wrapper also observed: claimed.txt"
+    ]
 
 
 @pytest.mark.asyncio
@@ -262,7 +279,7 @@ async def test_background_failure_response_sets_stop_reason(
 ) -> None:
     """BackgroundRunManager fallback for a runner exception must populate
     stop_reason — otherwise wait_run callers see status=error/stop_reason=None."""
-    from codex_dobby_mcp.background_runs import BackgroundRunManager
+    from dobby_subagent_mcp.background_runs import BackgroundRunManager
 
     repo_root = _make_repo(tmp_path)
     runner = _make_runner(repo_root)
@@ -271,9 +288,9 @@ async def test_background_failure_response_sets_stop_reason(
     async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("simulated codex spawn failure")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    spec = runner.prepare(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    spec = runner.prepare(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     handle = manager.start(spec)
     lookup = await manager.wait(
         spec.repo_root,
@@ -290,7 +307,7 @@ async def test_background_failure_response_sets_stop_reason(
 
     review_spec = runner.prepare(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review",
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         ),
@@ -308,7 +325,7 @@ async def test_background_failure_response_sets_stop_reason(
 @pytest.mark.asyncio
 async def test_stop_reason_field_is_optional_on_legacy_responses() -> None:
     """RunLookupResponse must validate when stop_reason is absent (older artifacts)."""
-    from codex_dobby_mcp.models import AsyncRunState, RunLookupResponse
+    from dobby_subagent_mcp.models import AsyncRunState, RunLookupResponse
 
     payload = {
         "task_id": "abc",
@@ -340,7 +357,7 @@ async def test_file_diffs_capture_modified_file(
 
     _install_fake_codex(monkeypatch, side_effect=mutate_file)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rewrite hello"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rewrite hello"))
 
     assert result.status == RunStatus.SUCCESS
     assert any(diff.path.endswith("hello.py") for diff in result.file_diffs)
@@ -363,7 +380,7 @@ async def test_file_diffs_capture_new_file(
 
     _install_fake_codex(monkeypatch, side_effect=create_file)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="add a file"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="add a file"))
 
     assert result.status == RunStatus.SUCCESS
     diff = next((d for d in result.file_diffs if d.path.endswith("fresh.txt")), None)
@@ -390,7 +407,7 @@ async def test_file_diffs_capture_deleted_file(
 
     _install_fake_codex(monkeypatch, side_effect=delete_file)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rm old"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rm old"))
 
     assert result.status == RunStatus.SUCCESS
     diff = next((d for d in result.file_diffs if d.path.endswith("old.txt")), None)
@@ -416,7 +433,7 @@ async def test_file_diffs_truncate_binary_file(
 
     _install_fake_codex(monkeypatch, side_effect=mutate_blob)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rewrite blob"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rewrite blob"))
 
     diff = next((d for d in result.file_diffs if d.path.endswith("blob.bin")), None)
     assert diff is not None
@@ -429,9 +446,8 @@ async def test_file_diffs_truncate_binary_file(
 async def test_file_diffs_truncate_oversize_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from codex_dobby_mcp import runner as runner_module
 
-    monkeypatch.setattr(runner_module, "_FILE_DIFF_MAX_BYTES", 64)
+    monkeypatch.setattr(repo_state_module, "_FILE_DIFF_MAX_BYTES", 64)
 
     repo_root = _make_repo(tmp_path)
     big = repo_root / "big.txt"
@@ -446,7 +462,7 @@ async def test_file_diffs_truncate_oversize_file(
 
     _install_fake_codex(monkeypatch, side_effect=mutate_big)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rewrite big"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rewrite big"))
 
     diff = next((d for d in result.file_diffs if d.path.endswith("big.txt")), None)
     assert diff is not None
@@ -463,7 +479,7 @@ async def test_file_diffs_empty_for_read_only_tool(
     runner = _make_runner(repo_root)
     _install_fake_codex(monkeypatch)
 
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.file_diffs == []
 
@@ -481,7 +497,7 @@ async def test_file_diffs_serialize_with_camelcase_aliases(
 
     _install_fake_codex(monkeypatch, side_effect=create_file)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="add alias"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="add alias"))
 
     diff = next((d for d in result.file_diffs if d.path.endswith("alias_check.txt")), None)
     assert diff is not None
@@ -516,7 +532,7 @@ async def test_result_json_artifact_uses_camelcase_for_file_diffs(
         target.write_text("second\n", encoding="utf-8")
 
     _install_fake_codex(monkeypatch, side_effect=mutate)
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rewrite"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rewrite"))
 
     result_json_path = Path(result.artifact_paths["result_json"])
     on_disk = json.loads(result_json_path.read_text(encoding="utf-8"))
@@ -534,9 +550,8 @@ async def test_file_diffs_merges_worker_supplied_diff_when_wrapper_truncates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Worker-reported old/new text fills in for files the wrapper had to truncate."""
-    from codex_dobby_mcp import runner as runner_module
 
-    monkeypatch.setattr(runner_module, "_FILE_DIFF_MAX_BYTES", 64)
+    monkeypatch.setattr(repo_state_module, "_FILE_DIFF_MAX_BYTES", 64)
 
     repo_root = _make_repo(tmp_path)
     huge = repo_root / "huge.txt"
@@ -562,7 +577,7 @@ async def test_file_diffs_merges_worker_supplied_diff_when_wrapper_truncates(
 
     _install_fake_codex(monkeypatch, side_effect=mutate, worker_payload=worker_payload)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="rewrite huge"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="rewrite huge"))
 
     diff = next((d for d in result.file_diffs if d.path.endswith("huge.txt")), None)
     assert diff is not None

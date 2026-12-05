@@ -1,0 +1,343 @@
+"""Live model catalogs, read from each worker CLI.
+
+Dobby carries no model list. Every model and effort level comes from the CLI
+that will run it, so a new release needs no Dobby change. The "suggested" model
+comes from the user's own CLI settings, falling back to the catalog's ordering.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from threading import Lock, Thread
+import time
+
+from dobby_subagent_mcp.errors import InvocationValidationError
+from dobby_subagent_mcp.models import DEFAULT_REASONING_EFFORT, Provider
+from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_codex_config_path
+
+
+CATALOG_TTL_SECONDS = 600.0
+CATALOG_COMMAND_TIMEOUT_SECONDS = 30.0
+# How long server startup waits for the catalogs it advertises in its
+# instructions. A provider still loading is named as such; its load finishes
+# in the background and fills the cache list_models reads.
+STARTUP_CATALOG_TIMEOUT_SECONDS = 10.0
+_GEMINI_LINE_RE = re.compile(r"^(?P<slug>[a-z0-9][a-z0-9.\-]*)\s+(?P<label>\S.*?)\s*$")
+_GEMINI_EFFORT_SUFFIX_RE = re.compile(r"^(?P<family>.+)-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$")
+_GEMINI_LABEL_EFFORT_RE = re.compile(r"^(?P<name>.*?)\s*\([^()]*\)$")
+_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+class CatalogError(RuntimeError):
+    """A provider's catalog could not be read or understood."""
+
+
+@dataclass(frozen=True)
+class ModelOption:
+    model: str
+    efforts: tuple[str, ...]
+    description: str
+
+
+@dataclass(frozen=True)
+class Catalog:
+    provider: Provider
+    models: tuple[ModelOption, ...]
+    suggested_model: str
+
+    def find(self, model: str) -> ModelOption | None:
+        return next((option for option in self.models if option.model == model), None)
+
+    def describe(self) -> str:
+        parts = []
+        for option in self.models:
+            marker = " (suggested)" if option.model == self.suggested_model else ""
+            parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]")
+        return f"{self.provider.value}: " + "; ".join(parts)
+
+
+def _ordered_efforts(efforts: set[str] | list[str]) -> tuple[str, ...]:
+    unique = list(dict.fromkeys(efforts))
+    return tuple(
+        sorted(unique, key=lambda e: _EFFORT_ORDER.index(e) if e in _EFFORT_ORDER else len(_EFFORT_ORDER))
+    )
+
+
+def _codex_priority_key(entry: dict) -> tuple[int, float]:
+    """Numeric priorities first, ascending; missing or non-numeric ones last."""
+    priority = entry.get("priority")
+    if isinstance(priority, (int, float)) and not isinstance(priority, bool):
+        return (0, priority)
+    return (1, 0.0)
+
+
+def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Catalog:
+    """Parse the JSON printed by ``codex debug models``."""
+    try:
+        entries = json.loads(payload)["models"]
+        listed = [entry for entry in entries if entry.get("visibility") != "hide"]
+        listed.sort(key=_codex_priority_key)
+        options = tuple(
+            ModelOption(
+                model=str(entry["slug"]),
+                efforts=_ordered_efforts([str(level["effort"]) for level in entry["supported_reasoning_levels"]]),
+                description=str(entry.get("description") or ""),
+            )
+            for entry in listed
+        )
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
+        raise CatalogError(f"Unrecognised `codex debug models` output: {type(exc).__name__}: {exc}") from exc
+    if not options:
+        raise CatalogError("`codex debug models` listed no visible models")
+    names = {option.model for option in options}
+    suggested = configured_model if configured_model in names else options[0].model
+    return Catalog(Provider.CODEX, options, suggested)
+
+
+def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> Catalog:
+    """Parse the two-column text printed by ``agy models``.
+
+    Each Gemini model appears once per effort as ``<family>-<effort>``. Entries
+    without an effort suffix are orchestrators that run their own subagents,
+    and non-Gemini models are not offered. The format is plain text, so any
+    line that does not fit is an error, not something to skip over.
+    """
+    efforts: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
+    label_families: dict[str, str] = {}
+    for raw in payload.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Fetching "):
+            continue
+        match = _GEMINI_LINE_RE.match(line)
+        if match is None:
+            raise CatalogError(f"Unrecognised `agy models` line: {line!r}")
+        slug, label = match["slug"], match["label"]
+        suffix = _GEMINI_EFFORT_SUFFIX_RE.match(slug)
+        if suffix is None or not slug.startswith("gemini-"):
+            continue
+        family = suffix["family"]
+        efforts.setdefault(family, []).append(suffix["effort"])
+        named = _GEMINI_LABEL_EFFORT_RE.match(label)
+        labels.setdefault(family, named["name"] if named else label)
+        label_families[label] = family
+    if not efforts:
+        raise CatalogError("`agy models` listed no Gemini models with effort levels")
+    options = tuple(
+        ModelOption(model=family, efforts=_ordered_efforts(levels), description=labels[family])
+        for family, levels in efforts.items()
+    )
+    suggested = label_families.get(configured_label or "", options[0].model)
+    return Catalog(Provider.GEMINI, options, suggested)
+
+
+def _configured_codex_model() -> str | None:
+    config = user_codex_config_path()
+    payload, _issue = parse_toml_config(read_user_config(config), str(config))
+    value = payload.get("model") if payload is not None else None
+    return value if isinstance(value, str) else None
+
+
+def _configured_gemini_label() -> str | None:
+    settings = Path("~/.gemini/antigravity-cli/settings.json").expanduser()
+    read = read_user_config(settings)
+    if read.data is None:
+        return None
+    try:
+        value = json.loads(read.data.decode("utf-8")).get("model")
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+# Catalog CLIs running right now. They run in threads that cannot be
+# cancelled, so a server shutting down kills them instead of waiting.
+_probes: set[subprocess.Popen] = set()
+_probes_lock = Lock()
+
+
+def _running_probes() -> list[subprocess.Popen]:
+    with _probes_lock:
+        return list(_probes)
+
+
+def kill_catalog_probes() -> None:
+    """Kill every catalog CLI still running; its caller then sees a CatalogError."""
+    for process in _running_probes():
+        with suppress(OSError):
+            process.kill()
+
+
+def _run_catalog_command(argv: list[str]) -> str:
+    """Run a catalog command from a fresh empty private directory.
+
+    Never the server's cwd, which is usually the user's repository: ``agy``
+    starts MCP servers its workspace declares, outside any sandbox.
+    """
+    spelled = " ".join(argv)
+    try:
+        with tempfile.TemporaryDirectory(prefix="dobby-catalog-", ignore_cleanup_errors=True) as neutral:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, cwd=neutral,
+            )
+            with _probes_lock:
+                _probes.add(process)
+            try:
+                stdout, stderr = process.communicate(timeout=CATALOG_COMMAND_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            finally:
+                with _probes_lock:
+                    _probes.discard(process)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CatalogError(f"Could not run `{spelled}`: {exc}") from exc
+    if process.returncode != 0:
+        detail = (stderr.strip() or stdout.strip()).splitlines()[-1:] or ["no output"]
+        raise CatalogError(f"`{spelled}` exited {process.returncode}: {detail[0]}")
+    return stdout
+
+
+def load_codex_catalog(binary: str) -> Catalog:
+    return parse_codex_catalog(_run_catalog_command([binary, "debug", "models"]), _configured_codex_model())
+
+
+def load_gemini_catalog(binary: str) -> Catalog:
+    if sys.platform != "darwin":
+        raise CatalogError("the gemini provider is macOS only")
+    return parse_gemini_catalog(_run_catalog_command([binary, "models"]), _configured_gemini_label())
+
+
+class CatalogService:
+    """Cache each provider's catalog and validate callers' choices against it."""
+
+    def __init__(
+        self,
+        loaders: dict[Provider, Callable[[], Catalog]],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._loaders = loaders
+        self._clock = clock
+        self._cache: dict[Provider, tuple[float, Catalog]] = {}
+        self._lock = Lock()
+        # One load per provider at a time: a caller arriving mid-load waits
+        # for that load's result instead of starting another CLI.
+        self._loading = {provider: Lock() for provider in loaders}
+
+    @property
+    def providers(self) -> tuple[Provider, ...]:
+        return tuple(self._loaders)
+
+    def get(self, provider: Provider) -> Catalog:
+        with self._loading[provider]:
+            with self._lock:
+                cached = self._cache.get(provider)
+                if cached is not None and self._clock() - cached[0] < CATALOG_TTL_SECONDS:
+                    return cached[1]
+            catalog = self._loaders[provider]()
+            with self._lock:
+                self._cache[provider] = (self._clock(), catalog)
+            return catalog
+
+    def _describe_one(self, provider: Provider) -> str:
+        try:
+            return self.get(provider).describe()
+        except CatalogError as exc:
+            return f"{provider.value}: unavailable ({exc})"
+
+    def describe(self) -> str:
+        return "\n".join(self._describe_one(provider) for provider in self.providers)
+
+    def describe_at_startup(self, timeout_seconds: float = STARTUP_CATALOG_TIMEOUT_SECONDS) -> str:
+        """Describe every provider, loading all of them at once for at most ``timeout_seconds``.
+
+        A provider not ready by then is named as still loading, with a pointer
+        to list_models; its load carries on in a daemon thread and fills the
+        cache.
+        """
+        described: dict[Provider, str] = {}
+        guard = Lock()
+
+        def load(provider: Provider) -> None:
+            line = self._describe_one(provider)
+            with guard:
+                described[provider] = line
+
+        threads = [
+            Thread(target=load, args=(provider,), name=f"dobby-catalog-{provider.value}", daemon=True)
+            for provider in self.providers
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + timeout_seconds
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        with guard:
+            return "\n".join(
+                described.get(
+                    provider,
+                    f"{provider.value}: still loading when the server started; call list_models for its options",
+                )
+                for provider in self.providers
+            )
+
+    def resolve_provider(self, provider: str, *, show_options: bool) -> Provider:
+        """The configured provider named ``provider``, or a validation error saying why not."""
+        try:
+            chosen: Provider | None = Provider(provider)
+        except ValueError:
+            chosen = None
+        if chosen is not None and chosen in self._loaders:
+            return chosen
+        problem = (
+            f"Unknown provider `{provider}`"
+            if chosen is None
+            else f"Provider `{provider}` is not available in this server"
+        )
+        known = ", ".join(f"`{p.value}`" for p in self.providers)
+        options = f" Options:\n{self.describe()}" if show_options else ""
+        raise InvocationValidationError(f"{problem}. Choose one of {known}.{options}")
+
+    def choose(
+        self,
+        provider: str | None,
+        model: str | None,
+        reasoning_effort: str | None,
+    ) -> tuple[Provider, str, str]:
+        """Validate one caller's choice. Nothing is inferred or substituted."""
+        known = ", ".join(f"`{p.value}`" for p in self.providers)
+        if not provider:
+            raise InvocationValidationError(
+                f"provider is required. Choose one of {known}, then a model. Options:\n{self.describe()}"
+            )
+        chosen = self.resolve_provider(provider, show_options=True)
+        try:
+            catalog = self.get(chosen)
+        except CatalogError as exc:
+            raise InvocationValidationError(f"The {chosen.value} model catalog is unavailable: {exc}") from exc
+        if not model:
+            raise InvocationValidationError(f"model is required. Options:\n{catalog.describe()}")
+        option = catalog.find(model)
+        if option is None:
+            raise InvocationValidationError(
+                f"Unknown {chosen.value} model `{model}`. Options:\n{catalog.describe()}"
+            )
+        effort = reasoning_effort or DEFAULT_REASONING_EFFORT
+        if effort not in option.efforts:
+            levels = ", ".join(f"`{e}`" for e in option.efforts)
+            source = "" if reasoning_effort else " (the default)"
+            raise InvocationValidationError(
+                f"`{model}` does not support reasoning_effort `{effort}`{source}. Supported: {levels}."
+            )
+        return chosen, model, effort

@@ -1,12 +1,56 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import suppress
 import os
+from pathlib import Path
+import pwd
 import shutil
 import tempfile
+import threading
 
 import pytest
 
-from codex_dobby_mcp.models import RECURSION_GUARD_ENV
+from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
+from dobby_subagent_mcp.catalog import Catalog, CatalogService, ModelOption
+from dobby_subagent_mcp.models import RECURSION_GUARD_ENV, Provider
+
+
+def call_unless_blocked(call: Callable[[], object], fifo: Path, timeout: float = 10.0) -> object:
+    """``call()``'s result, or the exception it raised, failing the test if it blocks on ``fifo``.
+
+    A read of a FIFO with no writer waits forever, so the call runs in a
+    thread: a regression fails in seconds instead of hanging pytest. The
+    timeout is far above the milliseconds a non-blocking call takes, so a
+    loaded machine does not fail it. On a timeout the FIFO is opened for
+    writing and closed, which releases the blocked reader.
+    """
+    outcome: list[object] = []
+
+    def target() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:  # handed back to the test
+            outcome.append(exc)
+
+    thread = threading.Thread(target=target, name="call-unless-blocked", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        with suppress(OSError):
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        thread.join(timeout)
+        pytest.fail(f"blocked on the FIFO {fifo} for {timeout:g} s")
+    return outcome[0]
+
+
+# Root reads and searches whatever the mode bits say, so a test that makes
+# a path unreadable with chmod cannot fail anything when run as root.
+needs_enforced_permissions = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root ignores the permission bits this test removes"
+)
 
 
 def _live_lane_required() -> bool:
@@ -93,23 +137,122 @@ def _clear_ambient_recursion_guard(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(RECURSION_GUARD_ENV, raising=False)
 
 
+_REAL_USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
 @pytest.fixture(autouse=True)
-def _contained_private_runtime_root(
+def _contained_private_runtime(
+    request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Keep private child runtimes out of the shared system temp.
+    """Keep private runtimes and temp files out of the real user's directories.
 
-    ``private_runtime_root`` defaults to ``tempfile.gettempdir()``, so any test
-    that drives a real run puts a credential-shaped directory there. Most are
-    cleaned on the way out, but the tests that deliberately simulate a failed
-    private-runtime deletion cannot be — that is the state they are asserting —
-    so each suite run left two behind in a location shared with everything else
-    on the machine.
+    ``tempfile.tempdir`` is redirected so nothing a test creates through
+    ``tempfile`` lands in the machine's shared temp. Only ``tempfile.tempdir``,
+    not ``TMPDIR``: some tests assert on ``TMPDIR`` directly when resolving
+    reverse-engineer writable roots.
 
-    Only ``tempfile.tempdir`` is redirected, not ``TMPDIR``: some tests assert
-    on ``TMPDIR`` directly when resolving reverse-engineer writable roots.
+    Both providers put a credential-bearing runtime under the user's cache
+    directory (``~/Library/Caches/dobby``). A test that does not fake HOME gets
+    a test-owned base instead. One that names the real home explicitly (only
+    the Gemini runtime does, and it would link the real keychain folder)
+    fails. pytest's own temp tree stands in for the user's cache directory, so
+    it is exempt from the temp refusal (on Linux it lives under /tmp); the
+    redirected ``tempfile`` directory still is not.
+
+    The guard uses its own ``MonkeyPatch`` so a test calling
+    ``monkeypatch.undo()`` (which also reverts a fixture's ``HOME``) cannot
+    remove it.
     """
-    monkeypatch.setattr(
-        tempfile, "tempdir", str(tmp_path_factory.mktemp("private-runtime"))
+    redirected_temp = tmp_path_factory.mktemp("private-runtime")
+    monkeypatch.setattr(tempfile, "tempdir", str(redirected_temp))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
+    contained_base = tmp_path_factory.mktemp("runtime-cache") / "dobby"
+    basetemp = tmp_path_factory.getbasetemp().resolve()
+    redirected_temp = redirected_temp.resolve()
+    original_base = paths_module.private_runtime_base
+    original_inside_temp = paths_module.is_inside_temp
+
+    def guarded_base(user_home: Path | None = None) -> Path:
+        base = original_base(user_home)
+        if _within(base.resolve(), _REAL_USER_HOME):
+            if user_home is not None:
+                pytest.fail(f"test reached the real user's private runtime base under {_REAL_USER_HOME}")
+            return contained_base
+        return base
+
+    def inside_temp(path: Path) -> bool:
+        resolved = path.resolve()
+        if _within(resolved, basetemp) and not _within(resolved, redirected_temp):
+            return False
+        return original_inside_temp(path)
+
+    guard = pytest.MonkeyPatch()
+    guard.setattr(paths_module, "private_runtime_base", guarded_base)
+    guard.setattr(paths_module, "is_inside_temp", inside_temp)
+    try:
+        yield
+    finally:
+        guard.undo()
+
+
+def static_catalogs() -> CatalogService:
+    """Fixed catalogs, so server tests never run a worker CLI."""
+    efforts = ("low", "medium", "high")
+
+    def catalog(provider: Provider, *models: str):
+        options = tuple(ModelOption(model, efforts, f"{model} description") for model in models)
+        return lambda: Catalog(provider, options, models[0])
+
+    return CatalogService(
+        {
+            Provider.CODEX: catalog(Provider.CODEX, "test-model", "gpt-x"),
+            Provider.GEMINI: catalog(Provider.GEMINI, "gemini-test"),
+        }
     )
+
+
+@pytest.fixture(autouse=True)
+def _static_model_catalogs(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(server_module, "create_catalogs", static_catalogs)
+
+
+@pytest.fixture(autouse=True)
+def _accepted_codex_version(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Skip the ``codex --version`` gate the Codex worker runs before every run.
+
+    Runner tests launch fake processes (or patch subprocess creation globally),
+    which would otherwise answer the version probe. Only the worker's reference
+    is replaced: tests of the gate itself call it from its own module, or put
+    it back on the worker.
+    """
+    if request.node.get_closest_marker("live") is not None:
+        return
+
+    async def accepted(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(codex_worker_module, "ensure_codex_ready", accepted)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_codex_home(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+):
+    """Point CODEX_HOME at an empty test directory unless a test sets its own.
+
+    Codex runs copy ``$CODEX_HOME/config.toml`` into their private runtime and
+    read it (MCP servers, credential storage), so without this a test would
+    read the user's real ``~/.codex`` and behave differently on every machine.
+    """
+    if request.node.get_closest_marker("live") is not None:
+        return
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))

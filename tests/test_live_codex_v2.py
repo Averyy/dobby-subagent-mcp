@@ -6,17 +6,17 @@ import shutil
 
 import pytest
 
-from codex_dobby_mcp.models import (
+from dobby_subagent_mcp.models import (
     InvocationRequest,
     ReviewAgent,
     ReviewExecutionEvidence,
     RunStatus,
     ToolName,
 )
-from codex_dobby_mcp.server import create_runner
+from dobby_subagent_mcp.server import create_runner
 
 
-RUN_LIVE_V2 = os.environ.get("CODEX_DOBBY_RUN_LIVE_V2") == "1"
+RUN_LIVE_V2 = os.environ.get("DOBBY_RUN_LIVE_V2") == "1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,21 +24,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.live_auth
 @pytest.mark.skipif(
     not RUN_LIVE_V2,
-    reason="set CODEX_DOBBY_RUN_LIVE_V2=1 to use the authenticated Codex CLI",
+    reason="set DOBBY_RUN_LIVE_V2=1 to use the authenticated Codex CLI",
 )
 @pytest.mark.asyncio
 async def test_authenticated_codex_cli_multi_agent_v2_smoke() -> None:
     codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
     assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
-    runner = create_runner(REPO_ROOT)
+    runner = create_runner()
     runner.codex_binary = codex_binary
-    request = InvocationRequest(
+    request = InvocationRequest(provider="codex", model="gpt-6.1-sol",
         prompt=(
             "Perform a narrow read-only smoke review of the MCP version helper. "
             "Return no finding unless there is a concrete defect."
         ),
         repo_root=str(REPO_ROOT),
-        files=["src/codex_dobby_mcp/_version.py"],
+        files=["src/dobby_subagent_mcp/_version.py"],
         timeout_seconds=600,
         agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
     )

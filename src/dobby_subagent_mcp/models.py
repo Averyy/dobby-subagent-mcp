@@ -1,0 +1,515 @@
+from __future__ import annotations
+
+from enum import Enum
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ToolName(str, Enum):
+    PLAN = "plan"
+    RESEARCH = "research"
+    BRAINSTORM = "brainstorm"
+    BUILD = "build"
+    VALIDATE = "validate"
+    REVIEW = "review"
+    REVERSE_ENGINEER = "reverse_engineer"
+
+
+class Provider(str, Enum):
+    """Which worker CLI runs a task. Callers must choose; there is no default."""
+
+    CODEX = "codex"
+    GEMINI = "gemini"
+
+
+class RunStatus(str, Enum):
+    SUCCESS = "success"
+    ERROR = "error"
+
+
+class AsyncRunState(str, Enum):
+    RUNNING = "running"
+    FINISHED = "finished"
+    UNKNOWN = "unknown"
+    NOT_FOUND = "not_found"
+
+
+class ResultArtifactState(str, Enum):
+    PLACEHOLDER = "placeholder"
+    FINAL = "final"
+
+
+class StopReason(str, Enum):
+    """Why a Dobby run ended.
+
+    The first three values are ACP's `StopReason` values of the same names.
+    The rest are Dobby-specific extensions for failure modes ACP doesn't
+    model (the worker was killed by the wrapper, hit a sandbox block, etc.),
+    so a future ACP bridge can pass the overlapping cases through unchanged.
+    """
+
+    END_TURN = "end_turn"
+    REFUSAL = "refusal"
+    CANCELLED = "cancelled"
+    TIMEOUT = "timeout"
+    STALL = "stall"
+    SANDBOX_VIOLATION = "sandbox_violation"
+    ERROR = "error"
+
+
+class Completeness(str, Enum):
+    FULL = "full"
+    PARTIAL = "partial"
+    BLOCKED = "blocked"
+
+
+class ReviewAgent(str, Enum):
+    GENERALIST = "generalist"
+    SECURITY = "security"
+    PERFORMANCE = "performance"
+    ARCHITECTURE = "architecture"
+    CORRECTNESS = "correctness"
+    UX = "ux"
+    REGRESSION = "regression"
+
+
+class ReviewAgentExecutionStatus(str, Enum):
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+
+
+class ReviewOrchestrationProtocol(str, Enum):
+    MULTI_AGENT_V2 = "multi_agent_v2"
+    AGY_SUBAGENTS = "agy_subagents"
+
+
+class ReviewExecutionEvidence(str, Enum):
+    DIRECT_PARENT = "direct_parent"
+    CODEX_SESSION_ROLLOUTS = "codex_session_rollouts"
+    AGY_TRANSCRIPTS = "agy_transcripts"
+
+
+SUPPORTED_REVIEW_AGENT_VALUES = tuple(agent.value for agent in ReviewAgent)
+SUPPORTED_REVIEW_AGENTS_TEXT = ", ".join(SUPPORTED_REVIEW_AGENT_VALUES)
+
+
+def parse_review_agents_input(value: object) -> list[ReviewAgent] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError(
+            f"Review agents must be a list. Supported agents: {SUPPORTED_REVIEW_AGENTS_TEXT}."
+        )
+
+    parsed: list[ReviewAgent] = []
+    invalid: list[str] = []
+    for raw_agent in value:
+        if isinstance(raw_agent, ReviewAgent):
+            parsed.append(raw_agent)
+            continue
+        if not isinstance(raw_agent, str):
+            invalid.append(repr(raw_agent))
+            continue
+
+        cleaned = raw_agent.strip()
+        if not cleaned:
+            invalid.append("<empty>")
+            continue
+        try:
+            parsed.append(ReviewAgent(cleaned))
+        except ValueError:
+            invalid.append(cleaned)
+
+    if invalid:
+        message = (
+            f"Unsupported review agents: {', '.join(invalid)}. "
+            f"Supported agents: {SUPPORTED_REVIEW_AGENTS_TEXT}."
+        )
+        raise ValueError(message)
+
+    return parsed
+
+
+# The one effort default. Model and provider deliberately have none.
+DEFAULT_REASONING_EFFORT = "medium"
+DEFAULT_TIMEOUT_SECONDS = 600
+# Floor for any explicit timeout. The prompt-side exploration tiers assume
+# budgets below this are unreachable, and the README restates the bound, so
+# a drifted copy would either resurrect dead prompt tiers or make the docs
+# lie about what validates.
+MIN_TIMEOUT_SECONDS = 300
+DEFAULT_TOOL_TIMEOUT_SECONDS: dict["ToolName", int] = {}  # populated after ToolName definition
+DOBBY_DIRNAME = ".dobby"
+# Run directories are ``<repo_root>/.dobby/runs/<task id>``.
+RUNS_DIRNAME = "runs"
+DOBBY_GITIGNORE_ENTRY = ".dobby/"
+RECURSION_GUARD_ENV = "DOBBY_ACTIVE"
+# Set in every worker's environment to the run's task id.
+RUN_ID_ENV = "DOBBY_RUN_ID"
+READ_ONLY_TOOLS = frozenset({ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVIEW})
+MUTATING_TOOLS = frozenset({ToolName.BUILD, ToolName.VALIDATE, ToolName.REVERSE_ENGINEER})
+# Sandboxing is the default. `danger=True` selects codex's
+# `danger-full-access` sandbox, so this value is a security boundary and
+# the tool signatures that expose it must not drift from the model.
+DEFAULT_DANGER = False
+# The only tools that may run unsandboxed. Every other tool rejects
+# `danger=true` rather than silently running sandboxed, or, through
+# `start_run(tool="validate")`, unsandboxed.
+DANGER_TOOLS = frozenset({ToolName.BUILD, ToolName.REVERSE_ENGINEER})
+DEFAULT_REVIEW_AGENTS = (ReviewAgent.GENERALIST,)
+DEFAULT_TOOL_TIMEOUT_SECONDS.update({
+    ToolName.PLAN: 600,
+    ToolName.RESEARCH: 1200,
+    ToolName.BRAINSTORM: 600,
+    ToolName.BUILD: 1200,
+    ToolName.VALIDATE: 600,
+    ToolName.REVIEW: 600,
+    ToolName.REVERSE_ENGINEER: 1800,
+})
+# Budget for a multi-agent (v2 orchestrated) review whichever entry point
+# launches it. `review` and `start_run` resolve an omitted timeout through the
+# same helper, so a drifted copy in either tool would silently give one entry
+# point a different budget for identical work.
+MULTI_AGENT_REVIEW_TIMEOUT_SECONDS = 1200
+# How long `wait_run` blocks before returning a still-running lookup. This is
+# published in the tool schema and restated in its prose and the README, so a
+# drifted copy changes how long every omitted-timeout wait blocks with nothing
+# failing.
+DEFAULT_WAIT_RUN_TIMEOUT_SECONDS = 540
+# Upper clamp on `wait_run` blocking, chosen to match Claude Code's
+# MCP_TOOL_TIMEOUT default (100_000_000 ms). Raising it past a client's
+# tools/call ceiling makes long waits die client-side; lowering it silently
+# caps them server-side, so the clamp, the tool prose, and the README must
+# agree.
+MAX_WAIT_RUN_TIMEOUT_SECONDS = 100_000
+
+
+class InvocationRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    # The caller's git worktree, as an absolute path. Required: Dobby never
+    # infers a repository from its own working directory or the prompt.
+    repo_root: str = Field(..., min_length=1)
+    files: list[str] = Field(default_factory=list)
+    important_context: str | None = None
+    timeout_seconds: int = Field(default=DEFAULT_TIMEOUT_SECONDS, ge=MIN_TIMEOUT_SECONDS)
+    extra_roots: list[str] = Field(default_factory=list)
+    provider: Provider | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    agents: list[ReviewAgent] = Field(default_factory=list)
+    danger: bool = DEFAULT_DANGER
+
+    @field_validator("files", "extra_roots")
+    @classmethod
+    def strip_empty_items(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item and item.strip()]
+        return cleaned
+
+    @field_validator("agents", mode="before")
+    @classmethod
+    def parse_agents(cls, value: object) -> list[ReviewAgent]:
+        parsed = parse_review_agents_input(value)
+        return [] if parsed is None else parsed
+
+    @field_validator("prompt")
+    @classmethod
+    def strip_prompt(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Prompt must not be empty")
+        return cleaned
+
+
+class FileDiff(BaseModel):
+    """A single file change captured for a Dobby run.
+
+    Field names mirror ACP's `diff` content shape: `path` is absolute, and
+    `old_text`/`new_text` are `None` for new and deleted files respectively.
+    Serialized with camelCase aliases (`oldText`/`newText`) so downstream
+    ACP consumers can pass the payload through unchanged.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    path: str
+    old_text: str | None = Field(default=None, alias="oldText")
+    new_text: str | None = Field(default=None, alias="newText")
+    truncated: bool = False
+
+
+class ReviewAgentExecution(BaseModel):
+    review_agent: ReviewAgent = Field(
+        description="Canonical review lens represented by this task."
+    )
+    task_name: str = Field(
+        ...,
+        min_length=1,
+        description="Deterministic task name independently correlated with session rollout or transcript evidence.",
+    )
+    status: ReviewAgentExecutionStatus = Field(
+        description="Verified child coverage status; blocked and failed are not usable coverage."
+    )
+    summary: str = Field(
+        ...,
+        min_length=1,
+        description="Short child-result or failure summary reconstructed from verified evidence.",
+    )
+
+
+class ReviewExecutionManifest(BaseModel):
+    protocol: ReviewOrchestrationProtocol = Field(
+        description="Orchestration protocol used for the review."
+    )
+    agents: list[ReviewAgentExecution] = Field(
+        description="One ordered entry per requested review lens, including failed or blocked tasks."
+    )
+
+
+class WorkerResult(BaseModel):
+    summary: str = Field(..., min_length=1)
+    completeness: Completeness
+    important_facts: list[str]
+    next_steps: list[str]
+    files_changed: list[str]
+    warnings: list[str]
+    refused: bool = False
+    file_diffs: list[FileDiff] = Field(default_factory=list)
+
+
+class ReviewDetails(BaseModel):
+    requested_review_agents: list[ReviewAgent] = Field(
+        default_factory=list,
+        description="Raw review lenses supplied by the caller before defaulting and normalization.",
+    )
+    effective_review_agents: list[ReviewAgent] = Field(
+        default_factory=list,
+        description="Normalized review lenses actually executed.",
+    )
+    orchestration_protocol: ReviewOrchestrationProtocol | None = Field(
+        default=None,
+        description="Multi-agent protocol, or null for a direct zero/one-lens review.",
+    )
+    execution_evidence: ReviewExecutionEvidence | None = Field(
+        default=None,
+        description="Evidence source used to establish execution; private Codex session rollouts or agy transcripts are required for verified multi-agent fan-out.",
+    )
+    execution_manifest: ReviewExecutionManifest | None = Field(
+        default=None,
+        description="Per-lens execution state reconstructed from verified evidence.",
+    )
+    manifest_validated: bool = Field(
+        default=False,
+        description="Integrity signal only: true means the manifest matches evidence, not that every lens completed.",
+    )
+    coverage_complete: bool | None = Field(
+        default=None,
+        description="For orchestrated reviews, true only when every selected lens completed; null for direct review.",
+    )
+    completed_agents: int | None = Field(
+        default=None, ge=0, description="Verified completed lens count."
+    )
+    partial_agents: int | None = Field(
+        default=None, ge=0, description="Verified partial lens count."
+    )
+    blocked_agents: int | None = Field(
+        default=None, ge=0, description="Verified blocked lens count."
+    )
+    failed_agents: int | None = Field(
+        default=None, ge=0, description="Verified failed lens count."
+    )
+
+
+class GhidraUsageMode(str, Enum):
+    NOT_CONFIGURED = "not_configured"
+    PRELAUNCH_FAILURE = "prelaunch_failure"
+    NO_ACTIVITY = "no_activity"
+    STARTUP_ONLY = "startup_only"
+    DIRECT_MCP = "direct_mcp"
+    HELPER_FALLBACK = "helper_fallback"
+
+
+class GhidraDetails(BaseModel):
+    configured: bool
+    mode: GhidraUsageMode
+    summary: str
+    mcp_calls: list[str] = Field(default_factory=list)
+    helper_calls: list[str] = Field(default_factory=list)
+
+
+class ReverseEngineerDetails(BaseModel):
+    ghidra: GhidraDetails | None = None
+
+
+class ToolResponse(BaseModel):
+    task_id: str = Field(description="Run id, also the name of the run's directory under .dobby/runs.")
+    tool: ToolName
+    status: RunStatus
+    summary: str = Field(description="The result in brief, or the reason the run failed.")
+    completeness: Completeness = Field(description="full, partial, or blocked when there is no usable result.")
+    important_facts: list[str] = Field(default_factory=list, description="Findings and evidence.")
+    next_steps: list[str] = Field(default_factory=list, description="Suggested follow-up actions.")
+    files_changed: list[str] = Field(default_factory=list, description="Files changed during this run.")
+    file_diffs: list[FileDiff] = Field(
+        default_factory=list, description="One diff per changed file; always empty for read-only tools."
+    )
+    artifact_paths: dict[str, str] = Field(description="Absolute paths of the run's files under .dobby/runs.")
+    sandbox_violations: list[str] = Field(
+        default_factory=list, description="Sandbox or permission problems the run hit, such as denied actions."
+    )
+    repo_root: str
+    exit_code: int | None = Field(default=None, description="The worker's exit code; null when it never ran.")
+    duration_ms: int | None = None
+    warnings: list[str] = Field(default_factory=list, description="Caveats that reduce confidence in the result.")
+    raw_output_available: bool = Field(
+        default=True, description="Whether the worker ran, so stdout.log and stderr.log hold its output."
+    )
+    provider: Provider
+    model: str
+    reasoning_effort: str = Field(
+        description="Effort in effect; a Codex multi-agent review reports its coordinator's `low`."
+    )
+    result_state: ResultArtifactState = Field(
+        default=ResultArtifactState.FINAL,
+        description="final, or placeholder for the stub written at start (left only if the server died).",
+    )
+    stop_reason: StopReason | None = Field(
+        default=None,
+        description=(
+            "Why the run ended: end_turn, refusal, cancelled, timeout, stall (Codex only), "
+            "sandbox_violation or error."
+        ),
+    )
+    review_details: ReviewDetails | None = Field(
+        default=None, description="review only: requested and effective lenses, evidence, and coverage."
+    )
+    reverse_engineer_details: ReverseEngineerDetails | None = Field(
+        default=None, description="reverse_engineer only: whether and how Ghidra was used."
+    )
+
+
+class AsyncRunHandle(BaseModel):
+    task_id: str
+    tool: ToolName
+    state: AsyncRunState
+    summary: str
+    repo_root: str
+    artifact_paths: dict[str, str]
+    provider: Provider
+    model: str
+    reasoning_effort: str
+
+
+class RunLookupResponse(BaseModel):
+    task_id: str
+    state: AsyncRunState = Field(
+        description=(
+            "running (live in this server), finished (final result available), unknown (no readable final "
+            "result), or not_found."
+        )
+    )
+    summary: str
+    repo_root: str
+    provider: Provider | None = None
+    tool: ToolName | None = None
+    status: RunStatus | None = None
+    result_state: ResultArtifactState | None = None
+    stop_reason: StopReason | None = None
+    artifact_paths: dict[str, str] = Field(default_factory=dict)
+    result: ToolResponse | None = Field(default=None, description="The final ToolResponse once finished.")
+    warnings: list[str] = Field(default_factory=list)
+    pending_task_ids: list[str] = Field(
+        default_factory=list,
+        description="wait_run only: runs still unfinished; pass them back as task_ids until this is empty.",
+    )
+
+
+class RunSummary(BaseModel):
+    task_id: str
+    state: AsyncRunState
+    summary: str
+    repo_root: str
+    provider: Provider | None = None
+    tool: ToolName | None = None
+    status: RunStatus | None = None
+    result_state: ResultArtifactState | None = None
+    stop_reason: StopReason | None = None
+
+
+class RunListResponse(BaseModel):
+    repo_root: str
+    runs: list[RunSummary] = Field(default_factory=list)
+
+
+class ModelInfo(BaseModel):
+    model: str = Field(description="The value to pass as model.")
+    reasoning_efforts: list[str] = Field(description="The reasoning_effort values this model accepts.")
+    description: str = ""
+
+
+class ProviderModels(BaseModel):
+    provider: Provider
+    suggested_model: str | None = Field(
+        default=None, description="The model in the user's own CLI settings, else the catalog's first."
+    )
+    models: list[ModelInfo] = Field(default_factory=list)
+    error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")
+
+
+class ModelListResponse(BaseModel):
+    default_reasoning_effort: str = Field(description="Used when a call omits reasoning_effort.")
+    providers: list[ProviderModels]
+
+
+class RunArtifacts(BaseModel):
+    run_dir: Path
+    request_json: Path
+    prompt_txt: Path
+    stdout_log: Path
+    stderr_log: Path
+    last_message_txt: Path
+    result_json: Path
+    output_schema_json: Path
+    events_jsonl: Path
+    # ``(st_dev, st_ino)`` of the run directory Dobby created, so a write
+    # after the worker ran can refuse a directory the worker swapped in. None
+    # for a run looked up by task id, which Dobby only reads.
+    run_dir_identity: tuple[int, int] | None = None
+
+    def as_public_dict(self) -> dict[str, str]:
+        return {
+            "run_dir": str(self.run_dir),
+            "request_json": str(self.request_json),
+            "prompt_txt": str(self.prompt_txt),
+            "stdout_log": str(self.stdout_log),
+            "stderr_log": str(self.stderr_log),
+            "last_message_txt": str(self.last_message_txt),
+            "result_json": str(self.result_json),
+            "output_schema_json": str(self.output_schema_json),
+            "events_jsonl": str(self.events_jsonl),
+        }
+
+
+class ResolvedInvocation(BaseModel):
+    tool: ToolName
+    request: InvocationRequest
+    requested_timeout_seconds: int
+    requested_review_agents: list[ReviewAgent] = Field(default_factory=list)
+    repo_root: Path
+    provider: Provider
+    model: str
+    reasoning_effort: str
+    sandbox_roots: list[Path] = Field(default_factory=list)
+    writable_roots: list[Path] = Field(default_factory=list)
+    advisory_read_only_roots: list[Path] = Field(default_factory=list)
+    fetchaller_available: bool = False
+    ghidra_available: bool = False
+    artifacts: RunArtifacts
+
+
+class RepoSnapshot(BaseModel):
+    head_commit: str | None = None
+    dirty_files: list[str] = Field(default_factory=list)
+    path_fingerprints: dict[str, str | None] = Field(default_factory=dict)

@@ -9,24 +9,27 @@ so the message is often the only surviving account.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 import time
 
 import pytest
 
-from codex_dobby_mcp.models import GhidraUsageMode, InvocationRequest, ToolName
-from codex_dobby_mcp.runner import (
-    _codex_home_permission_issue,
+from dobby_subagent_mcp.models import GhidraUsageMode, InvocationRequest, ToolName
+from dobby_subagent_mcp.backends.codex.diagnostics import (
     _codex_project_trust_warning,
     _collect_sandbox_violations,
-    _extract_access_path,
-    _ghidra_usage_summary,
     _looks_like_code_or_test_snippet,
     _looks_like_json_fragment,
-    _sandbox_violation_from_line,
-    _seconds_remaining,
+    _sandbox_violation_from_text,
+)
+from dobby_subagent_mcp.process import _seconds_remaining
+from dobby_subagent_mcp.repo_state import (
     _snapshot_uses_metadata,
+)
+from dobby_subagent_mcp.reverse_engineer_details import (
+    _ghidra_usage_summary,
 )
 
 
@@ -42,7 +45,7 @@ from codex_dobby_mcp.runner import (
     ],
 )
 def test_real_violations_are_reported_from_stderr(line: str) -> None:
-    assert _sandbox_violation_from_line(line, allow_plain_text=True) is not None
+    assert _sandbox_violation_from_text(line) is not None
 
 
 @pytest.mark.parametrize(
@@ -56,7 +59,7 @@ def test_real_violations_are_reported_from_stderr(line: str) -> None:
     ],
 )
 def test_innocuous_lines_are_not_violations(line: str) -> None:
-    assert _sandbox_violation_from_line(line, allow_plain_text=True) is None
+    assert _sandbox_violation_from_text(line) is None
 
 
 @pytest.mark.parametrize(
@@ -70,7 +73,7 @@ def test_json_fragments_are_recognised(line: str) -> None:
     prose and reported as sandbox violations.
     """
     assert _looks_like_json_fragment(line) is True
-    assert _sandbox_violation_from_line(line, allow_plain_text=True) is None
+    assert _sandbox_violation_from_text(line) is None
 
 
 @pytest.mark.parametrize(
@@ -102,59 +105,95 @@ def test_non_fragments_are_not_misread_as_json(line: str) -> None:
 def test_code_and_test_snippets_are_not_violations(line: str) -> None:
     """A worker printing its own source must not be reported as a violation."""
     assert _looks_like_code_or_test_snippet(line) is True
-    assert _sandbox_violation_from_line(line, allow_plain_text=True) is None
+    assert _sandbox_violation_from_text(line) is None
 
 
-def test_stdout_requires_structured_json_but_stderr_accepts_prose() -> None:
-    """Kills `not allow_plain_text or _looks_like_json_fragment(...)` -> `and`.
-
-    Prose on stdout is worker output, not a sandbox report, so only stderr may
-    contribute plain-text violations.
-    """
-    prose = "sandbox blocked write to /etc/hosts"
-    assert _sandbox_violation_from_line(prose, allow_plain_text=False) is None
-    assert _sandbox_violation_from_line(prose, allow_plain_text=True) == prose
-
-    # `message` is one of the keys the candidate extractor reads; `msg` is not.
-    structured = '{"message": "sandbox denied write to /etc/hosts"}'
-    assert _sandbox_violation_from_line(structured, allow_plain_text=False) is not None
-
-
-def test_a_bare_json_string_payload_is_still_inspected() -> None:
-    """Kills `if not candidates and isinstance(payload, str):` -> `drop not`."""
-    assert _sandbox_violation_from_line(
-        '"sandbox blocked write to /etc/hosts"', allow_plain_text=False
-    ) == "sandbox blocked write to /etc/hosts"
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Rust's io::Error display ends a real denial with a bracket...
+        "touch: /etc/x: Operation not permitted (os error 1)",
+        # ...and a log prefix starts one with a bracket.
+        "[sandbox] denied write to /etc/hosts",
+    ],
+)
+def test_a_denial_bracketed_at_only_one_end_is_still_a_violation(line: str) -> None:
+    """Only a line wrapped in brackets at both ends reads as a code literal."""
+    assert _looks_like_code_or_test_snippet(line) is False
+    assert _sandbox_violation_from_text(line) == line
 
 
-def test_violations_are_deduplicated_across_both_streams() -> None:
-    """Kills `violation is None or violation in seen` -> `and`."""
-    line = "sandbox blocked write to /etc/hosts"
-    out = _collect_sandbox_violations(f"{line}\n{line}\n", "")
-    assert out == [line]
+def _command(status: str, output: str, command: str = "touch /etc/x") -> str:
+    return json.dumps(
+        {
+            "type": "item.completed",
+            "item": {"id": "c", "type": "command_execution", "command": command,
+                     "aggregated_output": output, "exit_code": 1, "status": status},
+        }
+    )
 
-    # The same text on both streams still reports once, and stdout prose is
-    # ignored entirely, so this also pins the allow_plain_text=False call.
-    assert _collect_sandbox_violations(line, line) == [line]
-    assert _collect_sandbox_violations("", line) == []
 
-    # The stdout loop has its own dedupe. Prose there returns None and
-    # short-circuits before the `in seen` test, so only a structured payload
-    # repeated on stdout can pin it.
-    structured = '{"message": "sandbox denied write to /etc/hosts"}'
-    assert _collect_sandbox_violations("", f"{structured}\n{structured}\n") == [
-        "sandbox denied write to /etc/hosts"
+def test_a_declined_command_is_a_violation_whatever_it_printed() -> None:
+    """``declined`` is structural: the command was rejected, not run."""
+    assert _collect_sandbox_violations(_command("declined", "exec command rejected by user\nmore")) == [
+        "Codex declined to run 'touch /etc/x': exec command rejected by user"
+    ]
+    assert _collect_sandbox_violations(_command("declined", "  ")) == [
+        "Codex declined to run 'touch /etc/x': no reason given"
+    ]
+    no_output = json.loads(_command("declined", ""))
+    no_output["item"]["aggregated_output"] = None
+    assert _collect_sandbox_violations(json.dumps(no_output)) == [
+        "Codex declined to run 'touch /etc/x': no reason given"
+    ]
+
+
+@pytest.mark.parametrize(
+    "status, reported",
+    [("failed", True), ("completed", False), ("in_progress", False)],
+)
+def test_only_a_failed_command_output_is_read_for_a_denial(status: str, reported: bool) -> None:
+    """A denial is reported as an ordinary failed command; a command that
+    succeeded while printing the phrase (a grep, a test) is not one."""
+    stdout = _command(status, "touch: /etc/x: Operation not permitted\n")
+
+    assert (_collect_sandbox_violations(stdout) == ["touch: /etc/x: Operation not permitted"]) is reported
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "item.started", "item": {"id": "c", "type": "command_execution", "status": "declined",
+                                          "aggregated_output": "", "command": "x"}},
+        {"type": "item.completed", "item": {"id": "m", "type": "mcp_tool_call", "status": "failed",
+                                            "error": {"message": "sandbox denied write to /etc/x"}}},
+        {"type": "item.completed", "item": "nope"},
+        {"type": "error", "message": "sandbox denied write to /etc/x"},
+    ],
+)
+def test_nothing_but_finished_command_items_is_read(payload: dict) -> None:
+    assert _collect_sandbox_violations(json.dumps(payload)) == []
+
+
+def test_prose_on_either_stream_is_never_a_violation() -> None:
+    """Under --json, stdout is JSONL and exec writes no command output to stderr."""
+    assert _collect_sandbox_violations("sandbox blocked write to /etc/hosts\n") == []
+
+
+def test_violations_are_deduplicated_in_first_seen_order() -> None:
+    first = _command("failed", "sandbox blocked write to /etc/hosts\nsandbox blocked write to /etc/hosts")
+    second = _command("failed", "mkdir: /opt/z: Read-only file system\nsandbox blocked write to /etc/hosts")
+
+    assert _collect_sandbox_violations(f"{first}\n{second}\n") == [
+        "sandbox blocked write to /etc/hosts",
+        "mkdir: /opt/z: Read-only file system",
     ]
 
 
 def test_sandbox_word_needs_a_blocking_verb() -> None:
     """Kills `_contains_word(lower, "sandbox") and (...)` -> `or`."""
-    assert _sandbox_violation_from_line(
-        "sandbox mode is workspace-write", allow_plain_text=True
-    ) is None
-    assert _sandbox_violation_from_line(
-        "sandbox violation while writing", allow_plain_text=True
-    ) is not None
+    assert _sandbox_violation_from_text("sandbox mode is workspace-write") is None
+    assert _sandbox_violation_from_text("sandbox violation while writing") is not None
 
 
 # --------------------------------------------------------- project trust hint
@@ -197,53 +236,6 @@ def test_project_trust_hint_ignores_unrelated_diagnostics_and_source(stderr: str
     assert _codex_project_trust_warning(stderr) is None
 
 
-# ------------------------------------------------- codex home permission hint
-def test_permission_issue_requires_both_a_denial_and_a_codex_home_subject() -> None:
-    """Kills the `any(token in lower ...)` guard and all three `not in` checks.
-
-    This warning was previously emitted for unrelated permission errors, which
-    told users to fix a Codex-home problem they did not have.
-    """
-    # A denial that is not about Codex's own state directory: no warning.
-    assert _codex_home_permission_issue([], stderr="permission denied: /etc/shadow") is None
-    # A Codex-home mention with no denial: no warning.
-    assert _codex_home_permission_issue([], stderr="codex_home is /Users/x/.codex") is None
-
-
-@pytest.mark.parametrize(
-    "text, expect_subject",
-    [
-        ("permission denied reading codex_home at /Users/x/.codex",
-         "its Codex state directory"),
-        ("operation not permitted writing session files at /Users/x/.codex/sessions",
-         "its session files"),
-        ("read-only file system: codex cannot access at /Users/x/.codex",
-         "its Codex state directory"),
-    ],
-)
-def test_permission_issue_names_the_path_and_subject(text: str, expect_subject: str) -> None:
-    message = _codex_home_permission_issue([], stderr=text)
-    assert message is not None
-    assert expect_subject in message
-    assert "/Users/x/.codex" in message
-
-
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("failed at /Users/x/.codex/auth.json", "/Users/x/.codex/auth.json"),
-        ("failed at ~/.codex/sessions", "~/.codex/sessions"),
-        ("trailing punctuation at /tmp/a.", "/tmp/a"),
-        ("no marker but /Users/x/.codex/config.toml here",
-         "/Users/x/.codex/config.toml"),
-        ("nothing path-like at all", None),
-    ],
-)
-def test_access_path_extraction(text: str, expected) -> None:
-    """Kills `if match is None:` -> `is not None` on the fallback pattern."""
-    assert _extract_access_path(text) == expected
-
-
 # ------------------------------------------------------------ ghidra summary
 @pytest.mark.parametrize(
     "mode, fragment",
@@ -280,7 +272,7 @@ def test_seconds_remaining_raises_exactly_at_zero(
     the original and the mutant raise and the case proves nothing.
     """
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner.time.monotonic", lambda: 1000.0
+        "dobby_subagent_mcp.runner.time.monotonic", lambda: 1000.0
     )
     with pytest.raises(asyncio.TimeoutError):
         _seconds_remaining(1000.0)
@@ -315,7 +307,7 @@ def test_blank_file_entries_are_dropped_not_kept_as_empty_strings() -> None:
     An empty path would otherwise survive into `files`, and a whitespace-only
     one would be stripped to "" and then treated as a real path argument.
     """
-    request = InvocationRequest(
+    request = InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol",
         prompt="p",
         files=["  a.py  ", "", "   ", "b.py"],
         extra_roots=["  /tmp/x  ", ""],
@@ -332,7 +324,7 @@ def test_configure_logging_leaves_an_explicit_level_alone() -> None:
     defaulting unconditionally would erase a caller's DEBUG the next time any
     module fetched a logger.
     """
-    from codex_dobby_mcp import logging_utils
+    from dobby_subagent_mcp import logging_utils
 
     logger = logging.getLogger(logging_utils.LOGGER_NAME)
     original_level, original_handlers = logger.level, list(logger.handlers)
@@ -365,7 +357,7 @@ def test_configure_logging_is_idempotent_and_does_not_propagate() -> None:
     reach the root handler and corrupt the stdio transport, and duplicate
     handlers would emit every line twice.
     """
-    from codex_dobby_mcp import logging_utils
+    from dobby_subagent_mcp import logging_utils
 
     logger = logging.getLogger(logging_utils.LOGGER_NAME)
     original_level, original_handlers = logger.level, list(logger.handlers)

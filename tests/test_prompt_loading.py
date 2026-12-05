@@ -1,21 +1,21 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 
-from codex_dobby_mcp.models import DEFAULT_TIMEOUT_SECONDS, InvocationRequest, ReviewAgent, ToolName
-from codex_dobby_mcp.prompts import PromptLoader
+from dobby_subagent_mcp.models import DEFAULT_TIMEOUT_SECONDS, InvocationRequest, Provider, ReviewAgent, ToolName
+from dobby_subagent_mcp.prompts import PromptLoader
 
 
-ASSETS_PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets" / "prompts"
+ASSETS_PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets" / "prompts"
 
 
 def _request(**overrides) -> InvocationRequest:
     """Build an InvocationRequest bypassing the minimum timeout for prompt unit tests."""
     defaults = dict(
         prompt="test prompt",
-        repo_root=None,
         files=[],
         important_context=None,
         timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
@@ -29,12 +29,17 @@ def _request(**overrides) -> InvocationRequest:
     return InvocationRequest.model_construct(**defaults)
 
 
+def _render(loader: PromptLoader, **kwargs) -> str:
+    return loader.render_prompt(**kwargs).text
+
+
 def test_prompt_loader_expands_includes_and_renders_context() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    rendered = loader.render(
+    rendered = _render(
+        loader,
         tool=ToolName.REVERSE_ENGINEER,
-        request=InvocationRequest(
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol",
             prompt="inspect the binary",
             files=["firmware.bin"],
             important_context="Use Ghidra if it helps",
@@ -46,6 +51,7 @@ def test_prompt_loader_expands_includes_and_renders_context() -> None:
         advisory_read_only_roots=[Path("/ro")],
         model="gpt-5.5",
         reasoning_effort="high",
+        ghidra_helper_root=Path("/opt/ghidra-mcp"),
     )
 
     assert "reverse-engineering worker" in rendered
@@ -59,14 +65,15 @@ def test_prompt_loader_expands_includes_and_renders_context() -> None:
     assert "Do not try to enumerate or memorize the entire Ghidra tool surface from the prompt" in rendered
     assert "Do not detour into helper-repo source inspection" in rendered
     assert "Do not broaden scope just to prove extra bridge internals" in rendered
-    assert "prefer the mounted `bridge_mcp_ghidra.py` helper as a fallback" in rendered
+    assert "prefer the mounted helper `/opt/ghidra-mcp/bridge_mcp_ghidra.py` as a fallback" in rendered
     assert "immediately run the mounted helper against the connected bridge" in rendered
 
 
 def test_review_prompt_renders_selected_agents() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    rendered = loader.render(
+    rendered = _render(
+        loader,
         tool=ToolName.REVIEW,
         request=_request(
             prompt="review the current diff",
@@ -101,9 +108,7 @@ def test_review_prompt_renders_selected_agents() -> None:
     assert "Rewrite, rank, or deduplicate subagent findings" in rendered
     assert "synthesized from separately delivered" not in rendered
     assert "Timeout plan for this run: total budget `600` seconds." in rendered
-    # Short-timeout mode is unreachable while the validated floor is 300s; see
-    # test_timeout_floor_keeps_short_timeout_budgets_unreachable.
-    assert "Short-timeout mode for this run: `no`." in rendered
+    assert "Short-timeout mode" not in rendered
     assert "start with at most `4` named files" in rendered
     assert "avoid more than `8` shell commands" in rendered
     assert "Reserve the last `120` seconds for wrap-up and final synthesis." in rendered
@@ -113,15 +118,17 @@ def test_review_prompt_renders_selected_agents() -> None:
     assert "use at most `420` seconds total" in rendered
     assert "Begin with `wait_agent(timeout_ms=420000)`" in rendered
     assert "call `interrupt_agent(target=<task_name>)` exactly once" in rendered
+    assert "Never call `send_message` or `followup_task`" in rendered
+    assert "Dobby fails any review subagent the parent messages or re-tasks after its spawn." in rendered
     assert "spend at most `90` seconds total" in rendered
     assert "Begin with `wait_agent(timeout_ms=90000)`" in rendered
     assert "A child is usable only when its exact JSON completion payload is delivered to the parent" in rendered
-    assert "build only the required execution manifest from delivered statuses" in rendered
     assert "do not spend tokens rewriting or synthesizing their prose" in rendered
     assert "Keep top-level `important_facts`, `next_steps`, and `warnings` empty" in rendered
-    assert "Required execution manifest:" in rendered
-    assert "Set `review_execution.protocol` to `multi_agent_v2`." in rendered
-    assert "Never claim a task completed merely because it spawned or appeared in `list_agents`." in rendered
+    # Dobby derives the per-lens manifest from the rollouts; the parent reports none.
+    assert "review_execution" not in rendered
+    assert "Required execution manifest" not in rendered
+    assert "Dobby builds the per-lens execution record from the Codex session rollouts" in rendered
     assert "### Spawn `dobby_review_security`" in rendered
     assert "### Spawn `dobby_review_regression`" in rendered
     assert "Lens: regression and patterns" in rendered
@@ -157,9 +164,10 @@ def test_review_prompt_renders_selected_agents() -> None:
 def test_review_prompt_marks_entire_repo_when_files_are_omitted() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    rendered = loader.render(
+    rendered = _render(
+        loader,
         tool=ToolName.REVIEW,
-        request=InvocationRequest(
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol",
             prompt="review the repo",
             agents=[ReviewAgent.CORRECTNESS],
         ),
@@ -180,15 +188,19 @@ def test_review_subagent_message_cannot_break_its_prompt_fence() -> None:
         agents=[ReviewAgent.SECURITY, ReviewAgent.REGRESSION],
     )
 
-    messages = loader.review_subagent_messages(
-        request=request,
-        repo_root=Path("/repo"),
-        sandbox_roots=[Path("/repo")],
-        advisory_read_only_roots=[],
-        fetchaller_available=False,
-        ghidra_available=False,
-    )
-    rendered = loader.render(
+    messages = {
+        name: assignment.message
+        for name, assignment in loader.review_subagent_assignments(
+            request=request,
+            repo_root=Path("/repo"),
+            sandbox_roots=[Path("/repo")],
+            advisory_read_only_roots=[],
+            fetchaller_available=False,
+            ghidra_available=False,
+        ).items()
+    }
+    rendered = _render(
+        loader,
         tool=ToolName.REVIEW,
         request=request,
         repo_root=Path("/repo"),
@@ -206,7 +218,8 @@ def test_review_subagent_message_cannot_break_its_prompt_fence() -> None:
 def test_single_agent_review_prompt_uses_direct_lens_mode() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    rendered = loader.render(
+    rendered = _render(
+        loader,
         tool=ToolName.REVIEW,
         request=_request(
             prompt="review the current diff",
@@ -226,7 +239,7 @@ def test_single_agent_review_prompt_uses_direct_lens_mode() -> None:
     assert "- dobby_review_correctness" in rendered
     assert "This review uses the selected lens directly instead of spawning subagents." in rendered
     assert "Do not call collaboration tools." in rendered
-    assert "Short-timeout mode for this run: `no`." in rendered
+    assert "Short-timeout mode" not in rendered
     assert "Start with at most `4` named files before branching outward." in rendered
     assert "Read at most `8` additional files beyond Claude's named files" in rendered
     assert "Run at most `8` shell commands" in rendered
@@ -240,9 +253,30 @@ def test_single_agent_review_prompt_uses_direct_lens_mode() -> None:
     assert "Call `spawn_agent` with this exact `agent_type` and `task_name`." not in rendered
 
 
+@pytest.mark.parametrize("config", ["", 'developer_instructions = "  \\n  "\n', "developer_instructions = 3\n"])
+def test_a_review_lens_without_instructions_is_refused(tmp_path: Path, config: str) -> None:
+    """A lens whose agent file gives it nothing to do must not render an empty review."""
+    prompts_root = tmp_path / "assets" / "prompts"
+    shutil.copytree(ASSETS_PROMPTS_ROOT, prompts_root)
+    agents_root = tmp_path / "assets" / "codex_agents"
+    agents_root.mkdir()
+    (agents_root / "review-correctness.toml").write_text(config, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="^Review agent instructions missing in .*review-correctness.toml$"):
+        PromptLoader(prompts_root).render_prompt(
+            tool=ToolName.REVIEW,
+            request=_request(prompt="review the current diff", agents=[ReviewAgent.CORRECTNESS], timeout_seconds=600),
+            repo_root=Path("/repo"),
+            sandbox_roots=[Path("/repo")],
+            advisory_read_only_roots=[],
+            model="gpt-5.5",
+            reasoning_effort="high",
+        )
+
+
 def test_multi_agent_timeout_plan_reserves_wrapper_time_and_caps_wait_calls() -> None:
-    for timeout_seconds in (90, 120, 180, 300, 600, 1200, 3721, 7200):
-        plan = PromptLoader._review_timeout_plan(timeout_seconds, 2)
+    for timeout_seconds in (300, 600, 1200, 3721, 7200):
+        plan = PromptLoader._review_timeout_plan(timeout_seconds)
         allocated_seconds = (
             plan["initial_wait_seconds"]
             + plan["interrupt_wait_seconds"]
@@ -253,7 +287,7 @@ def test_multi_agent_timeout_plan_reserves_wrapper_time_and_caps_wait_calls() ->
         assert plan["initial_wait_timeout_ms"] <= 3_600_000
         assert plan["interrupt_wait_timeout_ms"] <= 3_600_000
 
-    long_plan = PromptLoader._review_timeout_plan(7200, 2)
+    long_plan = PromptLoader._review_timeout_plan(7200)
     assert long_plan["initial_wait_seconds"] > 3600
     assert long_plan["initial_wait_timeout_ms"] == 3_600_000
 
@@ -261,18 +295,20 @@ def test_multi_agent_timeout_plan_reserves_wrapper_time_and_caps_wait_calls() ->
 def test_research_and_brainstorm_prompts_include_external_research_rules() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    research = loader.render(
+    research = _render(
+        loader,
         tool=ToolName.RESEARCH,
-        request=InvocationRequest(prompt="compare current MCP servers", extra_roots=["/shared"]),
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="compare current MCP servers", extra_roots=["/shared"]),
         repo_root=Path("/repo"),
         sandbox_roots=[Path("/repo")],
         advisory_read_only_roots=[],
         model="gpt-5.5",
         reasoning_effort="medium",
     )
-    brainstorm = loader.render(
+    brainstorm = _render(
+        loader,
         tool=ToolName.BRAINSTORM,
-        request=InvocationRequest(prompt="Should we build this idea?"),
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="Should we build this idea?"),
         repo_root=Path("/repo"),
         sandbox_roots=[Path("/repo")],
         advisory_read_only_roots=[],
@@ -301,9 +337,10 @@ def test_research_and_brainstorm_prompts_include_external_research_rules() -> No
 def test_validate_prompt_renders_validation_role() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
-    rendered = loader.render(
+    rendered = _render(
+        loader,
         tool=ToolName.VALIDATE,
-        request=InvocationRequest(prompt="Run the unit tests for the parser"),
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="Run the unit tests for the parser"),
         repo_root=Path("/repo"),
         sandbox_roots=[Path("/repo")],
         advisory_read_only_roots=[],
@@ -350,20 +387,6 @@ def test_render_prompt_returns_the_subagent_messages_it_embedded() -> None:
     for message in rendered.review_subagent_messages.values():
         assert message in rendered.text
 
-    # render() stays the plain-text convenience wrapper.
-    assert loader.render(
-        tool=ToolName.REVIEW,
-        request=_request(
-            prompt="review the runner",
-            agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        ),
-        repo_root=Path("/repo"),
-        sandbox_roots=[Path("/repo")],
-        advisory_read_only_roots=[],
-        model="gpt-5.6-sol",
-        reasoning_effort="high",
-    ) == rendered.text
-
 
 def test_render_prompt_reports_no_subagent_messages_for_direct_tools() -> None:
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
@@ -381,14 +404,14 @@ def test_render_prompt_reports_no_subagent_messages_for_direct_tools() -> None:
     assert rendered.review_subagent_messages == {}
 
 
-def test_timeout_floor_keeps_short_timeout_budgets_unreachable() -> None:
-    """Pins the invariant that let the short-timeout tiers be removed.
+def test_timeout_floor_leaves_no_short_timeout_prompt_tiers() -> None:
+    """Pins the invariant that let the short-timeout tiers and prompt lines be removed.
 
     ``InvocationRequest.timeout_seconds`` is validated ``ge=300``, so the old
-    <=90/<=120/<=180 exploration-budget tiers could never render. Their tests
-    only reached them via ``model_construct`` to bypass validation, which
-    asserted behaviour production cannot produce. If the floor is ever lowered,
-    this fails and the tiers should be reintroduced.
+    <=90/<=120/<=180 exploration-budget tiers could never render, and the
+    prompts' "Short-timeout mode" and "On short deadlines" guidance never
+    applied. If the floor is ever lowered, this fails and the tiers should be
+    reintroduced.
     """
     field = InvocationRequest.model_fields["timeout_seconds"]
     floor = next(
@@ -398,16 +421,18 @@ def test_timeout_floor_keeps_short_timeout_budgets_unreachable() -> None:
 
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
     for tool in (ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVIEW):
-        rendered = loader.render(
+        rendered = _render(
+        loader,
             tool=tool,
-            request=InvocationRequest(prompt="do the work", timeout_seconds=floor),
+            request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="do the work", timeout_seconds=floor),
             repo_root=Path("/repo"),
             sandbox_roots=[Path("/repo")],
             advisory_read_only_roots=[],
             model="gpt-5.6-sol",
             reasoning_effort="high",
         )
-        assert "Short-timeout mode for this run: `yes`." not in rendered
+        assert "Short-timeout mode" not in rendered
+        assert "short deadlines" not in rendered
 
 
 @pytest.mark.parametrize(
@@ -433,7 +458,7 @@ def test_canonical_assignment_survives_line_oriented_parsing(
     loader = PromptLoader(ASSETS_PROMPTS_ROOT)
 
     assignment = loader.review_subagent_assignments(
-        request=InvocationRequest(
+        request=InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol",
             prompt=prompt,
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         ),
@@ -458,3 +483,75 @@ def test_canonical_assignment_survives_line_oriented_parsing(
         hashlib.sha256(assignment.canonical_json.encode("utf-8")).hexdigest()
         == assignment.digest
     ), label
+
+
+# ------------------------------------------------- per-provider rendering
+def _tool_prompt(tool: ToolName, provider: Provider, **kwargs) -> str:
+    return _render(
+        PromptLoader(ASSETS_PROMPTS_ROOT),
+        tool=tool,
+        request=InvocationRequest(repo_root="/repo", provider=provider, model="m", prompt="look"),
+        repo_root=Path("/repo"),
+        sandbox_roots=[Path("/repo")],
+        advisory_read_only_roots=[],
+        model="gpt-5.5",
+        reasoning_effort="medium",
+        provider=provider,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("tool", [ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVERSE_ENGINEER])
+def test_mcp_tools_are_spelled_the_way_each_provider_calls_them(tool: ToolName) -> None:
+    """Codex exposes ``mcp__server__tool``; agy calls every MCP tool through
+    ``call_mcp_tool`` with ServerName and ToolName."""
+    codex = _tool_prompt(tool, Provider.CODEX)
+    gemini = _tool_prompt(tool, Provider.GEMINI)
+
+    assert "mcp__" in codex
+    assert "call_mcp_tool" not in codex
+    assert "mcp__" not in gemini
+    assert 'call_mcp_tool(ServerName="' in gemini
+    assert "<mcp:" not in codex + gemini
+
+
+def test_named_and_wildcard_mcp_references_render_for_both_providers() -> None:
+    codex = _tool_prompt(ToolName.RESEARCH, Provider.CODEX)
+    gemini = _tool_prompt(ToolName.RESEARCH, Provider.GEMINI)
+
+    assert "`mcp__fetchaller__search`" in codex
+    assert "`mcp__fetchaller__*`" in codex
+    assert '`call_mcp_tool(ServerName="fetchaller", ToolName="search")`' in gemini
+    assert '`call_mcp_tool(ServerName="fetchaller", ...)`' in gemini
+
+
+@pytest.mark.parametrize("helper_root, provider", [(Path("/opt/ghidra-mcp"), Provider.CODEX), (None, Provider.CODEX), (None, Provider.GEMINI)])
+def test_the_ghidra_helper_fallback_is_offered_only_with_a_mounted_helper(helper_root, provider) -> None:
+    rendered = _tool_prompt(ToolName.REVERSE_ENGINEER, provider, ghidra_helper_root=helper_root)
+
+    if helper_root is not None:
+        assert "prefer the mounted helper `/opt/ghidra-mcp/bridge_mcp_ghidra.py` as a fallback" in rendered
+        assert "immediately run the mounted helper against the connected bridge" in rendered
+    else:
+        assert "bridge_mcp_ghidra.py" not in rendered
+        assert "dispatch_get" not in rendered
+        assert "No Ghidra helper is mounted for this run" in rendered
+
+
+@pytest.mark.parametrize(
+    ("tool", "allowed"), [(ToolName.BUILD, "yes"), (ToolName.PLAN, "no"), (ToolName.REVIEW, "no")]
+)
+def test_shared_rules_say_whether_code_changes_are_allowed(tool: ToolName, allowed: str) -> None:
+    rendered = _tool_prompt(tool, Provider.CODEX)
+
+    assert f"- Code changes allowed: {allowed}\n" in rendered
+
+
+@pytest.mark.parametrize("provider", [Provider.CODEX, Provider.GEMINI])
+def test_shared_rules_name_dobby_the_model_and_every_agent_directory(provider: Provider) -> None:
+    rendered = _tool_prompt(ToolName.PLAN, provider)
+
+    assert "Do not call Dobby (`dobby` / `dobby-subagent-mcp` tools) again." in rendered
+    assert "- Model in effect: gpt-5.5" in rendered
+    assert "Model override" not in rendered
+    assert "`.claude/`, `.codex/`, `.gemini/`, `.agents/`, `.dobby/`, and similar agent bookkeeping directories" in rendered

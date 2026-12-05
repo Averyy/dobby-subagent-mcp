@@ -1,0 +1,1 @@
+- No Ghidra helper is mounted for this run. If a direct dynamic Ghidra tool such as `list_open_programs` or `search_strings` is not callable after a successful `connect_instance`, report that in `warnings` instead of reaching the bridge another way (raw `curl`, sockets, or the helper repo's source).

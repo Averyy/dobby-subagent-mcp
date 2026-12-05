@@ -22,9 +22,17 @@ jobs:
     # codex-dependent tests must behave as they did when the baseline survivor
     # list was measured, or unrelated mutants would resurface as fake decay.
     runs-on: macos-latest
-    # ~800 mutants at the runner's core count is on the order of an hour or
-    # two; the six-hour default would let a wedged run burn the whole budget.
-    timeout-minutes: 150
+    # The whole sweep is hours of work on a runner's three cores, so each
+    # job scores one shard: every sixth mutant of the same plan. Each shard
+    # repeats the baseline run and checks its own survivors against the
+    # recorded baseline. fail-fast off, so one shard's decay does not cancel
+    # the others' reports.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    # The six-hour default would let a wedged run burn the whole budget.
+    timeout-minutes: 180
 
     steps:
       - name: Check out repository
@@ -55,4 +63,4 @@ jobs:
         # failure, never silently skipped live tests and fake survivors.
         env:
           DOBBY_REQUIRE_LIVE: "1"
-        run: uv run python scripts/mutation_test.py sweep --check
+        run: uv run python scripts/mutation_test.py sweep --check --shard ${{ matrix.shard }}/6

@@ -1,23 +1,27 @@
 import asyncio
 from pathlib import Path
+import subprocess
 
 import pytest
 from pydantic import ValidationError
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from codex_dobby_mcp import __version__
-from codex_dobby_mcp import server as server_module
-from codex_dobby_mcp.models import DEFAULT_TOOL_TIMEOUT_SECONDS, ReviewAgent, ToolName
-from codex_dobby_mcp.server import (
+from dobby_subagent_mcp import __version__
+from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp.errors import InvocationValidationError
+from dobby_subagent_mcp.models import DEFAULT_TOOL_TIMEOUT_SECONDS, InvocationRequest, Provider, ReviewAgent, ToolName
+from conftest import static_catalogs
+from dobby_subagent_mcp.server import (
     _effective_start_run_timeout,
     _report_input_errors,
     _request_from_params,
+    create_runner,
     create_server,
 )
 
 
-def test_server_exposes_exactly_eleven_tools() -> None:
+def test_server_exposes_exactly_thirteen_tools() -> None:
     server = create_server()
     tools = sorted(server._tool_manager.list_tools(), key=lambda tool: tool.name)
     tool_names = [tool.name for tool in tools]
@@ -25,7 +29,9 @@ def test_server_exposes_exactly_eleven_tools() -> None:
     assert tool_names == [
         "brainstorm",
         "build",
+        "cancel_run",
         "get_run",
+        "list_models",
         "list_runs",
         "plan",
         "research",
@@ -75,6 +81,12 @@ def test_every_tool_requires_repo_root() -> None:
     server = create_server()
 
     for tool in server._tool_manager.list_tools():
+        if tool.name == "list_models":
+            # Reads the worker CLIs' catalogs; it touches no repository, so it
+            # accepts repo_root but neither requires nor uses it.
+            assert "repo_root" not in tool.parameters.get("required", [])
+            assert "ignored" in tool.parameters["properties"]["repo_root"]["description"]
+            continue
         assert "repo_root" in tool.parameters["required"], tool.name
         repo_root_schema = tool.parameters["properties"]["repo_root"]
         assert repo_root_schema["type"] == "string"
@@ -85,12 +97,12 @@ def test_every_tool_requires_repo_root() -> None:
 async def test_tool_boundary_rejects_missing_repo_root_before_creating_artifacts(
     tmp_path: Path,
 ) -> None:
-    server = create_server(tmp_path)
+    server = create_server()
     plan_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"]
 
     with pytest.raises(ToolError, match=r"repo_root\s+Field required"):
         await plan_tool.run({"prompt": "plan it"}, Context())
-    assert not (tmp_path / ".codex-dobby").exists()
+    assert not (tmp_path / ".dobby").exists()
 
 
 @pytest.mark.asyncio
@@ -108,7 +120,7 @@ def test_create_runner_prefers_explicit_codex_binary_env(
 ) -> None:
     monkeypatch.setenv("CODEX_BINARY", "/tmp/custom-codex")
 
-    runner = server_module.create_runner(tmp_path)
+    runner = server_module.create_runner()
 
     assert runner.codex_binary == "/tmp/custom-codex"
     assert runner.prompts.prompts_root.exists()
@@ -117,7 +129,7 @@ def test_create_runner_prefers_explicit_codex_binary_env(
 
 
 def test_create_runner_uses_packaged_assets() -> None:
-    runner = server_module.create_runner(Path.cwd())
+    runner = server_module.create_runner()
     # Resolve against the imported package rather than the source tree so this
     # also holds when the tests run against an installed wheel.
     assets_root = Path(server_module.__file__).resolve().parent / "assets"
@@ -188,20 +200,71 @@ async def test_start_run_tool_boundary_rejects_agents_for_non_review_tools(tmp_p
                 "tool": "plan",
                 "prompt": "plan it",
                 "repo_root": str(tmp_path),
+                "provider": "codex",
+                "model": "test-model",
                 "agents": ["security"],
             },
             Context(),
         )
 
 
+@pytest.mark.parametrize("tool", list(ToolName))
+def test_danger_is_accepted_only_for_build_and_reverse_engineer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    request = InvocationRequest(provider="codex", model="test-model", prompt="p", repo_root=str(repo), danger=True)
+
+    if tool in (ToolName.BUILD, ToolName.REVERSE_ENGINEER):
+        assert create_runner().prepare(tool, request).request.danger is True
+    else:
+        with pytest.raises(InvocationValidationError, match="danger is only supported for build and reverse_engineer"):
+            create_runner().prepare(tool, request)
+        assert not (repo / ".dobby").exists()
+
+
+@pytest.mark.asyncio
+async def test_start_run_rejects_danger_for_a_tool_that_cannot_use_it(tmp_path: Path) -> None:
+    server = create_server()
+    start_run_tool = {tool.name: tool for tool in server._tool_manager.list_tools()}["start_run"]
+
+    with pytest.raises(ToolError, match="danger is only supported for build and reverse_engineer"):
+        await start_run_tool.run(
+            {
+                "tool": "validate",
+                "prompt": "check it",
+                "repo_root": str(tmp_path),
+                "provider": "codex",
+                "model": "test-model",
+                "danger": True,
+            },
+            Context(),
+        )
+
+
+@pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.VALIDATE])
+def test_gemini_still_rejects_danger(tmp_path: Path, tool: ToolName) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    request = InvocationRequest(provider="gemini", model="gemini-test", prompt="p", repo_root=str(repo), danger=True)
+
+    with pytest.raises(InvocationValidationError, match="danger is"):
+        create_runner().prepare(tool, request)
+    assert not (repo / ".dobby").exists()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "name",
     ["plan", "research", "brainstorm", "build", "validate", "review",
-     "reverse_engineer", "start_run", "get_run", "wait_run", "list_runs"],
+     "reverse_engineer", "start_run", "get_run", "wait_run", "list_runs", "cancel_run"],
 )
 async def test_every_tool_preserves_repo_validation_errors(name: str, tmp_path: Path) -> None:
-    server = create_server(tmp_path)
+    server = create_server()
     tool = {tool.name: tool for tool in server._tool_manager.list_tools()}[name]
     # Mutation runs put pytest's basetemp inside a real git worktree, so an
     # existing tmp_path may itself be a valid repo. A missing path always fails
@@ -211,21 +274,24 @@ async def test_every_tool_preserves_repo_validation_errors(name: str, tmp_path: 
         arguments["prompt"] = "inspect"
     if name == "start_run":
         arguments["tool"] = "plan"
-    if name == "get_run":
+    if "prompt" in arguments:
+        arguments.update(provider="codex", model="test-model")
+    if name in {"get_run", "cancel_run"}:
         arguments["task_id"] = "missing"
 
     with pytest.raises(ToolError, match="Repo root does not exist"):
         await tool.run(arguments, Context())
-    assert not (tmp_path / ".codex-dobby").exists()
+    assert not (tmp_path / ".dobby").exists()
 
 
 @pytest.mark.asyncio
 async def test_tool_boundary_preserves_request_model_validation_errors(tmp_path: Path) -> None:
-    server = create_server(tmp_path)
+    server = create_server()
     plan = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"]
     with pytest.raises(ToolError, match="reasoning_effort"):
         await plan.run(
-            {"prompt": "inspect", "repo_root": str(tmp_path), "reasoning_effort": "bogus"},
+            {"prompt": "inspect", "repo_root": str(tmp_path), "provider": "codex", "model": "test-model",
+             "reasoning_effort": "bogus"},
             Context(),
         )
 
@@ -298,18 +364,21 @@ def test_absent_important_context_is_none_not_empty_string() -> None:
     """
     assert (
         _request_from_params(
+            catalogs=static_catalogs(), provider="codex", model="test-model",
             prompt="p", repo_root="/tmp/repo", timeout_seconds=600
         ).important_context
         is None
     )
     assert (
         _request_from_params(
+            catalogs=static_catalogs(), provider="codex", model="test-model",
             prompt="p", repo_root="/tmp/repo", timeout_seconds=600, important_context=""
         ).important_context
         is None
     )
     assert (
         _request_from_params(
+            catalogs=static_catalogs(), provider="codex", model="test-model",
             prompt="p",
             repo_root="/tmp/repo",
             timeout_seconds=600,
@@ -379,6 +448,26 @@ def test_every_tool_publishes_that_it_rejects_unknown_arguments() -> None:
         assert "ctx" not in tool.parameters["properties"], tool.name
 
 
+def test_hardening_republishes_each_argument_under_the_name_clients_send() -> None:
+    """The SDK stores an argument that shadows a BaseModel method under another
+    field name (``json`` becomes ``field_json``, aliased back to ``json``). None
+    of Dobby's arguments does today; the republished schema must still name such
+    an argument as the SDK published it, gaining only ``additionalProperties``."""
+    server = MCPServer("probe")
+
+    @server.tool()
+    def probe(json: str, repo_root: str) -> str:
+        return json
+
+    (tool,) = server._tool_manager.list_tools()
+    published = dict(tool.parameters)
+
+    server_module._reject_unknown_tool_arguments(server)
+
+    assert tool.parameters == {**published, "additionalProperties": False}
+    assert set(tool.parameters["properties"]) == {"json", "repo_root"}
+
+
 def test_get_logger_does_not_reset_an_explicitly_configured_level() -> None:
     """Fetching a logger must not silently turn debug logging back off.
 
@@ -387,9 +476,9 @@ def test_get_logger_does_not_reset_an_explicitly_configured_level() -> None:
     """
     import logging
 
-    from codex_dobby_mcp.logging_utils import configure_logging, get_logger
+    from dobby_subagent_mcp.logging_utils import configure_logging, get_logger
 
-    root = logging.getLogger("codex_dobby_mcp")
+    root = logging.getLogger("dobby_subagent_mcp")
     original_level = root.level
     try:
         configure_logging(logging.DEBUG)
@@ -413,9 +502,9 @@ def test_configure_logging_keeps_a_level_set_before_any_handler_exists() -> None
     """
     import logging
 
-    from codex_dobby_mcp.logging_utils import get_logger
+    from dobby_subagent_mcp.logging_utils import get_logger
 
-    root = logging.getLogger("codex_dobby_mcp")
+    root = logging.getLogger("dobby_subagent_mcp")
     original_level = root.level
     original_handlers = list(root.handlers)
     try:
@@ -443,7 +532,7 @@ def test_progress_token_is_read_with_the_sdk_2x_snake_case_key() -> None:
     """
     from types import SimpleNamespace
 
-    from codex_dobby_mcp.server import _progress_token_from_ctx
+    from dobby_subagent_mcp.server import _progress_token_from_ctx
 
     ctx = SimpleNamespace(
         _request_context=object(),
@@ -468,7 +557,7 @@ def test_progress_token_is_read_with_the_sdk_2x_snake_case_key() -> None:
 def test_event_sink_is_built_only_when_the_caller_asked_for_progress() -> None:
     from types import SimpleNamespace
 
-    from codex_dobby_mcp.server import _build_event_sink
+    from dobby_subagent_mcp.server import _build_event_sink
 
     assert _build_event_sink(None) is None
     no_token = SimpleNamespace(
@@ -503,64 +592,28 @@ def test_event_sink_is_built_only_when_the_caller_asked_for_progress() -> None:
 
 
 def test_readme_restates_the_published_defaults() -> None:
-    """README.md hand-restates the default table and budgets; they must match the code.
-
-    The README cannot interpolate, so this is the drift guard: every number or
-    default it states is rebuilt here from the constants. It already caught one
-    real drift — the dead DEFAULT_REASONING_EFFORTS entry claiming review ran
-    at high effort while the runner actually resolves direct review to medium.
-    """
-    from codex_dobby_mcp.models import (
-        DEFAULT_MODEL,
-        DEFAULT_REASONING_EFFORTS,
+    """README.md hand-restates the default table and budgets; they must match the code."""
+    from dobby_subagent_mcp.models import (
+        DEFAULT_REASONING_EFFORT,
         DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
         MAX_WAIT_RUN_TIMEOUT_SECONDS,
         MIN_TIMEOUT_SECONDS,
         MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
         READ_ONLY_TOOLS,
-        ReasoningEffort,
+        Provider,
     )
-    from codex_dobby_mcp.review_agents import (
-        REVIEW_SUBAGENT_DEFAULT_MODEL,
-        REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT,
-    )
-
-    # Pin the per-tool reasoning decisions themselves (review is resolved via
-    # the subagent default instead; see models.DEFAULT_REASONING_EFFORTS).
-    assert DEFAULT_REASONING_EFFORTS == {
-        ToolName.PLAN: ReasoningEffort.MEDIUM,
-        ToolName.RESEARCH: ReasoningEffort.MEDIUM,
-        ToolName.BRAINSTORM: ReasoningEffort.MEDIUM,
-        ToolName.BUILD: ReasoningEffort.HIGH,
-        ToolName.VALIDATE: ReasoningEffort.MEDIUM,
-        ToolName.REVERSE_ENGINEER: ReasoningEffort.HIGH,
-    }
 
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
 
     def sandbox_cell(tool: ToolName) -> str:
-        return "read-only" if tool in READ_ONLY_TOOLS else "`-s workspace-write`"
+        return "read-only" if tool in READ_ONLY_TOOLS else "workspace-write"
 
-    for tool in (
-        ToolName.PLAN,
-        ToolName.RESEARCH,
-        ToolName.BRAINSTORM,
-        ToolName.VALIDATE,
-        ToolName.BUILD,
-        ToolName.REVERSE_ENGINEER,
-    ):
-        row = (
-            f"| `{tool.value}` | {DEFAULT_TOOL_TIMEOUT_SECONDS[tool]}s "
-            f"| {DEFAULT_REASONING_EFFORTS[tool].value} | {sandbox_cell(tool)} |"
-        )
+    for tool in ToolName:
+        budget = f"{DEFAULT_TOOL_TIMEOUT_SECONDS[tool]}s"
+        if tool == ToolName.REVIEW:
+            budget += f" direct, {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS}s multi-agent"
+        row = f"| `{tool.value}` | {budget} | {sandbox_cell(tool)} |"
         assert row in readme, row
-
-    review_row = (
-        f"| `review` | {DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.REVIEW]}s direct, "
-        f"{MULTI_AGENT_REVIEW_TIMEOUT_SECONDS}s multi-agent "
-        f"| {REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT.value} | {sandbox_cell(ToolName.REVIEW)} |"
-    )
-    assert review_row in readme
 
     assert f"use `timeout_seconds={MULTI_AGENT_REVIEW_TIMEOUT_SECONDS}` for multi-agent review" in readme
     assert f"normally with `timeout_seconds={MULTI_AGENT_REVIEW_TIMEOUT_SECONDS}`" in readme
@@ -571,33 +624,120 @@ def test_readme_restates_the_published_defaults() -> None:
     assert f"must be at least {MIN_TIMEOUT_SECONDS}s" in readme
     assert "`generalist` (default)" in readme
 
-    # The README claims one default model "for all tools and review subagents".
-    # That sentence is only true while the two deliberately separate knobs
-    # agree; if they ever diverge, update the README and this test together.
-    assert REVIEW_SUBAGENT_DEFAULT_MODEL == DEFAULT_MODEL
-    assert f"Default model is `{DEFAULT_MODEL}` for all tools and review subagents" in readme
-
-    # Every advertised model has a README row, and the default is advertised.
-    from codex_dobby_mcp.models import CodexModel
-
-    assert DEFAULT_MODEL in {m.value for m in CodexModel}
-    for model in CodexModel:
-        assert f"| `{model.value}` |" in readme, model
-    for effort in ReasoningEffort:
-        assert f"`{effort.value}`" in readme, effort
+    # Provider and model are the caller's choice; only effort has a default.
+    assert "`provider` and `model` are required and have no default" in readme
+    assert f"`reasoning_effort` is optional and defaults to `{DEFAULT_REASONING_EFFORT}`" in readme
+    for provider in Provider:
+        assert f"`{provider.value}`" in readme
 
 
-def test_model_and_effort_schema_advertises_known_values_without_gating() -> None:
-    from codex_dobby_mcp.models import CodexModel, ReasoningEffort
-    from codex_dobby_mcp.server import ModelParam, ReasoningEffortParam
+def test_worker_choice_schema_carries_no_hardcoded_model_list() -> None:
+    """The catalogs are live, so the schema must not freeze model or effort names."""
+    from dobby_subagent_mcp.server import ModelParam, ProviderParam, ReasoningEffortParam
     from pydantic import TypeAdapter
 
     model_schema = TypeAdapter(ModelParam).json_schema()
     effort_schema = TypeAdapter(ReasoningEffortParam).json_schema()
-    assert model_schema["examples"] == [m.value for m in CodexModel]
-    assert effort_schema["examples"] == [e.value for e in ReasoningEffort]
-    assert "gpt-6-astra" in model_schema["description"]
-    assert "gpt-5.6" not in model_schema["description"]
-    # Open-ended on purpose: an unlisted model ID must still validate.
-    assert TypeAdapter(ModelParam).validate_python("gpt-7-future") == "gpt-7-future"
-    assert {"max", "ultra"} <= {e.value for e in ReasoningEffort}
+    provider_schema = TypeAdapter(ProviderParam).json_schema()
+
+    assert "examples" not in model_schema and "enum" not in str(model_schema)
+    assert "examples" not in effort_schema and "enum" not in str(effort_schema)
+    assert "gpt-" not in model_schema["description"]
+    assert "list_models" in model_schema["description"]
+    assert provider_schema["examples"] == ["codex", "gemini"]
+
+
+def test_server_and_model_descriptions_cover_both_providers() -> None:
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+
+    assert "Gemini" in server.instructions and "Codex" in server.instructions
+    assert "agy" in tools["review"].description and "Codex" in tools["review"].description
+    # The orchestrating parent reports no manifest; Dobby builds it from the evidence.
+    assert "Dobby builds each lens's manifest entry from" in tools["review"].description
+
+    review_output = tools["review"].output_schema
+    assert review_output is not None
+    exec_desc = review_output["$defs"]["ReviewAgentExecution"]["properties"]["task_name"]["description"]
+    evidence_desc = review_output["$defs"]["ReviewDetails"]["properties"]["execution_evidence"]["description"]
+    assert "Codex task name" not in exec_desc
+    assert "transcript" in exec_desc
+    assert "agy transcripts" in evidence_desc and "Codex session rollouts" in evidence_desc
+
+
+def test_cancel_run_is_documented_where_callers_look() -> None:
+    server = create_server()
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    description = tools["cancel_run"].description
+
+    assert "cancel_run" in server.instructions
+    assert "stop_reason" in description and "cancelled" in description
+    assert "get_run" in description
+    assert set(tools["cancel_run"].parameters["required"]) == {"repo_root", "task_id"}
+    assert tools["cancel_run"].output_schema == tools["get_run"].output_schema
+    root = Path(__file__).resolve().parents[1]
+    for document in ("README.md", "llms.txt", "AGENTS.md"):
+        text = (root / document).read_text(encoding="utf-8")
+        assert "cancel_run" in text, document
+        assert "no background-run cancellation tool" not in text, document
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_tool_reports_an_unknown_run_without_failing(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    server = create_server()
+    cancel = {tool.name: tool for tool in server._tool_manager.list_tools()}["cancel_run"]
+
+    lookup = await cancel.run({"repo_root": str(repo), "task_id": "nope"}, Context())
+
+    assert lookup.state.value == "not_found"
+    assert "nothing was cancelled" in lookup.warnings[-1]
+
+
+def test_main_sweeps_then_serves_with_its_own_runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from dobby_subagent_mcp import paths as paths_module
+
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(paths_module, "private_runtime_base", lambda user_home=None: tmp_path / "base")
+    monkeypatch.setattr(server_module, "start_startup_sweep", lambda base: calls.append(("sweep", base)))
+
+    def serve(server, runner, background_runs) -> None:  # type: ignore[no-untyped-def]
+        calls.append(("serve", (server, runner, background_runs)))
+
+    monkeypatch.setattr(server_module, "serve_stdio", serve)
+
+    server_module.main()
+
+    assert calls[0] == ("sweep", tmp_path / "base")
+    assert calls[1][0] == "serve"
+    served, runner, background_runs = calls[1][1]  # type: ignore[misc]
+    assert background_runs._runner is runner
+    assert "cancel_run" in {tool.name for tool in served._tool_manager.list_tools()}
+
+
+@pytest.mark.parametrize(
+    ("provider", "variable", "name", "fallback"),
+    [
+        (Provider.CODEX, "CODEX_BINARY", "codex", "/opt/homebrew/bin/codex"),
+        (Provider.GEMINI, "AGY_BINARY", "agy", ".local/bin/agy"),
+    ],
+)
+def test_each_worker_cli_is_found_by_override_then_path_then_install_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Provider, variable: str, name: str, fallback: str
+) -> None:
+    from dobby_subagent_mcp import binaries
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(binaries.shutil, "which", lambda candidate: None)
+    assert binaries.worker_binary(provider).endswith(fallback)
+
+    monkeypatch.setattr(binaries.shutil, "which", lambda candidate: f"/found/{candidate}")
+    assert binaries.worker_binary(provider) == f"/found/{name}"
+
+    monkeypatch.setenv(variable, "/explicit/cli")
+    assert binaries.worker_binary(provider) == "/explicit/cli"

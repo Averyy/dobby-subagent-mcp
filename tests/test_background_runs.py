@@ -1,26 +1,37 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from codex_dobby_mcp.background_runs import BackgroundRunManager
-from codex_dobby_mcp.models import (
+import dobby_subagent_mcp.background_runs as background_runs_module
+from dobby_subagent_mcp.background_runs import BackgroundRunManager
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.models import (
     AsyncRunState,
     Completeness,
+    GhidraUsageMode,
     InvocationRequest,
-    ReasoningEffort,
     ResultArtifactState,
     ResolvedInvocation,
     RunArtifacts,
     RunStatus,
+    StopReason,
     ToolName,
     ToolResponse,
 )
-from codex_dobby_mcp.paths import create_run_artifacts, write_json
-from codex_dobby_mcp.runner import CodexRunner
-from codex_dobby_mcp.review_agents import review_agents_root
+from dobby_subagent_mcp.paths import create_run_artifacts, write_json
+from dobby_subagent_mcp.finalize import blocked_response
+from dobby_subagent_mcp.runner import (
+    ActiveRun,
+    DobbyRunner,
+)
+from dobby_subagent_mcp.review_agents import review_agent_assets_root
 
 
 def _artifacts(repo_root: Path, task_id: str) -> RunArtifacts:
@@ -29,13 +40,13 @@ def _artifacts(repo_root: Path, task_id: str) -> RunArtifacts:
 
 def _spec(repo_root: Path, task_id: str) -> ResolvedInvocation:
     artifacts = _artifacts(repo_root, task_id)
-    return ResolvedInvocation(
+    return ResolvedInvocation(provider="codex",
         tool=ToolName.REVIEW,
-        request=InvocationRequest(prompt="review it"),
+        request=InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="review it"),
         requested_timeout_seconds=600,
         repo_root=repo_root,
         model="gpt-5.5",
-        reasoning_effort=ReasoningEffort.HIGH,
+        reasoning_effort="high",
         sandbox_roots=[repo_root],
         writable_roots=[repo_root],
         advisory_read_only_roots=[],
@@ -45,7 +56,7 @@ def _spec(repo_root: Path, task_id: str) -> ResolvedInvocation:
 
 
 def _result(spec: ResolvedInvocation, summary: str = "finished") -> ToolResponse:
-    return ToolResponse(
+    return ToolResponse(provider="codex",
         task_id=spec.artifacts.run_dir.name,
         tool=spec.tool,
         status=RunStatus.SUCCESS,
@@ -550,6 +561,408 @@ async def test_background_run_manager_wait_multi_survives_waiter_cancellation(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_sink", [False, True])
+async def test_wait_subscribes_to_live_events_only_while_it_has_a_sink_to_feed(tmp_path: Path, with_sink: bool) -> None:
+    """A waiter with nowhere to send events takes no subscription, and a waiter
+    that times out drops its subscription even though the run goes on."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "subscribed")
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved)
+
+    async def sink(event: dict, count: int, task_id: str) -> None:
+        raise AssertionError("the run emits no events")
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(spec)
+    entry = manager._entries[manager._key(repo_root, "subscribed")]
+    try:
+        waiter = asyncio.create_task(
+            manager.wait(
+                repo_root,
+                task_id="subscribed",
+                task_ids=None,
+                timeout_seconds=0.2,
+                event_sink=sink if with_sink else None,
+            )
+        )
+        await asyncio.sleep(0.05)
+        subscribed_while_waiting = len(entry.subscribers)
+        lookup = await waiter
+        # Checked while the run is still going: finishing it clears every subscriber anyway.
+        subscribed_after_returning = len(entry.subscribers)
+    finally:
+        release.set()
+        await entry.task
+
+    assert lookup.state == AsyncRunState.RUNNING
+    assert subscribed_while_waiting == (1 if with_sink else 0)
+    assert subscribed_after_returning == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_on_several_runs_forwards_each_runs_events_under_its_task_id(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subscribed = asyncio.Event()
+    finish = {"first": asyncio.Event(), "second": asyncio.Event()}
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            name = resolved.artifacts.run_dir.name
+            await subscribed.wait()
+            await event_sink({"type": name}, 1)
+            await finish[name].wait()
+            return _result(resolved, summary=name)
+
+    received: list[tuple[dict, int, str]] = []
+
+    async def sink(event: dict, count: int, task_id: str) -> None:
+        received.append((event, count, task_id))
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(_spec(repo_root, "first"))
+    manager.start(_spec(repo_root, "second"))
+    try:
+        waiter = asyncio.create_task(
+            manager.wait(repo_root, task_id=None, task_ids=["first", "second"], timeout_seconds=5, event_sink=sink)
+        )
+        await asyncio.sleep(0.05)
+        subscribed.set()
+        for _ in range(200):
+            if len(received) == 2:
+                break
+            await asyncio.sleep(0.01)
+        finish["first"].set()
+        lookup = await waiter
+    finally:
+        for event in finish.values():
+            event.set()
+        await asyncio.gather(*(entry.task for entry in manager._entries.values()))
+
+    assert sorted(received, key=lambda item: item[2]) == [
+        ({"type": "first"}, 1, "first"),
+        ({"type": "second"}, 1, "second"),
+    ]
+    assert lookup.result is not None and lookup.result.summary == "first"
+    assert lookup.pending_task_ids == ["second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_ids", [["alone"], ["first", "second"]])
+async def test_a_returning_wait_ends_its_event_forwarders_even_inside_a_stuck_sink(
+    tmp_path: Path, task_ids: list[str]
+) -> None:
+    """No forwarder outlives its wait_run call, not even one blocked on a client that stopped reading."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    release = {tid: asyncio.Event() for tid in task_ids}
+    in_sink = {tid: asyncio.Event() for tid in task_ids}
+    cancelled_in_sink: list[str] = []
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            name = resolved.artifacts.run_dir.name
+            entry = manager._entries[manager._key(repo_root, name)]
+            while not entry.subscribers:
+                await asyncio.sleep(0)
+            await event_sink({"type": name}, 1)
+            await release[name].wait()
+            return _result(resolved, summary=name)
+
+    async def stuck_sink(event: dict, count: int, task_id: str) -> None:
+        in_sink[task_id].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_in_sink.append(task_id)
+            raise
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    for tid in task_ids:
+        manager.start(_spec(repo_root, tid))
+    runs = [entry.task for entry in manager._entries.values()]
+    try:
+        waiter = asyncio.create_task(
+            manager.wait(repo_root, task_id=None, task_ids=task_ids, timeout_seconds=60, event_sink=stuck_sink)
+        )
+        for entered in in_sink.values():
+            await asyncio.wait_for(entered.wait(), timeout=30)
+        release[task_ids[0]].set()
+        lookup = await waiter
+        # Read before anything else runs: only wait_run itself can have ended them.
+        ended_by_wait = sorted(cancelled_in_sink)
+    finally:
+        for event in release.values():
+            event.set()
+        await asyncio.gather(*runs)
+
+    assert lookup.result is not None and lookup.result.summary == task_ids[0]
+    assert ended_by_wait == sorted(task_ids)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_wait_on_several_runs_lets_go_of_every_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Callers re-poll wait_run for as long as runs go on, so each timed-out call
+    must release what it attached to them rather than pile up on the runs."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved)
+
+    shields: list[asyncio.Future] = []
+    real_shield = asyncio.shield
+
+    def recording_shield(awaitable):  # type: ignore[no-untyped-def]
+        outer = real_shield(awaitable)
+        shields.append(outer)
+        return outer
+
+    monkeypatch.setattr(background_runs_module.asyncio, "shield", recording_shield)
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(_spec(repo_root, "first"))
+    manager.start(_spec(repo_root, "second"))
+    runs = [entry.task for entry in manager._entries.values()]
+    try:
+        lookup = await manager.wait(repo_root, task_id=None, task_ids=["first", "second"], timeout_seconds=0.01)
+        still_attached = [outer for outer in shields if not outer.done()]
+    finally:
+        release.set()
+        await asyncio.gather(*runs)
+
+    assert lookup.state == AsyncRunState.RUNNING
+    assert lookup.pending_task_ids == ["first", "second"]
+    assert len(shields) == 2
+    assert still_attached == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_whose_result_cannot_be_written_still_answers_lookups(tmp_path: Path) -> None:
+    """A worker that planted a directory at result.json must not make every later lookup raise."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "unwritable")
+    spec.artifacts.result_json.unlink(missing_ok=True)
+    (spec.artifacts.result_json / "occupied").mkdir(parents=True)
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            raise RuntimeError("worker sabotaged its run")
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(spec)
+    waited = await manager.wait(repo_root, task_id="unwritable", task_ids=None, timeout_seconds=30)
+    looked_up = manager.get(repo_root, "unwritable")
+
+    for lookup in (waited, looked_up):
+        assert lookup.result is not None
+        assert lookup.result.summary.startswith("Could not write result.json: ")
+        assert "Background run failed: worker sabotaged its run" in lookup.result.warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_launched", "expected_mode"),
+    [
+        # No runner artifact: the run failed before the worker could start.
+        (None, GhidraUsageMode.PRELAUNCH_FAILURE),
+        # The runner recorded a failure after the worker started.
+        (True, GhidraUsageMode.NO_ACTIVITY),
+        # ...or before.
+        (False, GhidraUsageMode.PRELAUNCH_FAILURE),
+    ],
+)
+async def test_a_failed_background_reverse_engineer_run_keeps_the_runners_ghidra_report(
+    tmp_path: Path, worker_launched: bool | None, expected_mode: GhidraUsageMode
+) -> None:
+    """Only the runner knows whether the worker started; the background response must not overrule it."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "re-failed").model_copy(
+        update={"tool": ToolName.REVERSE_ENGINEER, "ghidra_available": True}
+    )
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            if worker_launched is not None:
+                failed = blocked_response(
+                    resolved,
+                    "RuntimeError: bridge exploded",
+                    stop_reason=StopReason.ERROR,
+                    launched=worker_launched,
+                )
+                write_json(resolved.artifacts.result_json, failed.model_dump(mode="json", by_alias=True))
+            raise RuntimeError("bridge exploded")
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(spec)
+    lookup = await manager.wait(repo_root, task_id="re-failed", task_ids=None, timeout_seconds=30)
+
+    assert lookup.result is not None and lookup.result.summary == "Background run failed: bridge exploded"
+    details = lookup.result.reverse_engineer_details
+    assert details is not None and details.ghidra.mode == expected_mode
+    persisted = ToolResponse.model_validate_json(spec.artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted.reverse_engineer_details == details
+
+
+@pytest.mark.parametrize("launched", [False, True])
+def test_a_run_that_raises_reports_a_prelaunch_failure_only_if_its_worker_never_started(
+    tmp_path: Path, launched: bool
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "re-raised").model_copy(update={"tool": ToolName.REVERSE_ENGINEER, "ghidra_available": True})
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+    run = ActiveRun(spec=spec, task=None, process=object() if launched else None)
+    runtime = SimpleNamespace(private_root=tmp_path / "gone-private", scratch_root=tmp_path / "gone-scratch")
+
+    runner._release_runtime(run, spec, runtime, None, failure=OSError("disk full"), cancelled=False)  # type: ignore[arg-type]
+
+    persisted = ToolResponse.model_validate_json(spec.artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted.summary == "OSError: disk full"
+    assert persisted.reverse_engineer_details is not None
+    expected = GhidraUsageMode.NO_ACTIVITY if launched else GhidraUsageMode.PRELAUNCH_FAILURE
+    assert persisted.reverse_engineer_details.ghidra.mode == expected
+
+
+@pytest.mark.parametrize(
+    ("launched", "expected"),
+    [(False, GhidraUsageMode.PRELAUNCH_FAILURE), (True, GhidraUsageMode.DIRECT_MCP)],
+)
+def test_a_cancelled_run_reports_the_ghidra_use_its_worker_logged(
+    tmp_path: Path, launched: bool, expected: GhidraUsageMode
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "re-cancelled").model_copy(
+        update={"tool": ToolName.REVERSE_ENGINEER, "ghidra_available": True}
+    )
+    # What the worker logged before the cancel. Unread unless it launched.
+    spec.artifacts.events_jsonl.write_text(
+        json.dumps({"type": "tool_call", "toolCallId": "c1", "title": "ghidra.decompile_function", "status": "completed"})
+        + "\n",
+        encoding="utf-8",
+    )
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+    run = ActiveRun(spec=spec, task=None, process=object() if launched else None)
+    runtime = SimpleNamespace(private_root=tmp_path / "gone-private", scratch_root=tmp_path / "gone-scratch")
+
+    runner._release_runtime(run, spec, runtime, None, failure=None, cancelled=True)  # type: ignore[arg-type]
+
+    persisted = ToolResponse.model_validate_json(spec.artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted.stop_reason == StopReason.CANCELLED
+    assert persisted.result_state == ResultArtifactState.FINAL
+    assert persisted.reverse_engineer_details is not None
+    assert persisted.reverse_engineer_details.ghidra.mode == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cli_refused", "cli_timed_out", "snapshot_timed_out"])
+async def test_a_run_stopped_before_its_worker_launched_reports_a_prelaunch_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """A refused or timed-out CLI check and a timed-out baseline snapshot all end
+    the run before the worker starts, so Ghidra could not have run."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    async def check_cli(*_args, **_kwargs) -> None:
+        if stop == "cli_refused":
+            raise RunnerError("codex-cli 0.168.0 is too old; Dobby needs 0.169.0 or newer")
+        if stop == "cli_timed_out":
+            raise asyncio.TimeoutError
+
+    async def baseline_snapshot(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise asyncio.TimeoutError
+
+    async def never_launched(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the worker must not launch")
+
+    monkeypatch.setattr("dobby_subagent_mcp.backends.codex.worker.ensure_codex_ready", check_cli)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", baseline_snapshot)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._create_process_with_deadline", never_launched)
+    spec = runner.prepare(
+        ToolName.REVERSE_ENGINEER,
+        InvocationRequest(provider="codex", model="gpt-6.1-sol", prompt="inspect", repo_root=str(repo_root)),
+    ).model_copy(update={"ghidra_available": True})
+
+    response = await runner.run_resolved(spec)
+
+    assert response.stop_reason == (StopReason.ERROR if stop == "cli_refused" else StopReason.TIMEOUT)
+    assert response.reverse_engineer_details is not None
+    assert response.reverse_engineer_details.ghidra.mode == GhidraUsageMode.PRELAUNCH_FAILURE
+    persisted = ToolResponse.model_validate_json(spec.artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted.reverse_engineer_details == response.reverse_engineer_details
+
+
+@pytest.mark.asyncio
+async def test_an_uncancellable_wait_with_no_time_left_never_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the clock exactly at the deadline, cancel_run's wait gives up at once instead of polling a zero timeout."""
+    release = asyncio.Event()
+    run = asyncio.create_task(release.wait())
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    frozen = real_time()
+    frozen_reads: list[float] = []
+
+    def clock() -> float:
+        # The wait's first two reads (its deadline, then the time left) see
+        # one instant; everything else, the event loop included, runs on real time.
+        if sys._getframe(1).f_code.co_name == "_wait_uncancelled" and len(frozen_reads) < 2:
+            frozen_reads.append(frozen)
+            return frozen
+        return real_time()
+
+    monkeypatch.setattr(loop, "time", clock)
+    real_wait = asyncio.wait
+    waits: list[float | None] = []
+
+    async def recording_wait(fs, *, timeout=None, **kwargs):  # type: ignore[no-untyped-def]
+        waits.append(timeout)
+        return await real_wait(fs, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(background_runs_module.asyncio, "wait", recording_wait)
+    try:
+        await background_runs_module._wait_uncancelled(run, 0.0)
+        still_running = not run.done()
+    finally:
+        release.set()
+        await run
+
+    assert len(frozen_reads) == 2
+    assert waits == []
+    assert still_running
+
+
+@pytest.mark.asyncio
 async def test_background_run_manager_wait_rejects_conflicting_inputs(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
@@ -586,7 +999,7 @@ def test_background_run_manager_treats_traversal_task_id_as_not_found(tmp_path: 
 def test_background_run_manager_ignores_symlinked_runs_root_when_listing(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
-    artifacts_root = repo_root / ".codex-dobby"
+    artifacts_root = repo_root / ".dobby"
     artifacts_root.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -623,6 +1036,99 @@ def test_background_run_manager_lists_recent_runs(tmp_path: Path) -> None:
     assert {run.task_id for run in listing.runs} == {"task-one", "task-two"}
 
 
+def test_listing_shows_only_real_run_directories_newest_first(tmp_path: Path) -> None:
+    """A stray file or a symlink in the runs directory is not a run, however recent."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    specs = [_spec(repo_root, name) for name in ("oldest", "middle", "newest")]
+    for spec in specs:
+        write_json(spec.artifacts.result_json, _result(spec).model_dump(mode="json"))
+    runs_root = specs[0].artifacts.run_dir.parent
+    outside = tmp_path / "outside-run"
+    outside.mkdir()
+    (runs_root / "linked").symlink_to(outside, target_is_directory=True)
+    (runs_root / "notes.txt").write_text("not a run\n", encoding="utf-8")
+    now = time.time()
+    for age, spec in zip((300, 200, 100), specs, strict=True):
+        os.utime(spec.artifacts.run_dir, (now - age, now - age))
+    for newer in (outside, runs_root / "notes.txt"):
+        os.utime(newer, (now, now))
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:  # pragma: no cover
+            return _result(resolved)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+
+    assert [run.task_id for run in manager.list(repo_root, limit=10).runs] == ["newest", "middle", "oldest"]
+    assert [run.task_id for run in manager.list(repo_root, limit=2).runs] == ["newest", "middle"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_on_every_live_run_ignores_finished_runs_and_other_repositories(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            if resolved.repo_root == other_root:
+                await release.wait()
+            return _result(resolved)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(_spec(repo_root, "done-here"))
+    manager.start(_spec(other_root, "live-elsewhere"))
+    try:
+        finished = await manager.wait(repo_root, task_id="done-here", task_ids=None, timeout_seconds=30)
+        assert finished.state == AsyncRunState.FINISHED
+
+        lookup = await manager.wait(repo_root, task_id=None, task_ids=None, timeout_seconds=0.05)
+
+        assert lookup.state == AsyncRunState.NOT_FOUND
+        assert "No live background runs" in lookup.summary
+    finally:
+        release.set()
+        await manager.wait(other_root, task_id="live-elsewhere", task_ids=None, timeout_seconds=30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_behind", ["nothing", "placeholder", "final_error"])
+async def test_a_cancelled_background_run_keeps_only_a_cancel_the_runner_recorded(
+    tmp_path: Path, left_behind: str
+) -> None:
+    """Only a final cancelled result is the runner's own account of the cancel;
+    anything else on disk is replaced by the background cancellation."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "cancelled-early")
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            if left_behind != "nothing":
+                written = blocked_response(
+                    resolved,
+                    "Run did not complete." if left_behind == "placeholder" else "RuntimeError: boom",
+                    stop_reason=StopReason.CANCELLED if left_behind == "placeholder" else StopReason.ERROR,
+                    placeholder=left_behind == "placeholder",
+                )
+                write_json(resolved.artifacts.result_json, written.model_dump(mode="json", by_alias=True))
+            raise asyncio.CancelledError()
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(spec)
+    lookup = await manager.wait(repo_root, task_id="cancelled-early", task_ids=None, timeout_seconds=30)
+
+    assert lookup.result is not None
+    assert lookup.result.summary == "Background run was cancelled before completion."
+    assert lookup.result.stop_reason == StopReason.CANCELLED
+    assert lookup.result.result_state == ResultArtifactState.FINAL
+    persisted = ToolResponse.model_validate_json(spec.artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted.summary == "Background run was cancelled before completion."
+
+
 @pytest.mark.asyncio
 async def test_background_failure_keeps_the_runner_cleanup_warnings(
     tmp_path: Path,
@@ -640,12 +1146,11 @@ async def test_background_failure_keeps_the_runner_cleanup_warnings(
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
     manager = BackgroundRunManager(runner)
 
@@ -657,20 +1162,20 @@ async def test_background_failure_keeps_the_runner_cleanup_warnings(
     async def boom(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("codex exploded")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", boom)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", boom)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._cleanup_private_child_runtime",
+        "dobby_subagent_mcp.runner.cleanup_private_runtime",
         lambda path, logger=None: leak,
     )
 
     spec = runner.prepare(
-        ToolName.PLAN, InvocationRequest(prompt="inspect", repo_root=str(repo_root))
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-6.1-sol", prompt="inspect", repo_root=str(repo_root))
     )
     handle = manager.start(spec)
     await manager.wait(repo_root, None, [handle.task_id], 30.0)
 
     persisted = json.loads(
-        (repo_root / ".codex-dobby" / "runs" / handle.task_id / "result.json").read_text(
+        (repo_root / ".dobby" / "runs" / handle.task_id / "result.json").read_text(
             encoding="utf-8"
         )
     )
@@ -696,28 +1201,27 @@ async def test_cancelled_background_run_does_not_report_the_pre_run_placeholder(
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
     manager = BackgroundRunManager(runner)
 
     async def cancel_mid_run(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise asyncio.CancelledError()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", cancel_mid_run)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", cancel_mid_run)
 
     spec = runner.prepare(
-        ToolName.PLAN, InvocationRequest(prompt="inspect", repo_root=str(repo_root))
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-6.1-sol", prompt="inspect", repo_root=str(repo_root))
     )
     handle = manager.start(spec)
     await manager.wait(repo_root, None, [handle.task_id], 30.0)
 
     persisted = json.loads(
-        (repo_root / ".codex-dobby" / "runs" / handle.task_id / "result.json").read_text(
+        (repo_root / ".dobby" / "runs" / handle.task_id / "result.json").read_text(
             encoding="utf-8"
         )
     )
@@ -741,28 +1245,27 @@ async def test_background_failure_reports_the_cause_once_and_keeps_duration(
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
     manager = BackgroundRunManager(runner)
 
     async def boom(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise RuntimeError("codex exploded")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", boom)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", boom)
 
     spec = runner.prepare(
-        ToolName.PLAN, InvocationRequest(prompt="inspect", repo_root=str(repo_root))
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-6.1-sol", prompt="inspect", repo_root=str(repo_root))
     )
     handle = manager.start(spec)
     await manager.wait(repo_root, None, [handle.task_id], 30.0)
 
     persisted = json.loads(
-        (repo_root / ".codex-dobby" / "runs" / handle.task_id / "result.json").read_text(
+        (repo_root / ".dobby" / "runs" / handle.task_id / "result.json").read_text(
             encoding="utf-8"
         )
     )
@@ -770,3 +1273,205 @@ async def test_background_failure_reports_the_cause_once_and_keeps_duration(
     mentions = [w for w in persisted["warnings"] if "codex exploded" in w]
     assert len(mentions) == 1, persisted["warnings"]
     assert persisted["duration_ms"] is not None
+
+
+# ------------------------------------------------------------------ cancel_run
+
+
+def _real_runner(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DobbyRunner:
+    from stop_harness import make_fake_bins, make_fake_codex_home
+
+    bins = make_fake_bins(tmp_path / "bin")
+    monkeypatch.setenv("CODEX_HOME", str(make_fake_codex_home(tmp_path / "codex-home")))
+    monkeypatch.setenv("FAKE_SILENCE", "60")
+    project_root = Path(__file__).resolve().parents[1]
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    return DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+        codex_binary=str(bins["codex"]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_stops_a_running_background_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from stop_harness import init_repo, kill_group_quietly, pid_alive, wait_for
+
+    from dobby_subagent_mcp.background_runs import CANCEL_RUN_REASON
+
+    repo_root = init_repo(tmp_path / "repo")
+    runner = _real_runner(repo_root, tmp_path, monkeypatch)
+    manager = BackgroundRunManager(runner)
+    spec = runner.prepare(
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-fake", prompt="p", repo_root=str(repo_root))
+    )
+    handle = manager.start(spec)
+    state_file = await asyncio.to_thread(wait_for, lambda: next(iter(spec.artifacts.run_dir.glob("fake-worker.json")), None), 30)
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    private_root = runner.active_run(handle.task_id).private_root
+    try:
+        started = time.monotonic()
+        lookup = await manager.cancel(repo_root, handle.task_id)
+        assert time.monotonic() - started < 5
+
+        assert lookup.state == AsyncRunState.FINISHED
+        assert lookup.task_id == handle.task_id
+        assert lookup.stop_reason == StopReason.CANCELLED
+        assert lookup.status == RunStatus.ERROR
+        assert lookup.result_state == ResultArtifactState.FINAL
+        assert lookup.summary == CANCEL_RUN_REASON
+        assert lookup.result is not None and lookup.result.summary == CANCEL_RUN_REASON
+        persisted = json.loads(spec.artifacts.result_json.read_text(encoding="utf-8"))
+        assert persisted["summary"] == CANCEL_RUN_REASON and persisted["result_state"] == "final"
+        assert not private_root.exists()
+        assert not pid_alive(state["pid"])
+        await asyncio.to_thread(wait_for, lambda: not pid_alive(state["grandchild_pid"]), 5)
+        assert runner.active_runs() == []
+        # The same shape get_run gives for the finished run.
+        assert manager.get(repo_root, handle.task_id).model_dump() == lookup.model_dump()
+    finally:
+        kill_group_quietly(state["pgid"])
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_of_a_run_that_has_not_started_yet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dobby_subagent_mcp.background_runs import CANCEL_RUN_REASON
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    runner = _real_runner(repo_root, tmp_path, monkeypatch)
+    manager = BackgroundRunManager(runner)
+    spec = runner.prepare(
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-fake", prompt="p", repo_root=str(repo_root))
+    )
+    handle = manager.start(spec)
+
+    # No await between: the background task never got to run.
+    lookup = await manager.cancel(repo_root, handle.task_id)
+
+    assert lookup.state == AsyncRunState.FINISHED
+    assert lookup.stop_reason == StopReason.CANCELLED
+    assert lookup.summary == CANCEL_RUN_REASON
+    assert json.loads(spec.artifacts.result_json.read_text(encoding="utf-8"))["result_state"] == "final"
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_of_an_unknown_run_cancels_nothing(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+
+    class FakeRunner:
+        pass
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    lookup = await manager.cancel(repo_root, "no-such-run")
+
+    assert lookup.state == AsyncRunState.NOT_FOUND
+    assert lookup.task_id == "no-such-run"
+    assert lookup.warnings[-1] == (
+        "cancel_run: run no-such-run is not a live background run of this server; nothing was cancelled."
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_of_a_finished_run_cancels_nothing(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "done-task")
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            return _result(resolved, summary="all done")
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(spec)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    lookup = await manager.cancel(repo_root, "done-task")
+
+    assert lookup.state == AsyncRunState.FINISHED
+    assert lookup.summary == "all done" and lookup.status == RunStatus.SUCCESS
+    assert lookup.warnings == [
+        "cancel_run: run done-task had already finished; nothing was cancelled."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pending_runs_lists_only_unfinished_background_runs(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            if resolved.artifacts.run_dir.name == "slow":
+                await release.wait()
+            return _result(resolved)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    slow, quick = _spec(repo_root, "slow"), _spec(repo_root, "quick")
+    manager.start(slow)
+    manager.start(quick)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    pending = manager.pending_runs()
+
+    assert [run.task_id for run in pending] == ["slow"]
+    assert pending[0].spec is slow and pending[0].task is not None and not pending[0].task.done()
+    release.set()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_cancelled", [True, False])
+async def test_cancel_run_cleans_up_a_run_that_ignores_its_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_cancelled: bool
+) -> None:
+    """Even a cancelled cancel_run leaves a final cancelled result behind."""
+    import dobby_subagent_mcp.background_runs as background_module
+
+    monkeypatch.setattr(background_module, "_CANCEL_RUN_WAIT_SECONDS", 0.3)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    runner = _real_runner(repo_root, tmp_path, monkeypatch)
+    release = asyncio.Event()
+
+    async def stubborn(resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+        return _result(resolved, summary="late")
+
+    monkeypatch.setattr(runner, "run_resolved", stubborn)
+    manager = BackgroundRunManager(runner)
+    spec = runner.prepare(
+        ToolName.PLAN, InvocationRequest(provider="codex", model="gpt-fake", prompt="p", repo_root=str(repo_root))
+    )
+    handle = manager.start(spec)
+    await asyncio.sleep(0)
+
+    cancelling = asyncio.create_task(manager.cancel(repo_root, handle.task_id))
+    try:
+        if caller_cancelled:
+            await asyncio.sleep(0.05)
+            cancelling.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelling
+        else:
+            lookup = await cancelling
+            assert lookup.state == AsyncRunState.FINISHED and lookup.summary == "Cancelled by cancel_run."
+        persisted = json.loads(spec.artifacts.result_json.read_text(encoding="utf-8"))
+        assert (persisted["result_state"], persisted["stop_reason"]) == ("final", "cancelled")
+        assert persisted["summary"] == "Cancelled by cancel_run."
+    finally:
+        release.set()
+        await asyncio.sleep(0.01)

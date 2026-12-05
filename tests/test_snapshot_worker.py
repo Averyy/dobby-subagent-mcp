@@ -10,12 +10,13 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from codex_dobby_mcp.models import RepoSnapshot
-from codex_dobby_mcp.snapshot_worker import main
+from dobby_subagent_mcp.models import RepoSnapshot
+from dobby_subagent_mcp.snapshot_worker import main
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -49,7 +50,7 @@ def test_main_emits_one_json_snapshot_line(
     snapshot = RepoSnapshot.model_validate(json.loads(out))
     assert "tracked.py" in snapshot.dirty_files
     assert "untracked.py" in snapshot.dirty_files
-    assert snapshot.status_entries
+    assert set(snapshot.path_fingerprints) == set(snapshot.dirty_files)
 
 
 @pytest.mark.parametrize(
@@ -67,7 +68,7 @@ def test_flags_are_forwarded_to_the_snapshot_builder(
     repo = _repo(tmp_path)
     seen: dict[str, object] = {}
 
-    from codex_dobby_mcp import snapshot_worker as worker
+    from dobby_subagent_mcp import snapshot_worker as worker
 
     def fake_build(root, *, include_head, use_metadata_fingerprints):
         seen.update(
@@ -105,7 +106,7 @@ def test_module_runs_as_a_subprocess_the_way_the_runner_spawns_it(
     (repo / "tracked.py").write_text("changed\n", encoding="utf-8")
 
     completed = subprocess.run(
-        [sys.executable, "-m", "codex_dobby_mcp.snapshot_worker",
+        [sys.executable, "-m", "dobby_subagent_mcp.snapshot_worker",
          "--repo-root", str(repo), "--include-head"],
         capture_output=True,
         text=True,
@@ -117,3 +118,23 @@ def test_module_runs_as_a_subprocess_the_way_the_runner_spawns_it(
     # --include-head is what makes the pre-run content available for diffing.
     assert snapshot.head_commit, "expected --include-head to resolve HEAD"
     assert "tracked.py" in snapshot.dirty_files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module", ["pydantic.py", "json.py", "dobby_subagent_mcp/__init__.py"])
+async def test_a_module_a_worker_planted_in_the_repository_is_never_imported(tmp_path: Path, module: str) -> None:
+    """With -m from the repository, Python would import these from it: the worker's code, unsandboxed."""
+    from dobby_subagent_mcp.repo_state import _capture_repo_snapshot_with_deadline
+
+    repo = _repo(tmp_path)
+    marker = tmp_path / "planted-code-ran"
+    planted = repo / module
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+
+    snapshot = await _capture_repo_snapshot_with_deadline(
+        repo, time.monotonic() + 60, include_head=True, use_metadata_fingerprints=False
+    )
+
+    assert not marker.exists()
+    assert module in snapshot.dirty_files

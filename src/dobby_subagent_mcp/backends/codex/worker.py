@@ -1,0 +1,296 @@
+"""The Codex provider steps: private runtime, launch, and reading a finished ``codex exec`` run."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
+from dobby_subagent_mcp.backends.base import LaunchPlan, ReviewVerdict, RunExit, WorkerOutcome
+from dobby_subagent_mcp.backends.codex.command import _mcp_disable_overrides, build_codex_command
+from dobby_subagent_mcp.backends.codex.diagnostics import (
+    _augment_codex_error,
+    _codex_project_trust_warning,
+    _collect_sandbox_violations,
+    _first_codex_stdout_error,
+    _first_meaningful_output_line,
+    _stall_diagnostics,
+)
+from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
+from dobby_subagent_mcp.backends.codex.rollouts import (
+    ReviewRolloutEvidence,
+    _quarantined_review_worker_result,
+    _review_execution_diagnostics,
+    _review_rollout_evidence,
+    _salvaged_review_worker_result_from_rollouts,
+    _verified_review_worker_result_from_rollouts,
+)
+from dobby_subagent_mcp.backends.codex.runtime import (
+    ChildRuntimeContext,
+    _prepare_child_runtime,
+    codex_keyring_auth_issue,
+    ensure_codex_ready,
+)
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.logging_utils import get_logger
+from dobby_subagent_mcp.models import RunArtifacts, ResolvedInvocation, WorkerResult
+from dobby_subagent_mcp.paths import MESSAGE_MAX_BYTES, read_run_artifact
+from dobby_subagent_mcp.prompts import RenderedPrompt
+from dobby_subagent_mcp.result_contract import _strict_worker_result, write_salvage_last_message
+from dobby_subagent_mcp.review_common import is_orchestrated_review, review_details_for_spec
+from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, child_environment
+
+
+_STALL_THRESHOLD_SECONDS = 180.0
+_STALL_THRESHOLD_HIGH_EFFORT_SECONDS = 300.0
+
+
+def stall_threshold_for_effort(effort: str | None) -> float:
+    # Levels come from live catalogs, so one Dobby has never heard of gets the
+    # longer allowance: killing a deep run early is the costlier mistake.
+    if effort in (None, "minimal", "low", "medium"):
+        return _STALL_THRESHOLD_SECONDS
+    return _STALL_THRESHOLD_HIGH_EFFORT_SECONDS
+
+
+def load_worker_result(artifacts: RunArtifacts, *, allow_missing: bool) -> WorkerResult | None:
+    """Codex's structured answer from ``last_message.txt``.
+
+    ``allow_missing`` (a run that exited badly or timed out) turns a missing,
+    empty or invalid answer into None; otherwise each is a RunnerError. An
+    artifact that cannot be read safely (not a regular file, over the cap, or
+    in a replaced run directory) is always a RunnerError: only a worker
+    tampering with its run directory leaves one.
+    """
+    read = read_run_artifact(artifacts, artifacts.last_message_txt, max_bytes=MESSAGE_MAX_BYTES)
+    if read.issue is not None:
+        raise RunnerError(f"Codex's last message artifact could not be read: {read.issue}")
+    if read.data is None:
+        if allow_missing:
+            return None
+        raise RunnerError("Codex completed without writing the last message artifact")
+
+    try:
+        raw_last_message = read.data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        if allow_missing:
+            return None
+        raise RunnerError("Codex completed with structured output that is not UTF-8") from exc
+    if not raw_last_message:
+        if allow_missing:
+            return None
+        raise RunnerError("Codex completed with an empty last message artifact")
+
+    try:
+        json.loads(raw_last_message)
+    except json.JSONDecodeError as exc:
+        if allow_missing:
+            return None
+        raise RunnerError("Codex completed with non-JSON structured output") from exc
+
+    worker_result = _strict_worker_result(raw_last_message)
+    if worker_result is None:
+        if allow_missing:
+            return None
+        raise RunnerError("Codex completed with invalid structured output")
+    return worker_result
+
+
+def summary_hints(stdout: str, stderr: str, run: RunExit) -> tuple[str | None, str]:
+    """(lead summary, fallback summary) for a Codex run.
+
+    A genuine top-level Codex failure (a ``{"type":"error"}`` or
+    ``{"type":"turn.failed"}`` event on stdout) is the root cause of a hard
+    failure and leads the summary ahead of derived diagnostics such as a
+    review's "0/N subagents" — those describe the symptom and send callers
+    chasing the wrong problem. Stalls and timeouts carry their own, more
+    specific reasons. The fallback, used when there is neither an error
+    reason nor a worker summary, prefers that same event over the often
+    noisy stderr trace.
+    """
+    codex_error = _first_codex_stdout_error(stdout)
+    augmented = _augment_codex_error(codex_error) if codex_error else None
+    lead = augmented if not run.interrupted and run.exit_code not in (0, None) else None
+    if augmented:
+        return lead, augmented
+    if run.timeout_hit:
+        return lead, "Codex run timed out before returning structured output"
+    for source in (stderr, stdout):
+        first_line = _first_meaningful_output_line(source)
+        if first_line:
+            return lead, first_line
+    if run.exit_code is not None:
+        return lead, f"Codex exited with status {run.exit_code}"
+    return lead, "Codex run failed before producing output"
+
+
+class CodexWorker:
+    prompt_name = "Codex"
+    io_label = "Codex"
+    write_guard = "not attributable to codex; codex's read-only sandbox blocks writes"
+
+    def __init__(self, binary: str, review_agents_root: Path) -> None:
+        self.binary = binary
+        self.review_agents_root = review_agents_root
+        self.logger = get_logger("runner")
+
+    def check_platform(self) -> None:
+        return None
+
+    def prepare_runtime(self, spec: ResolvedInvocation) -> ChildRuntimeContext:
+        return _prepare_child_runtime(spec.artifacts)
+
+    async def check_cli(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, deadline: float) -> None:
+        keyring_issue = codex_keyring_auth_issue(runtime.home_config_path, runtime.codex_home, os.environ)
+        if keyring_issue is not None:
+            raise RunnerError(keyring_issue)
+        # A config Dobby cannot read or parse fails the run here, before the
+        # baseline snapshot, rather than at launch: Codex could start MCP
+        # servers from it that Dobby could not turn off. The user's own file,
+        # not the private copy launch reads, so an error names a file they can
+        # fix; the copy differs only in rewritten paths.
+        _mcp_disable_overrides(spec.repo_root, home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
+        # From the private scratch directory: never the repository.
+        await ensure_codex_ready(
+            self.binary,
+            runtime.scratch_root,
+            child_environment(os.environ, overrides=runtime.env_overrides),
+            deadline,
+        )
+
+    def worker_prompt(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, rendered: RenderedPrompt) -> str:
+        return rendered.text
+
+    def launch(
+        self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, rendered: RenderedPrompt, prompt_text: str
+    ) -> LaunchPlan:
+        command = build_codex_command(
+            spec,
+            self.binary,
+            spec.artifacts.output_schema_json,
+            self.review_agents_root,
+            runtime.home_config_path,
+            # The assignments the prompt embedded, delivered to each child
+            # through its own agent definition in the private runtime so the
+            # parent cannot decide what a reviewer reviews.
+            review_assignments=rendered.review_subagent_assignments,
+            review_agent_config_dir=runtime.codex_home / "dobby-agents",
+            scratch_root=runtime.scratch_root,
+        )
+        return LaunchPlan(
+            argv=command.argv,
+            # Codex runs in the repository; ``-C`` says so too.
+            cwd=spec.repo_root,
+            env=child_environment(os.environ, overrides=runtime.env_overrides),
+            stdin=prompt_text.encode("utf-8"),
+            chunk_mapper=map_codex_chunk,
+            stall_threshold_seconds=stall_threshold_for_effort(spec.reasoning_effort),
+            missing_binary_message=f"Codex executable not found: {self.binary}",
+        )
+
+    async def read_outcome(
+        self,
+        spec: ResolvedInvocation,
+        runtime: ChildRuntimeContext,
+        rendered: RenderedPrompt,
+        run: RunExit,
+        stdout: str,
+        stderr: str,
+    ) -> WorkerOutcome:
+        evidence = (
+            await asyncio.to_thread(
+                _review_rollout_evidence,
+                runtime.codex_home,
+                spec.request.agents,
+                # The exact strings the prompt embedded, not a second
+                # derivation of them: each child attests a SHA-256 digest of
+                # its assignment, and validation compares against these.
+                rendered.review_subagent_messages,
+                allow_truncated_tail=run.timeout_hit or run.exit_code not in (0, None),
+            )
+            if is_orchestrated_review(spec)
+            else None
+        )
+        error: str | None = None
+        try:
+            worker = load_worker_result(spec.artifacts, allow_missing=run.exit_code != 0 or run.timeout_hit)
+        except RunnerError as exc:
+            worker = None
+            error = str(exc)
+        events = map_stream(map_codex_chunk, stdout)
+        salvaged = None
+        if worker is None and evidence is not None:
+            salvaged = _salvaged_review_worker_result_from_rollouts(evidence)
+        recovered = salvaged is not None
+        if worker is None and evidence is None and run.interrupted:
+            salvaged = salvage_worker_result(events, "Codex")
+        if salvaged is not None:
+            worker, error = salvaged, None
+            write_salvage_last_message(spec.artifacts, salvaged)
+        review = None
+        if evidence is not None:
+            worker, review = self._review_verdict(spec, worker, evidence, recovered=recovered)
+        lead, fallback = summary_hints(stdout, stderr, run)
+        trust_warning = _codex_project_trust_warning(stderr)
+        return WorkerOutcome(
+            worker_result=worker,
+            error=error,
+            sandbox_violations=tuple(_collect_sandbox_violations(stdout)),
+            warnings=(trust_warning,) if trust_warning is not None else (),
+            review=review,
+            recovered=recovered,
+            stall_message=(
+                _stall_diagnostics(stderr, stdout, stall_threshold_for_effort(spec.reasoning_effort))
+                if run.stall_hit
+                else None
+            ),
+            lead_summary=lead,
+            fallback_summary=fallback,
+            events=tuple(events),
+        )
+
+    def _review_verdict(
+        self,
+        spec: ResolvedInvocation,
+        worker: WorkerResult | None,
+        evidence: ReviewRolloutEvidence,
+        *,
+        recovered: bool,
+    ) -> tuple[WorkerResult, ReviewVerdict]:
+        """Replace the parent's account of an orchestrated review with what the rollouts prove.
+
+        The parent only orchestrates. Its answer is not evidence, so the
+        result and the per-lens manifest are both rebuilt from the exact
+        terminal child results the rollout validator correlated.
+        """
+        diagnostics = _review_execution_diagnostics(spec.request.agents, evidence)
+        if evidence.collected and not evidence.validation_issues:
+            if not recovered:
+                # A recovered result was already rebuilt from these rollouts.
+                worker = _verified_review_worker_result_from_rollouts(evidence)
+        else:
+            # Global rollout failures break the evidence chain for every child.
+            # Do not leak parent-authored or partially parsed child prose
+            # through fields callers may consume even when status=error. Log
+            # first: the rollouts that prove the cause are deleted with the
+            # private runtime moments from now, so this is the only durable
+            # record beyond the response itself.
+            self.logger.warning(
+                "Review evidence chain failed globally for %s: %s",
+                spec.artifacts.run_dir.name,
+                "; ".join(evidence.validation_issues) or "rollout evidence was not collected",
+            )
+            worker = _quarantined_review_worker_result()
+        assert worker is not None  # a recovered result exists whenever ``recovered`` is set
+        return worker, ReviewVerdict(
+            details=review_details_for_spec(spec, worker_result=worker, coverage=diagnostics),
+            usable=diagnostics.manifest_validated and diagnostics.usable_count > 0,
+            all_completed=diagnostics.all_completed,
+            warnings=tuple(diagnostics.warnings),
+            failure=diagnostics.failure_summary(),
+            reported_paths=tuple(
+                path for agent in evidence.agents for path in agent.reported_mutation_paths
+            ),
+        )

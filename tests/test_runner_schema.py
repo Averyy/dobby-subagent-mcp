@@ -1,5 +1,11 @@
 import asyncio
-import codex_dobby_mcp.runner as runner_module
+import base64
+from conftest import needs_enforced_permissions
+from fake_process import StreamingFake
+from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
+import dobby_subagent_mcp.backends.codex.runtime as runtime_module
+import dobby_subagent_mcp.runner as runner_module
+import dobby_subagent_mcp.paths as paths_module
 from dataclasses import replace
 from contextlib import suppress
 import hashlib
@@ -7,21 +13,20 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 
 import pytest
 from pydantic import ValidationError
 
-from codex_dobby_mcp.models import (
+from dobby_subagent_mcp.errors import InvocationValidationError
+from dobby_subagent_mcp.models import (
     Completeness,
-    DEFAULT_REASONING_EFFORTS,
     DEFAULT_TIMEOUT_SECONDS,
     GhidraUsageMode,
     InvocationRequest,
+    Provider,
     RECURSION_GUARD_ENV,
     ResultArtifactState,
-    ReasoningEffort,
     ReviewAgent,
     ReviewAgentExecutionStatus,
     ReviewDetails,
@@ -33,51 +38,57 @@ from codex_dobby_mcp.models import (
     RunStatus,
     WorkerResult,
 )
-from codex_dobby_mcp.paths import PathResolutionError, reverse_engineer_default_writable_roots
-from codex_dobby_mcp.review_agents import (
+from dobby_subagent_mcp.paths import PathResolutionError, reverse_engineer_default_writable_roots
+from dobby_subagent_mcp.review_agents import (
     REVIEW_AGENT_DEFINITIONS,
-    REVIEW_SUBAGENT_DEFAULT_MODEL,
-    REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT,
-    review_agents_root,
+    review_agent_assets_root,
 )
-from codex_dobby_mcp.runner import (
-    CodexRunner,
-    RunnerError,
+from dobby_subagent_mcp.backends.codex.diagnostics import (
     _augment_codex_error,
-    _build_repo_snapshot,
-    _codex_home_permission_issue,
     _collect_sandbox_violations,
-    _mirror_runtime_config_references,
-    _cleanup_private_child_runtime,
-    _changed_status_files,
-    _create_process_with_deadline,
-    _execute_process_with_streaming_logs,
-    _ensure_multi_agent_v2_available,
     _first_meaningful_output_line,
-    _ghidra_usage_mode,
-    _git_status,
-    _path_fingerprint,
-    _reverse_engineer_details_for_run,
-    _reverse_engineer_failure_details,
+    _stall_diagnostics,
+)
+from dobby_subagent_mcp.backends.codex.rollouts import (
     _review_execution_diagnostics,
     _quarantined_review_worker_result,
     _review_rollout_evidence as _raw_review_rollout_evidence,
     _rollout_validation_issues,
-    _response_with_private_runtime_cleanup_failure,
     ReviewRolloutAgentEvidence,
     ReviewRolloutEvidence,
-    _rewrite_path_prefix,
     _salvaged_review_worker_result_from_rollouts,
-    _salvage_exec_trace,
-    _salvage_worker_result_from_trace,
-    _shielded_terminate_process,
-    _stall_diagnostics,
-    _rerun_lens_next_steps,
-    _stall_threshold_for_effort,
-    _strict_child_worker_result,
-    _strict_worker_result,
     _verified_review_worker_result_from_rollouts,
-    _write_private_text,
+)
+from dobby_subagent_mcp.backends.codex.runtime import (
+    _mirror_runtime_config_references,
+    _rewrite_path_prefix,
+)
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.process import _create_process_with_deadline, _shielded_terminate_process
+from dobby_subagent_mcp.acp_events import map_stream
+from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
+from dobby_subagent_mcp.result_contract import _strict_child_worker_result, _strict_worker_result
+from dobby_subagent_mcp.runner import (
+    DobbyRunner,
+    _execute_process_with_streaming_logs,
+)
+from dobby_subagent_mcp.backends.base import RunExit, WorkerOutcome
+from dobby_subagent_mcp.backends.codex.worker import stall_threshold_for_effort as _stall_threshold_for_effort
+from dobby_subagent_mcp.backends.codex.worker import summary_hints
+from dobby_subagent_mcp.finalize import resolve_summary, with_runtime_cleanup_failure
+from dobby_subagent_mcp.ownership import cleanup_private_runtime
+from dobby_subagent_mcp.fsutil import write_private_text as _write_private_text
+from dobby_subagent_mcp.review_common import rerun_lens_next_steps as _rerun_lens_next_steps
+from dobby_subagent_mcp.repo_state import (
+    _build_repo_snapshot,
+    _changed_status_files,
+    _git_status,
+    _path_fingerprint,
+)
+from dobby_subagent_mcp.reverse_engineer_details import (
+    _ghidra_usage_mode,
+    reverse_engineer_details_for_run as _reverse_engineer_details_for_run,
+    reverse_engineer_failure_details as _reverse_engineer_failure_details,
 )
 
 
@@ -85,12 +96,12 @@ def _request(**overrides) -> InvocationRequest:
     """Build an InvocationRequest bypassing the minimum timeout for unit tests."""
     defaults = dict(
         prompt="test prompt",
-        repo_root=None,
         files=[],
         important_context=None,
         timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
         extra_roots=[],
-        model=None,
+        provider=Provider.CODEX,
+        model="gpt-6.1-sol",
         reasoning_effort=None,
         agents=[],
         danger=False,
@@ -99,24 +110,41 @@ def _request(**overrides) -> InvocationRequest:
     return InvocationRequest.model_construct(**defaults)
 
 
-def _review_execution_manifest(
-    agents: list[ReviewAgent],
-    *,
-    statuses: dict[ReviewAgent, str] | None = None,
-) -> dict[str, object]:
-    statuses = statuses or {}
-    return {
-        "protocol": "multi_agent_v2",
-        "agents": [
-            {
-                "review_agent": agent.value,
-                "task_name": f"dobby_review_{agent.value}",
-                "status": statuses.get(agent, "completed"),
-                "summary": f"{agent.value} review {statuses.get(agent, 'completed')}",
-            }
-            for agent in agents
-        ],
-    }
+def _codex_jsonl(*events: dict) -> str:
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def _ghidra_mcp_call(call_id: str, tool: str) -> list[dict]:
+    item = {"id": call_id, "type": "mcp_tool_call", "server": "ghidra", "tool": tool, "arguments": {},
+            "result": None, "error": None}
+    return [
+        {"type": "item.started", "item": {**item, "status": "in_progress"}},
+        {"type": "item.completed", "item": {**item, "status": "completed"}},
+    ]
+
+
+# A 0.171 --json reverse-engineering run: three startup MCP calls, then one
+# shell command that dispatches through the mounted helper.
+_GHIDRA_HELPER_RUN_STDOUT = _codex_jsonl(
+    *_ghidra_mcp_call("item_0", "list_instances"),
+    *_ghidra_mcp_call("item_1", "connect_instance"),
+    *_ghidra_mcp_call("item_2", "check_tools"),
+    {
+        "type": "item.started",
+        "item": {
+            "id": "item_3",
+            "type": "command_execution",
+            "command": (
+                "python3 - <<'EOF'\n"
+                "open_programs = gh.dispatch_get('/list_open_programs')\n"
+                "strings = gh.dispatch_get('/search_strings', params={'search_term': 'Dirac'})\nEOF"
+            ),
+            "aggregated_output": "",
+            "exit_code": None,
+            "status": "in_progress",
+        },
+    },
+)
 
 
 def _rollout_evidence(
@@ -147,7 +175,6 @@ def _rollout_evidence(
                 warnings=[],
                 refused=False,
                 file_diffs=[],
-                review_execution=None,
             )
             if completeness is not None
             else None
@@ -158,7 +185,9 @@ def _rollout_evidence(
                 task_name=task_name,
                 agent_role=task_name,
                 spawn_attempt_count=1,
-                started_count=1 if child_result is not None else 0,
+                # 0.169+ v2 children: no started event; the spawn output
+                # names the child's path.
+                started_count=0,
                 child_thread_ids=(f"thread-{agent.value}",) if child_result is not None else (),
                 child_roles=(task_name,) if child_result is not None else (),
                 delivered_count=1 if child_result is not None else 0,
@@ -167,12 +196,8 @@ def _rollout_evidence(
                 # terminal event either. Claiming otherwise here is what let
                 # the partial-coverage tests pass against a broken runner.
                 terminal_event_count=1 if child_result is not None else 0,
-                child_multi_agent_versions=("disabled",)
-                if child_result is not None
-                else (),
-                started_thread_ids=(f"thread-{agent.value}",)
-                if child_result is not None
-                else (),
+                child_multi_agent_versions=("v2",) if child_result is not None else (),
+                spawn_output_task_names=(f"/root/{task_name}",) if child_result is not None else (),
             )
         )
     return ReviewRolloutEvidence(
@@ -182,18 +207,65 @@ def _rollout_evidence(
     )
 
 
+def _fernet_shaped_token(ciphertext_length: int = 2944, *, version: int = 0x80, padded: bool = True) -> str:
+    """URL-safe base64 bytes laid out like the Fernet token codex-cli 0.171 persists.
+
+    Version byte, 8-byte timestamp, 16-byte IV, ``ciphertext_length`` bytes of
+    AES-CBC ciphertext, then a 32-byte HMAC. The bytes are opaque, not a
+    decryptable token: Dobby checks only the structure. The default length is
+    the captured correctness token's (3001 decoded bytes).
+    """
+    ciphertext = b"".join(
+        hashlib.sha256(index.to_bytes(4, "big")).digest()
+        for index in range(ciphertext_length // 32 + 1)
+    )[:ciphertext_length]
+    token = (
+        bytes([version])
+        + (1_796_365_580).to_bytes(8, "big")
+        + bytes(range(16))
+        + ciphertext
+        + hashlib.sha256(b"hmac").digest()
+    )
+    encoded = base64.urlsafe_b64encode(token).decode("ascii")
+    return encoded if padded else encoded.rstrip("=")
+
+
+def _sub_agent_activity_item(kind: str, item_id: str, child_thread_id: str, agent_path: str) -> dict[str, object]:
+    """A root ``item_completed`` SubAgentActivity record as codex-cli 0.171 writes it."""
+    return {
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "root-thread",
+            "turn_id": "root-turn",
+            "item": {
+                "type": "SubAgentActivity",
+                "model": None,
+                "reasoning_effort": None,
+                "id": item_id,
+                "kind": kind,
+                "agent_thread_id": child_thread_id,
+                "agent_path": agent_path,
+            },
+        },
+    }
+
+
 def _write_review_rollouts(
     codex_home: Path,
     statuses: dict[ReviewAgent, Completeness | None],
     *,
-    modern_v2: bool = False,
-    nested_collaboration: bool = False,
+    nested_call: dict | None = None,
 ) -> None:
-    """Write a production-shaped v2 rollout tree.
+    """Write a v2 rollout tree in the codex-cli 0.171 paginated-history shape.
+
+    Each spawn has a ``call_id``, an ``item_completed`` SubAgentActivity start
+    naming the child thread, and a ``function_call_output`` naming the child's
+    path; each child session runs in multi-agent mode ``v2``.
 
     A ``None`` completeness models a lens the parent spawned but whose child
     never started: the ``spawn_agent`` call is present, and nothing else is —
-    no started event, no child session file, no terminal event, no delivery.
+    no spawn output, no child session file, no terminal event, no delivery.
     """
     sessions_root = codex_home / "sessions" / "2026" / "08" / "12"
     sessions_root.mkdir(parents=True)
@@ -226,46 +298,34 @@ def _write_review_rollouts(
             "payload": {
                 "type": "function_call",
                 "name": "spawn_agent",
+                "namespace": "collaboration",
                 "arguments": json.dumps(
                     {
                         "task_name": task_name,
                         "agent_type": task_name,
                         "fork_turns": "none",
-                        "message": "gAAAA" + ("A" * 256),
+                        "message": _fernet_shaped_token(),
                     }
                 ),
             },
         }
-        if modern_v2:
-            spawn_payload["payload"]["call_id"] = f"spawn-{agent.value}"
+        spawn_payload["payload"]["call_id"] = f"spawn-{agent.value}"
         root_items.append(spawn_payload)
         if completeness is None:
             # Spawn attempted, child never started. No further rollout
             # evidence exists for this lens.
             continue
-        if modern_v2:
-            root_items.append(
-                {
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call_output",
-                        "call_id": f"spawn-{agent.value}",
-                        "output": json.dumps({"task_name": agent_path}),
-                    },
-                }
-            )
-        else:
-            root_items.append(
-                {
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "sub_agent_activity",
-                        "agent_path": agent_path,
-                        "agent_thread_id": child_thread_id,
-                        "kind": "started",
-                    },
-                }
-            )
+        root_items.append(_sub_agent_activity_item("started", f"spawn-{agent.value}", child_thread_id, agent_path))
+        root_items.append(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": f"spawn-{agent.value}",
+                    "output": json.dumps({"task_name": agent_path}),
+                },
+            }
+        )
         assignment_digest = _fixture_assignment_digest(agent)
         child_result = WorkerResult(
             summary=(
@@ -279,7 +339,9 @@ def _write_review_rollouts(
             warnings=[],
             refused=False,
             file_diffs=[],
-            review_execution=None,
+        )
+        root_items.append(
+            _sub_agent_activity_item("completed", f"subagent-completed-{agent.value}", child_thread_id, agent_path)
         )
         root_items.append(
             {
@@ -322,7 +384,7 @@ def _write_review_rollouts(
                     },
                     "thread_source": "subagent",
                     "agent_path": agent_path,
-                    "multi_agent_version": "v2" if modern_v2 else "disabled",
+                    "multi_agent_version": "v2",
                 },
             },
             {
@@ -333,11 +395,8 @@ def _write_review_rollouts(
                 },
             },
         ]
-        if modern_v2 and nested_collaboration and agent == ReviewAgent.CORRECTNESS:
-            child_items.insert(1, {
-                "type": "response_item",
-                "payload": {"type": "function_call", "name": "spawn_agent", "arguments": "{}"},
-            })
+        if nested_call is not None and agent == ReviewAgent.CORRECTNESS:
+            child_items.insert(1, {"type": "response_item", "payload": nested_call})
         (sessions_root / f"{child_thread_id}.jsonl").write_text(
             "\n".join(json.dumps(item) for item in child_items) + "\n",
             encoding="utf-8",
@@ -349,6 +408,7 @@ def _write_review_rollouts(
                 "payload": {
                     "type": "function_call",
                     "name": "list_agents",
+                    "namespace": "collaboration",
                     "call_id": "list-agents-call",
                     "arguments": "{}",
                 },
@@ -428,15 +488,7 @@ def stub_snapshot_helper(monkeypatch: pytest.MonkeyPatch) -> None:
             use_metadata_fingerprints=use_metadata_fingerprints,
         )
 
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)
-
-    async def fake_v2_capability(*_args, **_kwargs) -> None:
-        return None
-
-    monkeypatch.setattr(
-        "codex_dobby_mcp.runner._ensure_multi_agent_v2_available",
-        fake_v2_capability,
-    )
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)
 
 
 @pytest.fixture(autouse=True)
@@ -450,7 +502,7 @@ def writable_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_worker_schema_file_is_valid_json_schema() -> None:
     schema_path = (
-        Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets" / "schemas" / "worker-output.schema.json"
+        Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets" / "schemas" / "worker-output.schema.json"
     )
     payload = json.loads(schema_path.read_text(encoding="utf-8"))
 
@@ -465,11 +517,7 @@ def test_worker_schema_file_is_valid_json_schema() -> None:
         "warnings",
         "refused",
         "file_diffs",
-        "review_execution",
     ]
-    agent_properties = payload["properties"]["review_execution"]["anyOf"][0]["properties"]["agents"]["items"]["properties"]
-    assert agent_properties["task_name"]["minLength"] == 1
-    assert agent_properties["summary"]["minLength"] == 1
 
 
 def test_private_runtime_cleanup_failure_is_returned_and_escalates_response(
@@ -477,19 +525,19 @@ def test_private_runtime_cleanup_failure_is_returned_and_escalates_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     private_root = tmp_path / "private-runtime"
-    private_root.mkdir()
+    (private_root / "codex-home").mkdir(parents=True)
 
-    def fail_rmtree(_path: Path) -> None:
+    def fail_rmtree(_path: Path, **_kwargs: object) -> None:
         raise OSError("resource busy")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.shutil.rmtree", fail_rmtree)
-    issue = _cleanup_private_child_runtime(private_root)
+    monkeypatch.setattr("dobby_subagent_mcp.backends.codex.runtime.shutil.rmtree", fail_rmtree)
+    issue = cleanup_private_runtime(private_root)
 
     assert issue is not None
     assert str(private_root) in issue
     assert "copied credentials and session data" in issue
 
-    response = ToolResponse(
+    response = ToolResponse(provider="codex",
         task_id="task-1",
         tool=ToolName.REVIEW,
         status=RunStatus.SUCCESS,
@@ -505,21 +553,47 @@ def test_private_runtime_cleanup_failure_is_returned_and_escalates_response(
         warnings=["existing warning"],
         raw_output_available=True,
         model="gpt-5.5",
-        reasoning_effort=ReasoningEffort.MEDIUM,
+        reasoning_effort="medium",
     )
-    escalated = _response_with_private_runtime_cleanup_failure(response, issue)
+    escalated = with_runtime_cleanup_failure(response, issue)
 
     assert escalated.status == RunStatus.ERROR
     assert escalated.completeness == Completeness.BLOCKED
     assert escalated.stop_reason == StopReason.ERROR
     assert escalated.summary == issue
-    assert escalated.warnings == [issue, "existing warning"]
+    # The worker's own summary is kept, right after the reason the run failed.
+    assert escalated.warnings == [issue, "review complete", "existing warning"]
     assert escalated.important_facts == ["verified finding"]
 
 
-def test_default_reasoning_efforts_include_high_build_and_medium_validate() -> None:
-    assert DEFAULT_REASONING_EFFORTS[ToolName.BUILD] == ReasoningEffort.HIGH
-    assert DEFAULT_REASONING_EFFORTS[ToolName.VALIDATE] == ReasoningEffort.MEDIUM
+@pytest.mark.parametrize("tool", list(ToolName))
+def test_every_tool_defaults_to_medium_effort(tmp_path: Path, tool: ToolName) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    spec = runner._resolve(tool, _request(repo_root=str(tmp_path)))
+
+    assert spec.reasoning_effort == "medium"
+
+
+@pytest.mark.parametrize("missing", ["provider", "model"])
+def test_runner_refuses_to_pick_a_worker_for_the_caller(tmp_path: Path, missing: str) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    with pytest.raises(InvocationValidationError, match="provider and model are required"):
+        runner._resolve(ToolName.PLAN, _request(repo_root=str(tmp_path), **{missing: None}))
+    assert not (tmp_path / ".dobby").exists()
 
 
 def test_review_details_remain_compatible_with_pre_v2_result_artifacts() -> None:
@@ -552,29 +626,16 @@ def test_reverse_engineer_details_report_helper_fallback_calls(tmp_path: Path) -
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
-    spec = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(prompt="inspect binary"))
+    spec = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect binary"))
     spec = spec.model_copy(update={"ghidra_available": True})
 
-    details = _reverse_engineer_details_for_run(
-        spec,
-        stdout="",
-        stderr="\n".join(
-            [
-                "mcp: ghidra/list_instances started",
-                "mcp: ghidra/connect_instance started",
-                "mcp: ghidra/check_tools started",
-                "    open_programs = gh.dispatch_get('/list_open_programs')",
-                "        strings = gh.dispatch_get('/search_strings', params={'search_term': 'Dirac'})",
-            ]
-        ),
-    )
+    details = _reverse_engineer_details_for_run(spec, events=map_stream(map_codex_chunk, _GHIDRA_HELPER_RUN_STDOUT))
 
     assert details is not None
     assert details.ghidra is not None
@@ -590,17 +651,16 @@ def test_reverse_engineer_failure_details_report_prelaunch_failure(tmp_path: Pat
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
-    spec = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(prompt="inspect binary"))
+    spec = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect binary"))
     spec = spec.model_copy(update={"ghidra_available": True})
 
-    details = _reverse_engineer_failure_details(spec, prelaunch_failure=True)
+    details = _reverse_engineer_failure_details(spec, launched=False)
 
     assert details is not None
     assert details.ghidra is not None
@@ -612,54 +672,52 @@ def test_runner_requires_valid_structured_output(tmp_path: Path, monkeypatch: py
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
     prompts_root = assets_root / "prompts"
     schema_path = assets_root / "schemas" / "worker-output.schema.json"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    runner = DobbyRunner(
         prompts_root=prompts_root,
         worker_schema_path=schema_path,
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     def fake_run(*args, **kwargs):  # type: ignore[no-untyped-def]
         class Result:
             returncode = 0
-            stdout = "true\n"
+            stdout = f"{repo_root.resolve()}\n"
             stderr = ""
 
         return Result()
 
-    monkeypatch.setattr("codex_dobby_mcp.paths.subprocess.run", fake_run)
-    artifacts = runner._resolve(ToolName.PLAN, InvocationRequest(prompt="inspect")).artifacts
+    monkeypatch.setattr("dobby_subagent_mcp.paths.subprocess.run", fake_run)
+    artifacts = runner._resolve(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect")).artifacts
     artifacts.last_message_txt.write_text('{"summary":"ok"}', encoding="utf-8")
 
     with pytest.raises(RunnerError):
-        runner._load_worker_result(artifacts, allow_missing=False)
+        codex_worker_module.load_worker_result(artifacts, allow_missing=False)
 
 
-def test_single_agent_review_uses_direct_review_defaults(tmp_path: Path) -> None:
+def test_single_agent_review_uses_the_chosen_model_at_medium_effort(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVIEW,
-        InvocationRequest(prompt="review it", agents=[ReviewAgent.CORRECTNESS]),
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="chosen-model", prompt="review it", agents=[ReviewAgent.CORRECTNESS]),
     )
 
-    assert spec.model == REVIEW_SUBAGENT_DEFAULT_MODEL
-    assert spec.reasoning_effort == REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT
+    assert spec.model == "chosen-model"
+    assert spec.reasoning_effort == "medium"
 
 
 def test_multi_agent_review_uses_low_parent_reasoning_by_default(tmp_path: Path) -> None:
@@ -669,21 +727,20 @@ def test_multi_agent_review_uses_low_parent_reasoning_by_default(tmp_path: Path)
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVIEW,
-        InvocationRequest(prompt="review it", agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="review it", agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
     )
 
     assert spec.model == "gpt-6.1-sol"
-    assert spec.reasoning_effort == ReasoningEffort.LOW
+    assert spec.reasoning_effort == "low"
 
 
 def test_multi_agent_review_passes_timeout_and_agents_through_uncapped(tmp_path: Path) -> None:
@@ -693,17 +750,16 @@ def test_multi_agent_review_passes_timeout_and_agents_through_uncapped(tmp_path:
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             timeout_seconds=1200,
         ),
@@ -712,7 +768,7 @@ def test_multi_agent_review_passes_timeout_and_agents_through_uncapped(tmp_path:
     assert spec.requested_timeout_seconds == 1200
     assert spec.request.timeout_seconds == 1200
     assert spec.request.agents == []
-    assert spec.reasoning_effort == ReasoningEffort.MEDIUM
+    assert spec.reasoning_effort == "medium"
 
 
 def test_runner_rejects_agents_for_non_review_tools(tmp_path: Path) -> None:
@@ -722,122 +778,18 @@ def test_runner_rejects_agents_for_non_review_tools(tmp_path: Path) -> None:
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     with pytest.raises(ValueError, match="agents is only supported when tool=review"):
         runner._resolve(
             ToolName.PLAN,
-            InvocationRequest(prompt="plan it", agents=[ReviewAgent.SECURITY]),
+            InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="plan it", agents=[ReviewAgent.SECURITY]),
         )
-
-
-def test_runner_rejects_prompt_referencing_external_repo_without_repo_root(tmp_path: Path) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    (repo_root / "runner.py").write_text("", encoding="utf-8")
-    external_repo = tmp_path / "external"
-    external_repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(external_repo)], check=True)
-
-    project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
-        prompts_root=assets_root / "prompts",
-        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
-    )
-
-    with pytest.raises(PathResolutionError, match="repo_root was not provided"):
-        runner._resolve(
-            ToolName.REVERSE_ENGINEER,
-            InvocationRequest(prompt=f"Investigate {external_repo}/src/main.rs"),
-        )
-
-
-def test_runner_rejects_relative_files_missing_from_spawn_root(tmp_path: Path) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    (repo_root / "runner.py").write_text("", encoding="utf-8")
-
-    project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
-        prompts_root=assets_root / "prompts",
-        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
-    )
-
-    with pytest.raises(PathResolutionError, match="do not exist under server cwd"):
-        runner._resolve(
-            ToolName.REVIEW,
-            _request(
-                prompt=(
-                    "Review `native/mic-capture/src/win_capture.cpp` and "
-                    "`src/main/mic-capture/service.ts`."
-                ),
-            ),
-        )
-
-
-def test_runner_rejects_relative_files_param_missing_from_spawn_root(tmp_path: Path) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    (repo_root / "runner.py").write_text("", encoding="utf-8")
-
-    project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
-        prompts_root=assets_root / "prompts",
-        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
-    )
-
-    with pytest.raises(PathResolutionError, match="do not exist under server cwd"):
-        runner._resolve(
-            ToolName.REVIEW,
-            _request(
-                prompt="Review the windows capture work.",
-                files=["native/mic-capture/src/win_capture.cpp"],
-            ),
-        )
-
-
-def test_runner_accepts_relative_files_present_in_spawn_root(tmp_path: Path) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    (repo_root / "runner.py").write_text("", encoding="utf-8")
-    target = repo_root / "src" / "app.ts"
-    target.parent.mkdir(parents=True)
-    target.write_text("// present\n", encoding="utf-8")
-
-    project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
-        prompts_root=assets_root / "prompts",
-        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
-    )
-
-    spec = runner._resolve(
-        ToolName.REVIEW,
-        _request(prompt="Review `src/app.ts`."),
-    )
-
-    assert spec.repo_root == repo_root.resolve()
 
 
 def test_runner_allows_external_repo_when_repo_root_is_explicit(tmp_path: Path) -> None:
@@ -850,17 +802,16 @@ def test_runner_allows_external_repo_when_repo_root_is_explicit(tmp_path: Path) 
     subprocess.run(["git", "init", "-q", str(external_repo)], check=True)
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVERSE_ENGINEER,
-        InvocationRequest(
+        InvocationRequest(provider="codex", model="gpt-6.1-sol",
             prompt=f"Investigate {external_repo}/src/main.rs",
             repo_root=str(external_repo),
         ),
@@ -876,21 +827,20 @@ def test_short_timeout_plan_uses_medium_reasoning_by_default(tmp_path: Path) -> 
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.PLAN,
-        InvocationRequest(prompt="plan it", timeout_seconds=300),
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="plan it", timeout_seconds=300),
     )
 
     assert spec.model == "gpt-6.1-sol"
-    assert spec.reasoning_effort == ReasoningEffort.MEDIUM
+    assert spec.reasoning_effort == "medium"
 
 
 def test_persist_request_keeps_requested_timeout_and_records_effective_timeout(tmp_path: Path) -> None:
@@ -900,17 +850,16 @@ def test_persist_request_keeps_requested_timeout_and_records_effective_timeout(t
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             timeout_seconds=1200,
         ),
@@ -932,17 +881,16 @@ def test_persist_request_preserves_requested_review_agents_before_normalization(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     spec = runner._resolve(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         ),
@@ -966,15 +914,14 @@ async def test_multi_agent_review_uses_effective_timeout_for_process_budget(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -998,10 +945,6 @@ async def test_multi_agent_review_uses_effective_timeout_for_process_budget(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": _review_execution_manifest(
-                        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                        statuses={ReviewAgent.REGRESSION: "failed"},
-                    ),
                 }
             ),
             encoding="utf-8",
@@ -1016,17 +959,17 @@ async def test_multi_agent_review_uses_effective_timeout_for_process_budget(
         stderr_log.write_text("", encoding="utf-8")
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._review_rollout_evidence",
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
         lambda *_args, **_kwargs: _rollout_evidence(
             [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
         ),
     )
     result = await runner.run(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -1040,12 +983,12 @@ async def test_multi_agent_review_uses_effective_timeout_for_process_budget(
         "correctness independently verified finding",
         "regression independently verified finding",
     ]
-    assert any(
-        "Dobby rebuilt the response from independently verified child rollout results"
-        in warning
-        for warning in result.warnings
-    )
     assert result.review_details is not None
+    # The parent reports no manifest; each lens's status is what its rollouts prove.
+    assert [entry.status for entry in result.review_details.execution_manifest.agents] == [
+        ReviewAgentExecutionStatus.COMPLETED,
+        ReviewAgentExecutionStatus.COMPLETED,
+    ]
     assert (
         result.review_details.orchestration_protocol
         == ReviewOrchestrationProtocol.MULTI_AGENT_V2
@@ -1074,15 +1017,14 @@ async def test_multi_agent_review_passes_all_requested_agents_through(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -1104,15 +1046,6 @@ async def test_multi_agent_review_passes_all_requested_agents_through(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": _review_execution_manifest(
-                        [
-                            ReviewAgent.SECURITY,
-                            ReviewAgent.ARCHITECTURE,
-                            ReviewAgent.CORRECTNESS,
-                            ReviewAgent.REGRESSION,
-                            ReviewAgent.PERFORMANCE,
-                        ]
-                    ),
                 }
             ),
             encoding="utf-8",
@@ -1126,10 +1059,10 @@ async def test_multi_agent_review_passes_all_requested_agents_through(
         stderr_log.write_text("", encoding="utf-8")
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._review_rollout_evidence",
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
         lambda *_args, **_kwargs: _rollout_evidence(
             [
                 ReviewAgent.SECURITY,
@@ -1142,7 +1075,7 @@ async def test_multi_agent_review_passes_all_requested_agents_through(
     )
     result = await runner.run(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             agents=[
                 ReviewAgent.SECURITY,
@@ -1170,15 +1103,14 @@ async def test_multi_agent_review_run_renders_prompt_with_effective_timeout_budg
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -1200,7 +1132,6 @@ async def test_multi_agent_review_run_renders_prompt_with_effective_timeout_budg
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -1214,12 +1145,12 @@ async def test_multi_agent_review_run_renders_prompt_with_effective_timeout_budg
         stderr_log.write_text("", encoding="utf-8")
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
 
     result = await runner.run(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -1243,12 +1174,11 @@ async def test_runner_cancellation_terminates_spawned_process(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -1275,11 +1205,11 @@ async def test_runner_cancellation_terminates_spawned_process(
         await asyncio.sleep(3600)
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
 
     task = asyncio.create_task(
-        runner.run(ToolName.PLAN, _request(prompt="inspect", timeout_seconds=60))
+        runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), prompt="inspect", timeout_seconds=60))
     )
     await asyncio.sleep(0)
     task.cancel()
@@ -1304,16 +1234,30 @@ def test_first_meaningful_output_line_skips_json_event_stream() -> None:
     assert _first_meaningful_output_line('{"type":"thread.started"}\n') is None
 
 
+def _failed_command_stdout(*lines: str) -> str:
+    """A 0.171 --json line for a failed command that printed ``lines``."""
+    return json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "item_1",
+                "type": "command_execution",
+                "command": "/bin/zsh -lc 'make'",
+                "aggregated_output": "\n".join(lines),
+                "exit_code": 1,
+                "status": "failed",
+            },
+        }
+    )
+
+
 def test_collect_sandbox_violations_extracts_unique_messages() -> None:
     violations = _collect_sandbox_violations(
-        '\n'.join(
-            [
-                '{"type":"error","message":"Sandbox blocked write access to /repo/tmp.txt"}',
-                "permission denied while writing file in sandbox",
-                "permission denied while writing file in sandbox",
-            ]
-        ),
-        "",
+        _failed_command_stdout(
+            "Sandbox blocked write access to /repo/tmp.txt",
+            "permission denied while writing file in sandbox",
+            "permission denied while writing file in sandbox",
+        )
     )
 
     assert violations == [
@@ -1333,8 +1277,7 @@ def test_collect_sandbox_violations_ignores_non_error_json_content() -> None:
                     '{"type":"error","message":"Sandbox blocked write access to /repo/tmp.txt"}',
                 ],
             }
-        ),
-        "",
+        )
     )
 
     assert violations == []
@@ -1342,13 +1285,10 @@ def test_collect_sandbox_violations_ignores_non_error_json_content() -> None:
 
 def test_collect_sandbox_violations_ignores_plain_code_identifiers() -> None:
     violations = _collect_sandbox_violations(
-        "\n".join(
-            [
-                "sandbox_violations = _collect_sandbox_violations(stdout, stderr)",
-                "def _collect_sandbox_violations(*streams: str) -> list[str]:",
-            ]
-        ),
-        "",
+        _failed_command_stdout(
+            "sandbox_violations = _collect_sandbox_violations(stdout, stderr)",
+            "def _collect_sandbox_violations(*streams: str) -> list[str]:",
+        )
     )
 
     assert violations == []
@@ -1356,68 +1296,34 @@ def test_collect_sandbox_violations_ignores_plain_code_identifiers() -> None:
 
 def test_collect_sandbox_violations_ignores_pretty_printed_json_list_items() -> None:
     violations = _collect_sandbox_violations(
-        '\n'.join(
-            [
-                '[',
-                '  "or \\"sandbox violation\\" in lower",',
-                '  "if any(token in lower for token in (\\"permission denied\\", \\"operation not permitted\\")):",',
-                ']',
-            ]
-        ),
-        "",
+        _failed_command_stdout(
+            '[',
+            '  "or \\"sandbox violation\\" in lower",',
+            '  "if any(token in lower for token in (\\"permission denied\\", \\"operation not permitted\\")):",',
+            ']',
+        )
     )
 
     assert violations == []
 
 
-def test_collect_sandbox_violations_ignores_code_like_false_positives_from_stderr() -> None:
+def test_collect_sandbox_violations_ignores_code_like_false_positives_in_command_output() -> None:
     violations = _collect_sandbox_violations(
-        "\n".join(
-            [
-                '\'{"type":"error","message":"Sandbox blocked write access to /repo/tmp.txt"}\',',
-                'return (b"", b"Sandbox blocked write access to /repo/tmp.txt\\n")',
-                '855 return (b"", b"Sandbox blocked write access to /repo/tmp.txt\\n")',
-                'src/codex_dobby_mcp/runner.py:806: if any(token in lower for token in ("permission denied", "operation not permitted", "read-only file system")):',
-                'assert result.sandbox_violations == ["Sandbox blocked write access to /repo/tmp.txt"]',
-                'or "sandbox violation" in lower',
-                'or "sandbox not permitted" in lower',
-            ]
-        ),
-        "",
+        _failed_command_stdout(
+            '\'{"type":"error","message":"Sandbox blocked write access to /repo/tmp.txt"}\',',
+            'return (b"", b"Sandbox blocked write access to /repo/tmp.txt\\n")',
+            '855 return (b"", b"Sandbox blocked write access to /repo/tmp.txt\\n")',
+            'src/dobby_subagent_mcp/runner.py:806: if any(token in lower for token in ("permission denied", "operation not permitted", "read-only file system")):',
+            'assert result.sandbox_violations == ["Sandbox blocked write access to /repo/tmp.txt"]',
+            'or "sandbox violation" in lower',
+            'or "sandbox not permitted" in lower',
+        )
     )
 
     assert violations == []
 
 
-def test_codex_home_permission_issue_explains_required_access() -> None:
-    violation = (
-        "Error: thread/start failed: Codex cannot access session files at "
-        "/Users/avery/.codex/sessions (permission denied)."
-    )
-
-    assert _codex_home_permission_issue([violation]) == (
-        "Codex CLI could not access its session files at /Users/avery/.codex/sessions. "
-        "Dobby seeds a private per-run Codex home for child runs, so the server process needs read access "
-        "to the parent Codex auth/config files and read/write access to the private runtime home it creates "
-        "under the system temp directory."
-    )
-
-
-def test_codex_home_permission_issue_extracts_temp_runtime_session_paths() -> None:
-    violation = (
-        "Fatal error: Codex cannot access session files at "
-        "/var/folders/test/codex-dobby/task-1/codex-home/sessions (permission denied)."
-    )
-
-    assert _codex_home_permission_issue([violation]) == (
-        "Codex CLI could not access its session files at "
-        "/var/folders/test/codex-dobby/task-1/codex-home/sessions. "
-        "Dobby seeds a private per-run Codex home for child runs, so the server process needs read access "
-        "to the parent Codex auth/config files and read/write access to the private runtime home it creates "
-        "under the system temp directory."
-    )
-
-
+@needs_enforced_permissions
 @pytest.mark.asyncio
 async def test_runner_preflights_unreadable_parent_codex_auth_before_spawning(
     tmp_path: Path,
@@ -1437,20 +1343,19 @@ async def test_runner_preflights_unreadable_parent_codex_auth_before_spawning(
     monkeypatch.setenv("CODEX_HOME", str(blocked_home))
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     async def should_not_spawn(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise AssertionError("preflight should have returned before spawning codex")
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", should_not_spawn)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", should_not_spawn)
     try:
-        result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         auth_path.chmod(0o644)
 
@@ -1460,14 +1365,115 @@ async def test_runner_preflights_unreadable_parent_codex_auth_before_spawning(
         f"Codex CLI cannot read the parent Codex auth file at {auth_path}. "
         "Dobby seeds a private per-run Codex home for child runs, so the server process needs read access "
         "to the parent Codex auth/config files and read/write access to the private runtime home it creates "
-        "under the system temp directory."
+        "under the user's cache directory (~/Library/Caches/dobby on macOS)."
     )
     assert result.warnings == [result.summary]
     assert result.sandbox_violations == [result.summary]
 
 
+def _codex_summary(
+    worker_result: WorkerResult | None,
+    *,
+    stdout: str,
+    stderr: str,
+    exit_code: int | None,
+    timeout_hit: bool,
+    error_reasons: list[str],
+    stall_hit: bool = False,
+) -> str:
+    run = RunExit(exit_code=exit_code, timeout_hit=timeout_hit, stall_hit=stall_hit, duration_ms=0)
+    lead, fallback = summary_hints(stdout, stderr, run)
+    outcome = WorkerOutcome(worker_result=worker_result, lead_summary=lead, fallback_summary=fallback)
+    return resolve_summary(outcome, error_reasons)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "exit_code", "timeout_hit", "expected"),
+    [
+        ('{"type":"error","message":"model rejected"}\n', "trace", 1, False, "model rejected"),
+        ("", "first stderr line\nsecond", 1, True, "Codex run timed out before returning structured output"),
+        ("", "\nfirst stderr line\n", 1, False, "first stderr line"),
+        ("plain stdout\n", "", 1, False, "plain stdout"),
+        ("", "", 3, False, "Codex exited with status 3"),
+        ("", "", None, False, "Codex run failed before producing output"),
+    ],
+)
+def test_codex_fallback_summary_prefers_the_error_event_then_its_own_output(
+    stdout: str, stderr: str, exit_code: int | None, timeout_hit: bool, expected: str
+) -> None:
+    run = RunExit(exit_code=exit_code, timeout_hit=timeout_hit, stall_hit=False, duration_ms=0)
+
+    _lead, fallback = summary_hints(stdout, stderr, run)
+
+    assert fallback == expected
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "timeout_hit", "stall_hit", "leads"),
+    [
+        (1, False, False, True),
+        # Codex itself reported success, or never reported an exit at all.
+        (0, False, False, False),
+        (None, False, False, False),
+        # Dobby stopped the run; its own reason explains the exit status.
+        (-15, True, False, False),
+        (-15, False, True, False),
+    ],
+)
+def test_codex_error_event_leads_only_a_failure_codex_itself_reported(
+    exit_code: int | None, timeout_hit: bool, stall_hit: bool, leads: bool
+) -> None:
+    run = RunExit(exit_code=exit_code, timeout_hit=timeout_hit, stall_hit=stall_hit, duration_ms=0)
+
+    lead, fallback = summary_hints('{"type":"error","message":"model rejected"}\n', "trace", run)
+
+    assert lead == ("model rejected" if leads else None)
+    assert fallback == "model rejected"
+
+
+@pytest.mark.asyncio
+async def test_codex_exiting_badly_without_an_answer_is_summarised_by_what_it_printed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing last message is expected from a failed exit, not a second error."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    class FakeProcess:
+        returncode = 2
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def fake_exec(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return FakeProcess()
+
+    async def fake_execute(*args, **_kwargs):  # type: ignore[no-untyped-def]
+        args[2].write_text("", encoding="utf-8")
+        args[3].write_text("model quota exhausted\nretrying is pointless\n", encoding="utf-8")
+        return (2, False, False)
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+
+    result = await runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), timeout_seconds=10))
+
+    assert result.status == RunStatus.ERROR
+    assert result.stop_reason == StopReason.ERROR
+    assert result.summary == "model quota exhausted"
+    assert result.warnings == []
+
+
 def test_resolve_summary_prefers_error_reason_over_worker_summary() -> None:
-    from codex_dobby_mcp.models import WorkerResult
+    from dobby_subagent_mcp.models import WorkerResult
 
     worker_result = WorkerResult(
         summary="Looks good",
@@ -1479,13 +1485,12 @@ def test_resolve_summary_prefers_error_reason_over_worker_summary() -> None:
     )
 
     assert (
-        CodexRunner._resolve_summary(
+        _codex_summary(
             worker_result,
             stdout="",
             stderr="",
             exit_code=0,
             timeout_hit=False,
-            worker_result_error=None,
             error_reasons=["Review did not record completed wait results for every spawned subagent"],
         )
         == "Review did not record completed wait results for every spawned subagent"
@@ -1506,13 +1511,12 @@ def test_resolve_summary_surfaces_codex_auth_error_over_orchestration_summary() 
     # before any subagent spawns, so the orchestrator reports "completed 0/N
     # subagents" in error_reasons. The real, actionable codex error (sitting in
     # stdout) must win and carry the re-login hint.
-    summary = CodexRunner._resolve_summary(
+    summary = _codex_summary(
         None,
         stdout=_AUTH_ERROR_STDOUT,
         stderr="",
         exit_code=1,
         timeout_hit=False,
-        worker_result_error=None,
         error_reasons=[
             "Review orchestration incomplete: completed 0/2 subagents; spawned 0/2 subagents."
         ],
@@ -1528,13 +1532,12 @@ def test_resolve_summary_adds_hint_for_token_expired_variant() -> None:
         '{"type":"error","message":"Provided authentication token is expired. '
         'Please try signing in again."}\n'
     )
-    summary = CodexRunner._resolve_summary(
+    summary = _codex_summary(
         None,
         stdout=stdout,
         stderr="",
         exit_code=1,
         timeout_hit=False,
-        worker_result_error=None,
         error_reasons=[],
     )
 
@@ -1547,13 +1550,12 @@ def test_resolve_summary_stall_reason_not_clobbered_by_codex_error_scan() -> Non
     # error_reasons) must remain the summary even though stall_hit forces a
     # non-zero exit.
     stall_reason = "Codex produced no stdout or stderr activity for 300 seconds and was killed as stalled."
-    summary = CodexRunner._resolve_summary(
+    summary = _codex_summary(
         None,
         stdout="",
         stderr="",
         exit_code=-15,
         timeout_hit=False,
-        worker_result_error=None,
         error_reasons=[stall_reason],
         stall_hit=True,
     )
@@ -1592,6 +1594,8 @@ def test_git_status_parses_quoted_renamed_and_filters_ignored_entries(
                 b'?? weird name "quote".py\0'
                 b"R  renamed.py\0original.py\0"
                 b"!! ignored.bin\0"
+                # The shortest valid entry: a one-character path.
+                b"?? x\0"
             )
             stderr = b""
 
@@ -1601,7 +1605,7 @@ def test_git_status_parses_quoted_renamed_and_filters_ignored_entries(
 
     # Ignored (``!!``) entries are filtered so build artifacts / caches never
     # enter the snapshot; the rename keeps only its new path.
-    assert _git_status(tmp_path) == ["normal.py", 'weird name "quote".py', "renamed.py"]
+    assert _git_status(tmp_path) == ["normal.py", 'weird name "quote".py', "renamed.py", "x"]
     # And we no longer ask git to enumerate ignored files at all.
     assert not any("--ignored=matching" in argv for argv in captured_argv)
 
@@ -1671,7 +1675,7 @@ async def test_shielded_terminate_reaps_process_despite_outer_cancel() -> None:
     process = _StubbornProcess()
 
     async def caller() -> None:
-        await _shielded_terminate_process(process, timeout=0.05)
+        await _shielded_terminate_process(process, timeout=0.05, kill_process_group=False)
 
     task = asyncio.ensure_future(caller())
     await asyncio.sleep(0)  # let the terminate escalation start
@@ -1721,25 +1725,8 @@ def test_metadata_snapshot_detects_changes_to_existing_dirty_file(tmp_path: Path
     assert _changed_status_files(before, after) == ["dirty.txt"]
 
 
-def test_v2_review_execution_manifest_validates_exact_agent_task_mapping() -> None:
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review complete",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
-            ),
-        }
-    )
-
+def test_v2_review_manifest_from_completed_evidence_is_validated() -> None:
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         _rollout_evidence([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
     )
@@ -1748,35 +1735,6 @@ def test_v2_review_execution_manifest_validates_exact_agent_task_mapping() -> No
     assert diagnostics.all_completed is True
     assert diagnostics.usable_count == 2
     assert diagnostics.warnings == []
-
-
-def test_v2_review_execution_manifest_requires_independent_rollout_evidence() -> None:
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "parent claims both reviewers completed",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
-            ),
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert diagnostics.execution_evidence is None
-    assert diagnostics.validation_issues == (
-        "Codex session rollout evidence was not collected",
-    )
 
 
 def test_same_result_delivered_through_both_channels_is_one_delivery(
@@ -1803,7 +1761,7 @@ def test_same_result_delivered_through_both_channels_is_one_delivery(
     items = [json.loads(line) for line in root_rollout.read_text(encoding="utf-8").splitlines()]
     for item in items:
         payload = item.get("payload", {})
-        if payload.get("type") != "function_call_output":
+        if payload.get("type") != "function_call_output" or payload.get("call_id") != "list-agents-call":
             continue
         listed = json.loads(payload["output"])
         for entry in listed["agents"]:
@@ -1823,15 +1781,17 @@ def test_same_result_delivered_through_both_channels_is_one_delivery(
     assert correctness.delivered_count == 1
     assert correctness.observed_status == ReviewAgentExecutionStatus.COMPLETED
 
-    worker_result = _verified_review_worker_result_from_rollouts(evidence)
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
     assert diagnostics.validation_issues == ()
     assert diagnostics.manifest_validated is True
     assert diagnostics.usable_count == 2
+    assert _verified_review_worker_result_from_rollouts(evidence).important_facts == [
+        "correctness finding",
+        "regression finding",
+    ]
 
 
 def test_two_genuinely_different_delivered_results_still_fail_integrity(
@@ -1850,7 +1810,7 @@ def test_two_genuinely_different_delivered_results_still_fail_integrity(
     items = [json.loads(line) for line in root_rollout.read_text(encoding="utf-8").splitlines()]
     for item in items:
         payload = item.get("payload", {})
-        if payload.get("type") != "function_call_output":
+        if payload.get("type") != "function_call_output" or payload.get("call_id") != "list-agents-call":
             continue
         listed = json.loads(payload["output"])
         for entry in listed["agents"]:
@@ -1907,7 +1867,6 @@ def test_v2_review_partial_coverage_survives_a_lens_that_never_delivered(
 
     worker_result = _verified_review_worker_result_from_rollouts(evidence)
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -1933,9 +1892,7 @@ def test_v2_review_partial_coverage_survives_a_lens_that_never_delivered(
     # The surviving lens's independently verified findings are still returned.
     assert worker_result.completeness == Completeness.PARTIAL
     assert "correctness finding" in worker_result.important_facts
-    assert worker_result.review_execution.agents[1].status == (
-        ReviewAgentExecutionStatus.FAILED
-    )
+    assert diagnostics.manifest.agents[1].status == ReviewAgentExecutionStatus.FAILED
 
 
 def test_failed_lens_prose_never_reaches_the_caller_through_review_details(
@@ -1990,7 +1947,9 @@ def test_failed_lens_prose_never_reaches_the_caller_through_review_details(
     assert "regression finding" not in rendered
     entry = next(
         agent
-        for agent in verified.review_execution.agents
+        for agent in _review_execution_diagnostics(
+            [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], tainted
+        ).manifest.agents
         if agent.task_name == "dobby_review_regression"
     )
     assert entry.status == ReviewAgentExecutionStatus.FAILED
@@ -2040,7 +1999,6 @@ def test_v2_review_survives_a_lens_the_parent_never_spawned(
 
     worker_result = _verified_review_worker_result_from_rollouts(evidence)
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -2049,52 +2007,6 @@ def test_v2_review_survives_a_lens_the_parent_never_spawned(
     assert diagnostics.usable_count == 1
     assert any("spawn_attempts=0" in issue for issue in diagnostics.coverage_issues)
     assert "correctness finding" in worker_result.important_facts
-
-
-def test_v2_review_manifest_still_fails_when_it_claims_a_missing_lens_completed(
-    tmp_path: Path,
-) -> None:
-    """Honest failure is coverage; a manifest that lies is still quarantined."""
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(
-        codex_home,
-        {
-            ReviewAgent.CORRECTNESS: Completeness.FULL,
-            ReviewAgent.REGRESSION: None,
-        },
-    )
-    evidence = _review_rollout_evidence(
-        codex_home,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-    )
-    lying_result = WorkerResult.model_validate(
-        {
-            "summary": "parent claims both lenses completed",
-            "completeness": "full",
-            "important_facts": ["correctness finding"],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-            ),
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        lying_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        evidence,
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert any(
-        "dobby_review_regression reported completed but Codex rollout evidence shows failed"
-        in issue
-        for issue in diagnostics.validation_issues
-    )
 
 
 def test_v2_review_rollouts_verify_child_role_delivery_and_blocked_status(
@@ -2112,25 +2024,7 @@ def test_v2_review_rollouts_verify_child_role_delivery_and_blocked_status(
         codex_home,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
     )
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "one child completed and one was blocked",
-            "completeness": "partial",
-            "important_facts": ["correctness finding"],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                statuses={ReviewAgent.REGRESSION: "blocked"},
-            ),
-        }
-    )
-
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -2162,28 +2056,7 @@ def test_v2_review_rollouts_treat_all_blocked_children_as_unusable(
         codex_home,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
     )
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "both reviewers were blocked",
-            "completeness": "blocked",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                statuses={
-                    ReviewAgent.CORRECTNESS: "blocked",
-                    ReviewAgent.REGRESSION: "blocked",
-                },
-            ),
-        }
-    )
-
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -2191,52 +2064,6 @@ def test_v2_review_rollouts_treat_all_blocked_children_as_unusable(
     assert diagnostics.manifest_validated is True
     assert diagnostics.blocked_count == 2
     assert diagnostics.usable_count == 0
-
-
-def test_v2_review_rollouts_reject_parent_status_that_contradicts_child_result(
-    tmp_path: Path,
-) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(
-        codex_home,
-        {
-            ReviewAgent.CORRECTNESS: Completeness.FULL,
-            ReviewAgent.REGRESSION: Completeness.BLOCKED,
-        },
-    )
-    evidence = _review_rollout_evidence(
-        codex_home,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-    )
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "fabricated full result",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
-            ),
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        evidence,
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert any(
-        issue.startswith(
-            "dobby_review_regression reported completed but Codex rollout evidence shows blocked"
-        )
-        for issue in diagnostics.validation_issues
-    )
 
 
 def test_v2_review_rollouts_ignore_interim_messages_and_bind_exact_final_delivery(
@@ -2359,7 +2186,7 @@ def test_v2_review_rollouts_reject_malformed_delivered_payload(
         ):
             text_part = payload["content"][0]
             text_part["text"] = text_part["text"].split("\nPayload:\n", 1)[0] + "\nPayload:\nnot-json"
-        if payload.get("type") == "function_call_output":
+        if payload.get("type") == "function_call_output" and payload.get("call_id") == "list-agents-call":
             listed = json.loads(payload["output"])
             for listed_agent in listed["agents"]:
                 if listed_agent["agent_name"] == "/root/dobby_review_correctness":
@@ -2506,15 +2333,11 @@ def test_duplicate_spawn_of_one_lens_keeps_the_other_lenses_findings(
     assert correctness.spawn_attempt_count == 2
     assert any(
         "spawn attempts" in issue
-        for issue in _rollout_validation_issues(
-            correctness, ReviewAgentExecutionStatus.COMPLETED
-        ).integrity
+        for issue in _rollout_validation_issues(correctness).integrity
     )
     # ...and the untouched lens is untouched.
     assert regression.spawn_attempt_count == 1
-    lens_issues = _rollout_validation_issues(
-        regression, ReviewAgentExecutionStatus.COMPLETED
-    )
+    lens_issues = _rollout_validation_issues(regression)
     assert not lens_issues.integrity
     assert not lens_issues.coverage
 
@@ -2731,15 +2554,27 @@ def test_v2_review_rollouts_bind_started_event_to_child_thread(
             ReviewAgent.REGRESSION: Completeness.FULL,
         },
     )
+    # A start record must name the child session. Replace the paginated
+    # `item_completed` start with the legacy-history `sub_agent_activity`
+    # shape naming another thread.
     root_rollout = codex_home / "sessions" / "2026" / "08" / "12" / "root.jsonl"
     items = [json.loads(line) for line in root_rollout.read_text(encoding="utf-8").splitlines()]
-    for item in items:
-        payload = item.get("payload", {})
-        if (
-            payload.get("type") == "sub_agent_activity"
-            and payload.get("agent_path") == "/root/dobby_review_correctness"
-        ):
-            payload["agent_thread_id"] = "different-child-thread"
+    start_index = next(
+        index
+        for index, item in enumerate(items)
+        if item["payload"].get("type") == "item_completed"
+        and item["payload"]["item"]["kind"] == "started"
+        and item["payload"]["item"]["agent_path"] == "/root/dobby_review_correctness"
+    )
+    items[start_index] = {
+        "type": "event_msg",
+        "payload": {
+            "type": "sub_agent_activity",
+            "kind": "started",
+            "agent_path": "/root/dobby_review_correctness",
+            "agent_thread_id": "different-child-thread",
+        },
+    }
     root_rollout.write_text(
         "\n".join(json.dumps(item) for item in items) + "\n",
         encoding="utf-8",
@@ -2800,14 +2635,15 @@ def test_strict_child_result_matches_worker_schema_and_refusal_contract() -> Non
         "warnings": [],
         "refused": False,
         "file_diffs": [],
-        "review_execution": None,
     }
 
     assert _strict_child_worker_result(json.dumps(valid)) is not None
     assert _strict_child_worker_result("not-json") is None
     assert _strict_child_worker_result(
-        json.dumps({key: value for key, value in valid.items() if key != "review_execution"})
+        json.dumps({key: value for key, value in valid.items() if key != "file_diffs"})
     ) is None
+    # The retired manifest field is an unknown key like any other.
+    assert _strict_child_worker_result(json.dumps({**valid, "review_execution": None})) is None
     assert _strict_child_worker_result(json.dumps({**valid, "unexpected": True})) is None
     assert _strict_child_worker_result(
         json.dumps({**valid, "files_changed": ["victim.py"]})
@@ -2850,14 +2686,14 @@ def test_strict_child_result_matches_worker_schema_and_refusal_contract() -> Non
         task_name="dobby_review_correctness",
         agent_role="dobby_review_correctness",
         spawn_attempt_count=1,
-        started_count=1,
+        started_count=0,
         child_thread_ids=("child",),
         child_roles=("dobby_review_correctness",),
         delivered_count=1,
         child_result=blocked_refusal,
         terminal_event_count=1,
-        child_multi_agent_versions=("disabled",),
-        started_thread_ids=("child",),
+        child_multi_agent_versions=("v2",),
+        spawn_output_task_names=("/root/dobby_review_correctness",),
     )
     assert evidence.observed_status == ReviewAgentExecutionStatus.BLOCKED
 
@@ -2872,7 +2708,6 @@ def test_strict_top_level_result_rejects_schema_defaults_and_nested_extras() -> 
         "warnings": [],
         "refused": False,
         "file_diffs": [],
-        "review_execution": None,
     }
 
     assert _strict_worker_result(json.dumps(valid)) is not None
@@ -3026,29 +2861,10 @@ def test_v2_review_rollouts_reject_nonisolated_spawn_contract(
     # coverage loss: a child ran that Dobby never asked for. Downgrading it
     # would let the remaining lenses be returned with manifest_validated=true,
     # contradicting the exact-role/task/fork guarantee in README and AGENTS.md.
-    lens_issues = _rollout_validation_issues(
-        evidence.agents[0], ReviewAgentExecutionStatus.FAILED
-    )
+    lens_issues = _rollout_validation_issues(evidence.agents[0])
     assert any("fork_turns" in issue for issue in lens_issues.integrity)
 
-    honest_manifest = WorkerResult.model_validate(
-        {
-            "summary": "one lens failed its spawn contract",
-            "completeness": "partial",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                statuses={ReviewAgent.CORRECTNESS: "failed"},
-            ),
-        }
-    )
     diagnostics = _review_execution_diagnostics(
-        honest_manifest,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -3272,9 +3088,7 @@ def test_v2_review_rollouts_require_child_assignment_attestation(
     assert evidence.agents[0].attestation_issues == (
         "dobby_review_correctness child result did not attest its canonical assignment",
     )
-    lens_issues = _rollout_validation_issues(
-        evidence.agents[0], ReviewAgentExecutionStatus.FAILED
-    )
+    lens_issues = _rollout_validation_issues(evidence.agents[0])
     assert lens_issues.integrity == []
     assert any("did not attest" in issue for issue in lens_issues.coverage)
 
@@ -3299,8 +3113,8 @@ def test_verified_review_payload_is_built_only_from_child_results(
 
     assert verified.important_facts == ["correctness finding", "regression finding"]
     assert verified.next_steps == ["correctness next step", "regression next step"]
-    assert verified.review_execution is not None
-    assert [entry.summary for entry in verified.review_execution.agents] == [
+    manifest = _review_execution_diagnostics([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], evidence).manifest
+    assert [entry.summary for entry in manifest.agents] == [
         "correctness child result",
         "regression child result",
     ]
@@ -3323,8 +3137,8 @@ def test_globally_invalid_rollout_evidence_quarantines_all_review_content() -> N
     assert verified.important_facts == []
     assert verified.next_steps == []
     assert verified.warnings == []
-    assert verified.review_execution is None
     assert salvaged is None
+    assert _review_execution_diagnostics([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], invalid).manifest is None
 
 
 def test_v2_review_rollouts_salvage_delivered_child_results_after_parent_timeout(
@@ -3348,200 +3162,15 @@ def test_v2_review_rollouts_salvage_delivered_child_results_after_parent_timeout
     assert salvaged is not None
     assert salvaged.completeness == Completeness.PARTIAL
     assert salvaged.important_facts == ["correctness finding", "regression finding"]
-    assert salvaged.review_execution is not None
-    assert [entry.status for entry in salvaged.review_execution.agents] == [
+    manifest = _review_execution_diagnostics([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], evidence).manifest
+    assert [entry.status for entry in manifest.agents] == [
         ReviewAgentExecutionStatus.COMPLETED,
         ReviewAgentExecutionStatus.PARTIAL,
     ]
 
 
-def test_v2_review_execution_manifest_rejects_missing_duplicate_and_unexpected_entries() -> None:
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review complete",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": {
-                "protocol": "multi_agent_v2",
-                "agents": [
-                    {
-                        "review_agent": "correctness",
-                        "task_name": "wrong_task",
-                        "status": "completed",
-                        "summary": "first",
-                    },
-                    {
-                        "review_agent": "correctness",
-                        "task_name": "wrong_task",
-                        "status": "completed",
-                        "summary": "duplicate",
-                    },
-                    {
-                        "review_agent": "security",
-                        "task_name": "dobby_review_security",
-                        "status": "completed",
-                        "summary": "unexpected",
-                    },
-                ],
-            },
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        _rollout_evidence([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert "missing selected review agents: regression" in diagnostics.validation_issues
-    assert "duplicate review agent entries: correctness" in diagnostics.validation_issues
-    assert "unexpected review agent entries: security" in diagnostics.validation_issues
-    assert "duplicate task names: wrong_task" in diagnostics.validation_issues
-
-
-def test_v2_review_execution_manifest_rejects_mismatched_task_name() -> None:
-    manifest = _review_execution_manifest(
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
-    )
-    manifest["agents"][1]["task_name"] = "dobby_review_security"  # type: ignore[index]
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review complete",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": manifest,
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        _rollout_evidence([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert diagnostics.validation_issues == (
-        "mismatched task names: regression expected dobby_review_regression but reported dobby_review_security",
-    )
-
-
-def test_v2_review_execution_manifest_rejects_reversed_agent_order() -> None:
-    manifest = _review_execution_manifest(
-        [ReviewAgent.REGRESSION, ReviewAgent.CORRECTNESS]
-    )
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review complete",
-            "completeness": "full",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": manifest,
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        _rollout_evidence([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert diagnostics.validation_issues == (
-        "review agent order mismatch: expected correctness, regression; reported regression, correctness",
-    )
-
-
-@pytest.mark.parametrize(
-    ("statuses", "reported_completeness", "expected_completeness"),
-    [
-        ({}, "partial", "full"),
-        ({ReviewAgent.REGRESSION: "failed"}, "full", "partial"),
-        (
-            {
-                ReviewAgent.CORRECTNESS: "failed",
-                ReviewAgent.REGRESSION: "failed",
-            },
-            "partial",
-            "blocked",
-        ),
-    ],
-)
-def test_v2_review_execution_manifest_rejects_completeness_contradictions(
-    statuses: dict[ReviewAgent, str],
-    reported_completeness: str,
-    expected_completeness: str,
-) -> None:
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review result",
-            "completeness": reported_completeness,
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                statuses=statuses,
-            ),
-        }
-    )
-
-    diagnostics = _review_execution_diagnostics(
-        worker_result,
-        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-        _rollout_evidence(
-            [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-            statuses=statuses,
-        ),
-    )
-
-    assert diagnostics.manifest_validated is False
-    assert diagnostics.validation_issues == (
-        "top-level completeness does not match agent statuses: expected "
-        f"{expected_completeness}; reported {reported_completeness}",
-    )
-
-
 def test_v2_review_execution_manifest_distinguishes_valid_but_unusable_run() -> None:
-    worker_result = WorkerResult.model_validate(
-        {
-            "summary": "review blocked",
-            "completeness": "blocked",
-            "important_facts": [],
-            "next_steps": [],
-            "files_changed": [],
-            "warnings": [],
-            "refused": False,
-            "file_diffs": [],
-            "review_execution": _review_execution_manifest(
-                [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                statuses={
-                    ReviewAgent.CORRECTNESS: "failed",
-                    ReviewAgent.REGRESSION: "failed",
-                },
-            ),
-        }
-    )
-
     diagnostics = _review_execution_diagnostics(
-        worker_result,
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         _rollout_evidence(
             [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -3611,6 +3240,7 @@ async def test_execute_process_with_streaming_logs_streams_output_to_files(tmp_p
         stdout_log,
         stderr_log,
         5,
+        kill_process_group=False,
     )
 
     assert exit_code == 0
@@ -3619,42 +3249,6 @@ async def test_execute_process_with_streaming_logs_streams_output_to_files(tmp_p
     assert process.stdin.closed is True
     assert stdout_log.read_text(encoding="utf-8") == '{"type":"thread.started"}\nsummary line\n'
     assert stderr_log.read_text(encoding="utf-8") == "warning line\n"
-
-
-@pytest.mark.asyncio
-async def test_execute_process_with_streaming_logs_ignores_kill_race_in_non_streaming_mode(tmp_path: Path) -> None:
-    class FakeProcess:
-        def __init__(self) -> None:
-            self.returncode: int | None = None
-            self.communicate_calls = 0
-            self.kill_calls = 0
-
-        async def communicate(self, _input: bytes | None = None) -> tuple[bytes, bytes]:
-            self.communicate_calls += 1
-            if self.communicate_calls == 1:
-                await asyncio.sleep(1)
-            self.returncode = 0
-            return (b"stdout\n", b"stderr\n")
-
-        def kill(self) -> None:
-            self.kill_calls += 1
-            raise ProcessLookupError
-
-    stdout_log = tmp_path / "stdout.log"
-    stderr_log = tmp_path / "stderr.log"
-
-    exit_code, timeout_hit, stall_hit = await _execute_process_with_streaming_logs(
-        FakeProcess(),
-        b"prompt text",
-        stdout_log,
-        stderr_log,
-        0.01,
-    )
-
-    assert exit_code == 0
-    assert timeout_hit is True
-    assert stdout_log.read_text(encoding="utf-8") == "stdout\n"
-    assert stderr_log.read_text(encoding="utf-8") == "stderr\n"
 
 
 @pytest.mark.asyncio
@@ -3705,6 +3299,7 @@ async def test_execute_process_with_streaming_logs_ignores_kill_race_in_streamin
         stdout_log,
         stderr_log,
         0.01,
+        kill_process_group=False,
     )
 
     assert exit_code == 0
@@ -3777,6 +3372,7 @@ async def test_execute_process_with_streaming_logs_drains_late_output_after_grac
         stdout_log,
         stderr_log,
         0.01,
+        kill_process_group=False,
     )
 
     assert exit_code == 0
@@ -3830,6 +3426,7 @@ async def test_execute_process_with_streaming_logs_bounds_cleanup_after_timeout(
         stdout_log,
         stderr_log,
         0.01,
+        kill_process_group=False,
     )
 
     elapsed = time.monotonic() - started
@@ -3881,8 +3478,7 @@ async def test_execute_process_with_streaming_logs_detects_silent_hang(
         def kill(self) -> None:
             self.returncode = -9
 
-    monkeypatch.setattr("codex_dobby_mcp.runner._CODEX_STALL_THRESHOLD_SECONDS", 0.2)
-    monkeypatch.setattr("codex_dobby_mcp.runner._CODEX_STALL_CHECK_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._STALL_CHECK_INTERVAL_SECONDS", 0.05)
 
     stdout_log = tmp_path / "stdout.log"
     stderr_log = tmp_path / "stderr.log"
@@ -3895,6 +3491,8 @@ async def test_execute_process_with_streaming_logs_detects_silent_hang(
         stdout_log,
         stderr_log,
         5.0,
+        stall_threshold_seconds=0.2,
+        kill_process_group=False,
     )
 
     elapsed = time.monotonic() - started
@@ -3907,83 +3505,131 @@ async def test_execute_process_with_streaming_logs_detects_silent_hang(
 
 
 @pytest.mark.asyncio
-async def test_execute_process_with_non_streaming_logs_bounds_cleanup_after_timeout(tmp_path: Path) -> None:
-    class FakeProcess:
-        def __init__(self) -> None:
-            self.returncode: int | None = None
-            self.communicate_calls = 0
+@pytest.mark.parametrize("caller_cancels", [True, False])
+async def test_timeout_waiting_on_fired_stall_monitor_propagates_caller_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_cancels: bool
+) -> None:
+    """The stall fired and is mid-escalation when the run times out, so the
+    timeout path waits for the stall monitor. A caller's cancel delivered
+    during that wait must escape as the same object, not be absorbed by the
+    monitor's own cancellation handling; without one the run ends normally.
+    """
 
-        async def communicate(self, _input: bytes | None = None) -> tuple[bytes, bytes]:
-            self.communicate_calls += 1
-            await asyncio.sleep(1)
-            self.returncode = -9 if self.returncode is None else self.returncode
-            return (b"late stdout\n", b"late stderr\n")
+    class SilentStream:
+        async def read(self, _size: int = -1) -> bytes:
+            await asyncio.sleep(60)
+            return b""
+
+    class FakeStdin:
+        def write(self, _payload: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class SigtermIgnoringProcess:
+        def __init__(self) -> None:
+            self.stdin = FakeStdin()
+            self.stdout = SilentStream()
+            self.stderr = SilentStream()
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+        def terminate(self) -> None:
+            return None
 
         def kill(self) -> None:
             self.returncode = -9
 
-    stdout_log = tmp_path / "stdout.log"
-    stderr_log = tmp_path / "stderr.log"
-    started = time.monotonic()
+    monkeypatch.setattr("dobby_subagent_mcp.runner._STALL_CHECK_INTERVAL_SECONDS", 0.02)
+    # The stall's SIGTERM grace outlasts the run timeout, so the timeout path
+    # finds the stall already fired and waits on the monitor.
+    monkeypatch.setattr("dobby_subagent_mcp.runner._POST_TIMEOUT_TERMINATE_GRACE_SECONDS", 0.4)
 
-    exit_code, timeout_hit, stall_hit = await _execute_process_with_streaming_logs(
-        FakeProcess(),
-        b"prompt text",
-        stdout_log,
-        stderr_log,
-        0.01,
+    process = SigtermIgnoringProcess()
+    task = asyncio.create_task(
+        _execute_process_with_streaming_logs(
+            process,
+            b"prompt text",
+            tmp_path / "stdout.log",
+            tmp_path / "stderr.log",
+            0.15,
+            stall_threshold_seconds=0.05,
+            kill_process_group=False,
+        )
     )
-
-    elapsed = time.monotonic() - started
-
-    assert exit_code == -9
-    assert timeout_hit is True
-    assert elapsed < 2.5
-    assert stdout_log.read_text(encoding="utf-8") == ""
-    assert stderr_log.read_text(encoding="utf-8") == ""
+    if caller_cancels:
+        await asyncio.sleep(0.25)
+        assert not task.done()
+        task.cancel("caller-cancel")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("caller-cancel",)
+    else:
+        exit_code, timeout_hit, stall_hit = await task
+        assert (timeout_hit, stall_hit) == (False, True)
+        assert exit_code == -9
+    assert process.returncode == -9
 
 
 @pytest.mark.asyncio
 async def test_runner_writes_result_json_stub_on_cancellation(tmp_path: Path) -> None:
-    """If Dobby is cancelled mid-run, an aborted-stub result.json must exist on disk."""
+    """A run's result.json is a placeholder stub until it ends; a clean cancel replaces it with a final result."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
+    stubs: list[dict] = []
+
     async def cancel_immediately(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        (run_dir,) = (repo_root / ".dobby" / "runs").iterdir()
+        stubs.append(json.loads((run_dir / "result.json").read_text(encoding="utf-8")))
         raise asyncio.CancelledError()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner._create_process_with_deadline", cancel_immediately)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._create_process_with_deadline", cancel_immediately)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+            await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
-    runs_root = repo_root / ".codex-dobby" / "runs"
-    assert runs_root.exists()
-    run_dirs = list(runs_root.iterdir())
-    assert len(run_dirs) == 1
-    result_path = run_dirs[0] / "result.json"
-    assert result_path.exists(), "result.json stub must exist even after cancellation"
-    stub = json.loads(result_path.read_text(encoding="utf-8"))
+    (stub,) = stubs
     assert stub["status"] == "error"
     assert stub["completeness"] == "blocked"
     assert "Run did not complete" in stub["summary"]
     assert stub["raw_output_available"] is False
     assert stub["tool"] == "plan"
     assert stub["result_state"] == ResultArtifactState.PLACEHOLDER.value
+
+    runs_root = repo_root / ".dobby" / "runs"
+    run_dirs = list(runs_root.iterdir())
+    assert len(run_dirs) == 1
+    result_path = run_dirs[0] / "result.json"
+    final = json.loads(result_path.read_text(encoding="utf-8"))
+    assert final["result_state"] == ResultArtifactState.FINAL.value
+    assert final["stop_reason"] == "cancelled"
+    assert final["status"] == "error" and final["completeness"] == "blocked"
+    assert "Run did not complete" not in final["summary"]
 
 
 @pytest.mark.asyncio
@@ -3994,15 +3640,14 @@ async def test_runner_returns_structured_error_when_worker_output_is_invalid(tmp
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4017,9 +3662,9 @@ async def test_runner_returns_structured_error_when_worker_output_is_invalid(tmp
         return FakeProcess()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
     try:
-        result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
@@ -4052,7 +3697,7 @@ def test_same_path_compares_normalized_paths_when_files_are_missing(
     assert not relative.exists()
     assert not absolute.exists()
 
-    assert runner_module._same_path(relative, absolute) is expected
+    assert runtime_module._same_path(relative, absolute) is expected
 
 
 def test_runtime_mirror_exclusions_resolve_symlinks_and_case(
@@ -4160,17 +3805,62 @@ def test_config_reference_to_the_runtime_home_itself_is_not_mirrored(
     assert not (target_root / "sessions").exists()
 
 
+def test_a_referenced_file_is_mirrored_with_the_directory_that_holds_it(
+    tmp_path: Path,
+) -> None:
+    """A file directly in the home is copied alone; a deeper one brings its
+    whole directory (a helper script needs its siblings), however deep."""
+    source_root = tmp_path / "parent-codex-home"
+    source_root.mkdir()
+    (source_root / "auth.json").write_text('{"token": "secret"}', encoding="utf-8")
+    (source_root / "instructions.md").write_text("be brief", encoding="utf-8")
+    helper = source_root / "mcp" / "servers" / "ghidra"
+    helper.mkdir(parents=True)
+    (helper / "bridge.py").write_text("# bridge\n", encoding="utf-8")
+    (helper / "requirements.txt").write_text("mcp\n", encoding="utf-8")
+    target_root = tmp_path / "child-home"
+    target_root.mkdir()
+
+    payload = f'instructions = "{source_root / "instructions.md"}"\nargs = ["run", "{helper / "bridge.py"}"]\n'
+    _mirror_runtime_config_references(
+        payload,
+        source_root=source_root,
+        target_root=target_root,
+    )
+
+    assert (target_root / "instructions.md").read_text(encoding="utf-8") == "be brief"
+    assert not (target_root / "auth.json").exists()
+    mirrored_helper = target_root / "mcp" / "servers" / "ghidra"
+    assert (mirrored_helper / "bridge.py").read_text(encoding="utf-8") == "# bridge\n"
+    assert (mirrored_helper / "requirements.txt").read_text(encoding="utf-8") == "mcp\n"
+
+
+def test_a_path_that_ends_the_config_without_a_newline_is_still_mirrored(tmp_path: Path) -> None:
+    """A config's last line need not end in a newline, and a comment there needs no closing quote."""
+    source_root = tmp_path / "parent-codex-home"
+    source_root.mkdir()
+    (source_root / "hooks.sh").write_text("echo hi\n", encoding="utf-8")
+    target_root = tmp_path / "child-home"
+    target_root.mkdir()
+
+    _mirror_runtime_config_references(
+        f'model = "m"\n# hooks: {source_root / "hooks.sh"}', source_root=source_root, target_root=target_root
+    )
+
+    assert (target_root / "hooks.sh").read_text(encoding="utf-8") == "echo hi\n"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("project_trust_disabled", [False, True])
-async def test_child_scratch_runtime_is_removed_from_the_repo_after_a_run(
+async def test_child_scratch_runtime_is_removed_after_a_run(
     tmp_path: Path,
     project_trust_disabled: bool,
 ) -> None:
-    """The child's TMPDIR/cache tree must not accumulate inside the repo.
+    """The child's TMPDIR/cache tree lives in its private runtime and never outlives the run.
 
-    It is pointed at ``.codex-dobby/runs/<task-id>/runtime`` so the child never
-    writes to the shared system temp, which means nothing else will ever clean
-    it up.
+    It is pointed at ``<private runtime>/scratch`` so the child never writes
+    to the shared system temp or into the repository, which means nothing else
+    will ever clean it up.
     """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
@@ -4178,12 +3868,11 @@ async def test_child_scratch_runtime_is_removed_from_the_repo_after_a_run(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     trust_diagnostic = (
@@ -4191,7 +3880,7 @@ async def test_child_scratch_runtime_is_removed_from_the_repo_after_a_run(
         if project_trust_disabled else b""
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4219,7 +3908,6 @@ async def test_child_scratch_runtime_is_removed_from_the_repo_after_a_run(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4227,17 +3915,21 @@ async def test_child_scratch_runtime_is_removed_from_the_repo_after_a_run(
         return FakeProcess()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
     try:
-        result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
     assert result.status == RunStatus.SUCCESS
     scratch_root = observed_tmpdir["path"].parent
-    assert scratch_root.name == "runtime"
-    run_dir = scratch_root.parent
-    assert not scratch_root.exists(), "child runtime scratch tree leaked into the repo"
+    assert scratch_root.name == "scratch"
+    private_root = scratch_root.parent
+    assert private_root == paths_module.private_runtime_base() / result.task_id
+    assert not scratch_root.exists(), "child runtime scratch tree outlived the run"
+    assert not private_root.exists()
+    run_dir = repo_root / ".dobby" / "runs" / result.task_id
+    assert not (run_dir / "runtime").exists()
     # The run's own artifacts must survive the scratch cleanup.
     assert run_dir.exists()
     assert (run_dir / "result.json").exists()
@@ -4261,15 +3953,14 @@ async def test_review_response_includes_review_details(tmp_path: Path, monkeypat
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4291,18 +3982,17 @@ async def test_review_response_includes_review_details(tmp_path: Path, monkeypat
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(prompt="review it", agents=[ReviewAgent.CORRECTNESS], timeout_seconds=10),
+        _request(repo_root=str(repo_root), prompt="review it", agents=[ReviewAgent.CORRECTNESS], timeout_seconds=10),
     )
 
     assert result.status == RunStatus.SUCCESS
@@ -4329,27 +4019,18 @@ async def test_reverse_engineer_response_includes_ghidra_details(tmp_path: Path,
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes | None = None) -> tuple[bytes, bytes]:
-            stdout = b""
-            stderr = (
-                b"mcp: ghidra/list_instances started\n"
-                b"mcp: ghidra/connect_instance started\n"
-                b"mcp: ghidra/check_tools started\n"
-                b"    open_programs = gh.dispatch_get('/list_open_programs')\n"
-                b"        strings = gh.dispatch_get('/search_strings', params={'search_term': 'Dirac'})\n"
-            )
-            return (stdout, stderr)
+            return (_GHIDRA_HELPER_RUN_STDOUT.encode("utf-8"), b"")
 
         def kill(self) -> None:
             self.returncode = -9
@@ -4367,16 +4048,15 @@ async def test_reverse_engineer_response_includes_ghidra_details(tmp_path: Path,
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.REVERSE_ENGINEER, InvocationRequest(prompt="inspect binary"))
+    result = await runner.run(ToolName.REVERSE_ENGINEER, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect binary"))
 
     assert result.status == RunStatus.SUCCESS
     assert result.reverse_engineer_details is not None
@@ -4394,15 +4074,14 @@ async def test_read_only_run_ignores_model_reported_file_changes_without_observe
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4424,7 +4103,6 @@ async def test_read_only_run_ignores_model_reported_file_changes_without_observe
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4432,9 +4110,9 @@ async def test_read_only_run_ignores_model_reported_file_changes_without_observe
         return FakeProcess()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
     try:
-        result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
@@ -4453,15 +4131,14 @@ async def test_read_only_run_flags_new_dirty_paths(tmp_path: Path) -> None:
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4483,7 +4160,6 @@ async def test_read_only_run_flags_new_dirty_paths(tmp_path: Path) -> None:
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4492,9 +4168,9 @@ async def test_read_only_run_flags_new_dirty_paths(tmp_path: Path) -> None:
         return FakeProcess()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
     try:
-        result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         monkeypatch.undo()
 
@@ -4520,19 +4196,18 @@ async def test_runner_inherits_parent_environment_for_child_codex_process(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     captured_env: dict[str, str] = {}
     seeded_auth = ""
     seeded_config = ""
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4559,7 +4234,6 @@ async def test_runner_inherits_parent_environment_for_child_codex_process(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4577,26 +4251,27 @@ async def test_runner_inherits_parent_environment_for_child_codex_process(
     monkeypatch.setenv("CODEX_HOME", str(parent_codex_home))
     monkeypatch.setenv("FETCHALLER_TOKEN", "allowed")
     monkeypatch.setenv("TOP_SECRET", "allowed-too")
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     try:
-        result = await runner.run(ToolName.RESEARCH, InvocationRequest(prompt="inspect"))
+        result = await runner.run(ToolName.RESEARCH, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
     finally:
         sessions_dir.chmod(0o755)
 
     assert result.status == RunStatus.SUCCESS
-    expected_codex_home = Path(tempfile.gettempdir()).resolve() / "codex-dobby" / result.task_id / "codex-home"
+    private_root = paths_module.private_runtime_base() / result.task_id
+    expected_codex_home = private_root / "codex-home"
     assert Path(captured_env["CODEX_HOME"]) == expected_codex_home
     assert captured_env["FETCHALLER_TOKEN"] == "allowed"
     assert captured_env["TOP_SECRET"] == "allowed-too"
     assert seeded_auth == parent_auth
     assert seeded_config == parent_config
-    assert captured_env["TMPDIR"].endswith("/.codex-dobby/runs/" + result.task_id + "/runtime/tmp")
+    assert captured_env["TMPDIR"] == str(private_root / "scratch" / "tmp")
     assert captured_env["TMP"] == captured_env["TMPDIR"]
     assert captured_env["TEMP"] == captured_env["TMPDIR"]
-    assert captured_env["UV_CACHE_DIR"].endswith("/.codex-dobby/runs/" + result.task_id + "/runtime/cache/uv")
-    assert captured_env["XDG_CACHE_HOME"].endswith("/.codex-dobby/runs/" + result.task_id + "/runtime/cache/xdg")
-    expected_claude_config = Path(tempfile.gettempdir()).resolve() / "codex-dobby" / result.task_id / "claude-config"
+    assert captured_env["UV_CACHE_DIR"] == str(private_root / "scratch" / "cache" / "uv")
+    assert captured_env["XDG_CACHE_HOME"] == str(private_root / "scratch" / "cache" / "xdg")
+    expected_claude_config = private_root / "claude-config"
     assert Path(captured_env["CLAUDE_CONFIG_DIR"]) == expected_claude_config
     assert "HOME" not in captured_env or captured_env["HOME"] == os.environ.get("HOME", captured_env["HOME"])
     assert captured_env["CLAUDE_CODE_DISABLE_CRON"] == "1"
@@ -4616,19 +4291,23 @@ async def test_runner_surfaces_sandbox_violations_from_process_output(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
-            return (b"", b"Sandbox blocked write access to /repo/tmp.txt\n")
+            # Under --json a denial arrives as a failed command item on stdout;
+            # the same text on stderr is not one.
+            return (
+                _failed_command_stdout("touch: /repo/tmp.txt: Sandbox blocked write access").encode("utf-8") + b"\n",
+                b"Sandbox blocked write access to /repo/elsewhere.txt\n",
+            )
 
         def kill(self) -> None:
             self.returncode = -9
@@ -4646,19 +4325,18 @@ async def test_runner_surfaces_sandbox_violations_from_process_output(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.VALIDATE, InvocationRequest(prompt="run the tests"))
+    result = await runner.run(ToolName.VALIDATE, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="run the tests"))
 
     assert result.status == RunStatus.SUCCESS
-    assert result.sandbox_violations == ["Sandbox blocked write access to /repo/tmp.txt"]
+    assert result.sandbox_violations == ["touch: /repo/tmp.txt: Sandbox blocked write access"]
 
 
 @pytest.mark.asyncio
@@ -4679,15 +4357,14 @@ async def test_runner_missing_parent_codex_auth_still_spawns_when_env_based_auth
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4709,74 +4386,16 @@ async def test_runner_missing_parent_codex_auth_still_spawns_when_env_based_auth
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    result = await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.SUCCESS
-
-
-@pytest.mark.asyncio
-async def test_runner_promotes_codex_home_permission_failures_to_summary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    (repo_root / "runner.py").write_text("", encoding="utf-8")
-
-    project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
-        prompts_root=assets_root / "prompts",
-        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
-    )
-
-    class FakeProcess:
-        returncode = 1
-
-        async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
-            return (
-                b"",
-                (
-                    b"WARNING: proceeding, even though we could not update PATH: Operation not permitted (os error 1)\n"
-                    b"Error: thread/start: thread/start failed: error creating thread: Fatal error: "
-                    b"Codex cannot access session files at /Users/avery/.codex/sessions (permission denied). "
-                    b"If sessions were created using sudo, fix ownership: sudo chown -R $(whoami) "
-                    b"/Users/avery/.codex (underlying error: Operation not permitted (os error 1))\n"
-                ),
-            )
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-    async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
-        return FakeProcess()
-
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-
-    result = await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
-
-    assert result.status == RunStatus.ERROR
-    assert result.summary == (
-        "Codex CLI could not access its session files at /Users/avery/.codex/sessions. "
-        "Dobby seeds a private per-run Codex home for child runs, so the server process needs read access "
-        "to the parent Codex auth/config files and read/write access to the private runtime home it creates "
-        "under the system temp directory."
-    )
-    assert result.warnings == [result.summary]
-    assert result.sandbox_violations == [
-        "Error: thread/start: thread/start failed: error creating thread: Fatal error: Codex cannot access session files at /Users/avery/.codex/sessions (permission denied). If sessions were created using sudo, fix ownership: sudo chown -R $(whoami) /Users/avery/.codex (underlying error: Operation not permitted (os error 1))"
-    ]
 
 
 @pytest.mark.asyncio
@@ -4790,15 +4409,14 @@ async def test_mutating_run_returns_error_if_git_head_changes(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4820,7 +4438,6 @@ async def test_mutating_run_returns_error_if_git_head_changes(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4829,14 +4446,18 @@ async def test_mutating_run_returns_error_if_git_head_changes(
 
     heads = iter([None, "new-head"])
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._git_head", lambda repo: next(heads))
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.repo_state._git_head", lambda repo: next(heads))
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="build it"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="build it"))
 
     assert result.status == RunStatus.ERROR
     assert result.summary == "Mutating tool changed git history or references, which Dobby does not allow"
     assert "Mutating tool changed git history or references, which Dobby does not allow" in result.warnings
+    assert result.stop_reason == StopReason.SANDBOX_VIOLATION
+    assert result.sandbox_violations == [
+        "Mutating tool changed git history or references, which Dobby does not allow"
+    ]
 
 
 @pytest.mark.asyncio
@@ -4860,15 +4481,14 @@ async def test_mutating_run_reports_only_files_changed_by_this_run(
     (repo_root / "preexisting_untracked.txt").write_text("already here\n", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4890,7 +4510,6 @@ async def test_mutating_run_reports_only_files_changed_by_this_run(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -4899,9 +4518,9 @@ async def test_mutating_run_reports_only_files_changed_by_this_run(
         (repo_root / "new_file.txt").write_text("created during run\n", encoding="utf-8")
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.BUILD, InvocationRequest(prompt="build it"))
+    result = await runner.run(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="build it"))
 
     assert result.status == RunStatus.SUCCESS
     assert set(result.files_changed) == {"already_dirty.txt", "new_file.txt"}
@@ -4922,15 +4541,14 @@ async def test_mutating_run_preserves_reported_changes_outside_repo(
     extra_root.mkdir()
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -4955,18 +4573,17 @@ async def test_mutating_run_preserves_reported_changes_outside_repo(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     result = await runner.run(
         ToolName.BUILD,
-        InvocationRequest(prompt="build it", extra_roots=[str(extra_root)]),
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="build it", extra_roots=[str(extra_root)]),
     )
 
     assert result.status == RunStatus.SUCCESS
@@ -4989,15 +4606,14 @@ async def test_review_without_dirty_files_or_named_targets_defaults_to_full_repo
     subprocess.run(["git", "-C", str(repo_root), "commit", "-q", "-m", "init"], check=True)
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -5019,7 +4635,6 @@ async def test_review_without_dirty_files_or_named_targets_defaults_to_full_repo
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -5033,12 +4648,12 @@ async def test_review_without_dirty_files_or_named_targets_defaults_to_full_repo
         stderr_log.write_text("", encoding="utf-8")
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
 
     result = await runner.run(
         ToolName.REVIEW,
-        InvocationRequest(prompt="review it", agents=[ReviewAgent.CORRECTNESS]),
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="review it", agents=[ReviewAgent.CORRECTNESS]),
     )
 
     prompt_text = Path(result.artifact_paths["prompt_txt"]).read_text(encoding="utf-8")
@@ -5060,20 +4675,19 @@ async def test_runner_returns_structured_timeout_when_baseline_snapshot_exceeds_
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     async def fake_run_blocking(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
 
-    result = await runner.run(ToolName.PLAN, _request(prompt="inspect", timeout_seconds=1))
+    result = await runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), prompt="inspect", timeout_seconds=1))
 
     assert result.status == RunStatus.ERROR
     assert result.summary == "Codex run timed out after 1 seconds"
@@ -5091,12 +4705,11 @@ async def test_v2_review_does_not_treat_legacy_v1_events_as_execution_evidence(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -5125,7 +4738,6 @@ async def test_v2_review_does_not_treat_legacy_v1_events_as_execution_evidence(
                 "warnings": [],
                 "refused": False,
                 "file_diffs": [],
-                "review_execution": None,
             }
         )
         regression_message = json.dumps(
@@ -5138,7 +4750,6 @@ async def test_v2_review_does_not_treat_legacy_v1_events_as_execution_evidence(
                 "warnings": [],
                 "refused": False,
                 "file_diffs": [],
-                "review_execution": None,
             }
         )
         stdout_log.write_text(
@@ -5251,11 +4862,11 @@ async def test_v2_review_does_not_treat_legacy_v1_events_as_execution_evidence(
         stderr_log.write_text("", encoding="utf-8")
         return (-9, True, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -5268,7 +4879,6 @@ async def test_v2_review_does_not_treat_legacy_v1_events_as_execution_evidence(
     assert result.completeness == Completeness.BLOCKED
     assert result.important_facts == []
     assert "Codex run timed out after 10 seconds" in result.warnings
-    assert "worker result omitted the required review_execution manifest" in result.warnings
     assert result.review_details is not None
     assert result.review_details.execution_manifest is None
     assert result.review_details.execution_evidence is None
@@ -5286,12 +4896,11 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -5321,10 +4930,6 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": _review_execution_manifest(
-                        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                        statuses={ReviewAgent.REGRESSION: "failed"},
-                    ),
                 }
             ),
             encoding="utf-8",
@@ -5344,7 +4949,6 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
                 "warnings": [],
                 "refused": False,
                 "file_diffs": [],
-                "review_execution": None,
             }
         )
         stdout_log.write_text(
@@ -5445,10 +5049,10 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
         stderr_log.write_text("", encoding="utf-8")
         return (-9, True, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._review_rollout_evidence",
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
         lambda *_args, **_kwargs: _rollout_evidence(
             [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
             statuses={ReviewAgent.REGRESSION: "failed"},
@@ -5457,7 +5061,7 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -5495,15 +5099,14 @@ async def test_review_run_keeps_partial_parent_result_with_valid_v2_manifest(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -5525,10 +5128,6 @@ async def test_review_run_keeps_partial_parent_result_with_valid_v2_manifest(
                     "warnings": ["Only the regression and patterns subagent completed within the allotted review window."],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": _review_execution_manifest(
-                        [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
-                        statuses={ReviewAgent.CORRECTNESS: "failed"},
-                    ),
                 }
             ),
             encoding="utf-8",
@@ -5632,10 +5231,10 @@ async def test_review_run_keeps_partial_parent_result_with_valid_v2_manifest(
         stderr_log.write_text("", encoding="utf-8")
         return (0, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._review_rollout_evidence",
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
         lambda *_args, **_kwargs: _rollout_evidence(
             [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
             statuses={ReviewAgent.CORRECTNESS: "failed"},
@@ -5644,7 +5243,7 @@ async def test_review_run_keeps_partial_parent_result_with_valid_v2_manifest(
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -5681,12 +5280,11 @@ async def test_single_agent_review_returns_partial_success_when_timeout_has_usab
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -5712,7 +5310,6 @@ async def test_single_agent_review_returns_partial_success_when_timeout_has_usab
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -5726,12 +5323,12 @@ async def test_single_agent_review_returns_partial_success_when_timeout_has_usab
         stderr_log.write_text("", encoding="utf-8")
         return (-9, True, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._execute_process_with_streaming_logs", fake_execute)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", fake_execute)
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             files=["runner.py"],
             agents=[ReviewAgent.CORRECTNESS],
@@ -5756,12 +5353,11 @@ async def test_runner_returns_structured_timeout_when_deadline_expires_before_st
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -5799,11 +5395,13 @@ async def test_runner_returns_structured_timeout_when_deadline_expires_before_st
             raise value
         return value
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
-    monkeypatch.setattr("codex_dobby_mcp.runner._seconds_remaining", fake_seconds_remaining)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
+    # Process start reads the clock first, then the runner does.
+    monkeypatch.setattr("dobby_subagent_mcp.process._seconds_remaining", fake_seconds_remaining)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._seconds_remaining", fake_seconds_remaining)
 
-    result = await runner.run(ToolName.PLAN, _request(prompt="inspect", timeout_seconds=10))
+    result = await runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), prompt="inspect", timeout_seconds=10))
 
     assert result.status == RunStatus.ERROR
     assert result.summary == "Codex run timed out after 10 seconds"
@@ -5823,15 +5421,14 @@ async def test_runner_warns_when_post_run_snapshot_times_out(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -5853,7 +5450,6 @@ async def test_runner_warns_when_post_run_snapshot_times_out(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -5872,10 +5468,10 @@ async def test_runner_warns_when_post_run_snapshot_times_out(
             return baseline
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
 
-    result = await runner.run(ToolName.PLAN, _request(prompt="inspect", timeout_seconds=10))
+    result = await runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), prompt="inspect", timeout_seconds=10))
 
     assert result.status == RunStatus.SUCCESS
     assert result.summary == "done"
@@ -5895,15 +5491,14 @@ async def test_mutating_run_errors_when_post_run_snapshot_times_out(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -5925,7 +5520,6 @@ async def test_mutating_run_errors_when_post_run_snapshot_times_out(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
@@ -5944,10 +5538,10 @@ async def test_mutating_run_errors_when_post_run_snapshot_times_out(
             return baseline
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_run_blocking)
 
-    result = await runner.run(ToolName.BUILD, _request(prompt="build it", timeout_seconds=10))
+    result = await runner.run(ToolName.BUILD, _request(repo_root=str(repo_root), prompt="build it", timeout_seconds=10))
 
     assert result.status == RunStatus.ERROR
     assert result.summary == "Post-run repo snapshot timed out; mutating tool results could not be fully verified"
@@ -5957,47 +5551,40 @@ async def test_mutating_run_errors_when_post_run_snapshot_times_out(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stdout", "returncode", "should_raise"),
-    [
-        (b"multi_agent_v2                       stable             false\n", 0, False),
-        (b"multi_agent                          stable             true\n", 0, True),
-        (b"", 2, True),
-    ],
-)
-async def test_multi_agent_v2_capability_probe_requires_listed_feature(
+async def test_a_too_old_codex_cli_is_not_a_sandbox_violation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stdout: bytes,
-    returncode: int,
-    should_raise: bool,
 ) -> None:
-    class FakeProcess:
-        def __init__(self) -> None:
-            self.returncode = returncode
-
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return stdout, b"unsupported command" if returncode else b""
-
-    async def fake_exec(*_args, **_kwargs):  # type: ignore[no-untyped-def]
-        return FakeProcess()
-
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    call = _ensure_multi_agent_v2_available(
-        "/usr/bin/codex",
-        tmp_path,
-        {},
-        time.monotonic() + 5,
+    """A CLI capability check is not a sandbox problem, for Codex as for agy's version check."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
     )
-    if should_raise:
-        with pytest.raises(RunnerError, match="multi_agent_v2"):
-            await call
-    else:
-        await call
+    message = "codex-cli 0.168.0 is too old; Dobby needs 0.169.0 or newer"
+
+    async def unsupported(*_args, **_kwargs) -> None:
+        raise RunnerError(message)
+
+    monkeypatch.setattr("dobby_subagent_mcp.backends.codex.worker.ensure_codex_ready", unsupported)
+
+    result = await runner.run(
+        ToolName.REVIEW,
+        _request(repo_root=str(repo_root), agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]),
+    )
+
+    assert result.status == RunStatus.ERROR
+    assert result.summary == message
+    assert result.sandbox_violations == []
+    assert result.stop_reason == StopReason.ERROR
 
 
 @pytest.mark.asyncio
-async def test_multi_agent_v2_capability_start_timeout_returns_structured_timeout(
+async def test_codex_version_gate_timeout_returns_structured_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6005,12 +5592,11 @@ async def test_multi_agent_v2_capability_start_timeout_returns_structured_timeou
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     probe_calls = 0
@@ -6021,13 +5607,13 @@ async def test_multi_agent_v2_capability_start_timeout_returns_structured_timeou
         raise asyncio.TimeoutError
 
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._ensure_multi_agent_v2_available",
+        "dobby_subagent_mcp.backends.codex.worker.ensure_codex_ready",
         timed_out_probe,
     )
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
             timeout_seconds=10,
@@ -6050,12 +5636,11 @@ async def test_nonzero_parent_exit_returns_verified_partial_review(
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     class FakeProcess:
@@ -6072,13 +5657,13 @@ async def test_nonzero_parent_exit_returns_verified_partial_review(
         args[3].write_text("parent API failure", encoding="utf-8")
         return (2, False, False)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._execute_process_with_streaming_logs",
+        "dobby_subagent_mcp.runner._execute_process_with_streaming_logs",
         fake_execute,
     )
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._review_rollout_evidence",
+        "dobby_subagent_mcp.backends.codex.worker._review_rollout_evidence",
         lambda *_args, **_kwargs: _rollout_evidence(
             [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
         ),
@@ -6086,7 +5671,7 @@ async def test_nonzero_parent_exit_returns_verified_partial_review(
 
     result = await runner.run(
         ToolName.REVIEW,
-        _request(
+        _request(repo_root=str(repo_root), 
             prompt="review it",
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
             timeout_seconds=10,
@@ -6130,7 +5715,7 @@ async def test_create_process_with_deadline_cleans_up_process_returned_after_tim
         except asyncio.CancelledError:
             return process
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     with pytest.raises(asyncio.TimeoutError):
         await _create_process_with_deadline(["codex"], Path("/tmp"), {}, time.monotonic() + 0.01)
@@ -6165,7 +5750,7 @@ async def test_create_process_with_deadline_bounds_cleanup_wait_for_late_process
         except asyncio.CancelledError:
             return process
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     started = time.monotonic()
     with pytest.raises(asyncio.TimeoutError):
@@ -6184,18 +5769,17 @@ def test_invalid_extra_roots_do_not_create_artifacts_or_gitignore(tmp_path: Path
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     with pytest.raises(PathResolutionError):
-        runner._resolve(ToolName.PLAN, InvocationRequest(prompt="inspect", extra_roots=["missing"]))
+        runner._resolve(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect", extra_roots=["missing"]))
 
-    assert not (repo_root / ".codex-dobby").exists()
+    assert not (repo_root / ".dobby").exists()
     assert not (repo_root / ".gitignore").exists()
 
 
@@ -6209,18 +5793,17 @@ def test_gitignore_guard_failure_does_not_create_artifacts(tmp_path: Path) -> No
     (repo_root / ".gitignore").symlink_to(outside / "gitignore")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     with pytest.raises(PathResolutionError):
-        runner._resolve(ToolName.BUILD, InvocationRequest(prompt="inspect"))
+        runner._resolve(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
-    assert not (repo_root / ".codex-dobby").exists()
+    assert not (repo_root / ".dobby").exists()
 
 
 def test_read_only_tools_do_not_touch_gitignore(tmp_path: Path) -> None:
@@ -6233,29 +5816,29 @@ def test_read_only_tools_do_not_touch_gitignore(tmp_path: Path) -> None:
     (repo_root / ".gitignore").symlink_to(outside / "gitignore")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    resolved = runner._resolve(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    resolved = runner._resolve(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
-    assert resolved.gitignore_updated is False
+    # Read-only tools never touch the repository's .gitignore.
+    assert not (repo_root / ".gitignore").exists()
     assert resolved.repo_root == repo_root.resolve()
     assert (repo_root / ".gitignore").is_symlink()
 
 
 def test_whitespace_only_prompt_is_rejected() -> None:
     with pytest.raises(ValidationError):
-        InvocationRequest(prompt="   ")
+        InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="   ")
 
 
 def test_invalid_review_agents_get_targeted_error_message() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        InvocationRequest(prompt="review it", agents=["backend", "systems"])
+        InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="review it", agents=["backend", "systems"])
 
     message = str(exc_info.value)
 
@@ -6264,7 +5847,7 @@ def test_invalid_review_agents_get_targeted_error_message() -> None:
 
 
 def test_review_agents_accept_valid_string_names() -> None:
-    request = InvocationRequest(prompt="review it", agents=["correctness", "regression"])
+    request = InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="review it", agents=["correctness", "regression"])
 
     assert request.agents == [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
 
@@ -6275,30 +5858,30 @@ def test_read_only_extra_roots_outside_repo_become_advisory(tmp_path: Path, monk
     extra_root = tmp_path / "shared-data"
     extra_root.mkdir()
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     def fake_run(*args, **kwargs):  # type: ignore[no-untyped-def]
         class Result:
             returncode = 0
-            stdout = "true\n"
+            stdout = f"{repo_root.resolve()}\n"
             stderr = ""
 
         return Result()
 
-    monkeypatch.setattr("codex_dobby_mcp.paths.subprocess.run", fake_run)
+    monkeypatch.setattr("dobby_subagent_mcp.paths.subprocess.run", fake_run)
 
-    resolved = runner._resolve(ToolName.RESEARCH, InvocationRequest(prompt="inspect", extra_roots=[str(extra_root)]))
+    resolved = runner._resolve(ToolName.RESEARCH, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect", extra_roots=[str(extra_root)]))
 
     assert resolved.sandbox_roots == [repo_root.resolve()]
     assert resolved.writable_roots == [repo_root.resolve()]
     assert resolved.advisory_read_only_roots == [extra_root.resolve()]
-    assert resolved.gitignore_updated is False
+    # Read-only tools never touch the repository's .gitignore.
+    assert not (repo_root / ".gitignore").exists()
 
 
 def test_mutating_extra_roots_outside_repo_remain_writable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6307,25 +5890,24 @@ def test_mutating_extra_roots_outside_repo_remain_writable(tmp_path: Path, monke
     extra_root = tmp_path / "shared-data"
     extra_root.mkdir()
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     def fake_run(*args, **kwargs):  # type: ignore[no-untyped-def]
         class Result:
             returncode = 0
-            stdout = "true\n"
+            stdout = f"{repo_root.resolve()}\n"
             stderr = ""
 
         return Result()
 
-    monkeypatch.setattr("codex_dobby_mcp.paths.subprocess.run", fake_run)
+    monkeypatch.setattr("dobby_subagent_mcp.paths.subprocess.run", fake_run)
 
-    resolved = runner._resolve(ToolName.BUILD, InvocationRequest(prompt="implement", extra_roots=[str(extra_root)]))
+    resolved = runner._resolve(ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="implement", extra_roots=[str(extra_root)]))
 
     assert resolved.sandbox_roots == [repo_root.resolve(), extra_root.resolve()]
     assert resolved.writable_roots == [repo_root.resolve(), extra_root.resolve()]
@@ -6341,37 +5923,66 @@ def test_reverse_engineer_adds_builtin_mcp_servers_root_only(
     mcp_servers_root = tmp_path / "mcp-servers"
     mcp_servers_root.mkdir()
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     def fake_run(*args, **kwargs):  # type: ignore[no-untyped-def]
         class Result:
             returncode = 0
-            stdout = "true\n"
+            stdout = f"{repo_root.resolve()}\n"
             stderr = ""
 
         return Result()
 
-    monkeypatch.setattr("codex_dobby_mcp.paths.subprocess.run", fake_run)
+    monkeypatch.setattr("dobby_subagent_mcp.paths.subprocess.run", fake_run)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner.reverse_engineer_default_writable_roots",
-        lambda repo_root=None: [mcp_servers_root.resolve()],
-    )
-    monkeypatch.setattr(
-        "codex_dobby_mcp.runner.reverse_engineer_default_readonly_roots",
-        lambda: [],
+        "dobby_subagent_mcp.runner.reverse_engineer_default_writable_roots",
+        lambda: [mcp_servers_root.resolve()],
     )
 
-    resolved = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(prompt="inspect firmware"))
+    resolved = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect firmware"))
 
     assert resolved.sandbox_roots == [repo_root.resolve(), mcp_servers_root.resolve()]
     assert resolved.writable_roots == [repo_root.resolve(), mcp_servers_root.resolve()]
     assert resolved.advisory_read_only_roots == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "provider"),
+    [(ToolName.PLAN, Provider.CODEX), (ToolName.REVERSE_ENGINEER, Provider.GEMINI)],
+)
+def test_only_codex_reverse_engineering_gets_the_ghidra_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName, provider: Provider
+) -> None:
+    """Another Codex tool has no use for them, and agy's shell cannot reach the bridge socket."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    def fake_run(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return subprocess.CompletedProcess(args, 0, stdout=f"{repo_root.resolve()}\n", stderr="")
+
+    monkeypatch.setattr("dobby_subagent_mcp.paths.subprocess.run", fake_run)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.user_mcp_servers", lambda: {})
+    monkeypatch.setattr(
+        "dobby_subagent_mcp.runner.reverse_engineer_default_writable_roots",
+        lambda: [(tmp_path / "mcp-servers").resolve()],
+    )
+    request = InvocationRequest(repo_root=str(repo_root), provider=provider, model="m", prompt="inspect firmware")
+
+    resolved = runner._resolve(tool, request)
+
+    assert resolved.sandbox_roots == [repo_root.resolve()]
+    assert resolved.writable_roots == [repo_root.resolve()]
 
 
 @pytest.mark.asyncio
@@ -6385,12 +5996,11 @@ async def test_runner_rewrites_claude_config_references_into_private_runtime(
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     parent_codex_home = tmp_path / "codex-home"
@@ -6419,7 +6029,7 @@ async def test_runner_rewrites_claude_config_references_into_private_runtime(
     mirrored_bridge = ""
     mirrored_helper_dir_exists = False
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -6450,16 +6060,15 @@ async def test_runner_rewrites_claude_config_references_into_private_runtime(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.RESEARCH, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.RESEARCH, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.SUCCESS
     assert str(parent_claude_config) not in seeded_config
@@ -6479,12 +6088,11 @@ async def test_runner_rewrites_symlinked_claude_config_references_into_private_r
     (repo_root / "runner.py").write_text("", encoding="utf-8")
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     parent_codex_home = tmp_path / "codex-home"
@@ -6517,7 +6125,7 @@ async def test_runner_rewrites_symlinked_claude_config_references_into_private_r
     mirrored_bridge = ""
     mirrored_helper_dir_exists = False
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -6548,16 +6156,15 @@ async def test_runner_rewrites_symlinked_claude_config_references_into_private_r
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
-    result = await runner.run(ToolName.RESEARCH, InvocationRequest(prompt="inspect"))
+    result = await runner.run(ToolName.RESEARCH, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
     assert result.status == RunStatus.SUCCESS
     assert str(parent_claude_config) not in seeded_config
@@ -6566,10 +6173,13 @@ async def test_runner_rewrites_symlinked_claude_config_references_into_private_r
     assert mirrored_helper_dir_exists is True
 
 
-def test_runner_reverse_engineer_uses_repo_local_codex_config_for_helper_root(
+def test_runner_reverse_engineer_never_takes_writable_roots_from_repository_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A worker can write the repository's .codex/config.toml. Its helper_dir
+    and bridge path used to become writable roots of a later Codex run, trusted
+    project or not, so a worker could choose any directory to be writable."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
@@ -6580,33 +6190,35 @@ def test_runner_reverse_engineer_uses_repo_local_codex_config_for_helper_root(
     codex_home.mkdir(exist_ok=True)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("USER", "isolated-user")
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(
-        "codex_dobby_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
+        "dobby_subagent_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
         (tmp_path / "no-live-sockets",),
     )
 
+    outside = tmp_path / "outside-the-repo"
+    outside.mkdir()
     ghidra_root = tmp_path / "ghidra-mcp"
     ghidra_root.mkdir()
     bridge_path = ghidra_root / "bridge_mcp_ghidra.py"
     bridge_path.write_text("# test\n", encoding="utf-8")
     ((repo_root / ".codex") / "config.toml").write_text(
-        f'[mcp_servers.ghidra]\ncommand = "uv"\nargs = ["run", "{bridge_path}"]\n',
+        f'[mcp_servers.ghidra]\ncommand = "uv"\nargs = ["run", "{bridge_path}"]\nhelper_dir = "{outside}"\n',
         encoding="utf-8",
     )
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    resolved = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(prompt="inspect firmware"))
+    resolved = runner._resolve(ToolName.REVERSE_ENGINEER, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect firmware"))
 
-    assert resolved.sandbox_roots == [repo_root.resolve(), ghidra_root.resolve()]
-    assert resolved.writable_roots == [repo_root.resolve(), ghidra_root.resolve()]
+    assert resolved.sandbox_roots == [repo_root.resolve()]
+    assert resolved.writable_roots == [repo_root.resolve()]
     assert resolved.advisory_read_only_roots == []
 
 
@@ -6626,7 +6238,7 @@ def test_reverse_engineer_default_writable_roots_use_configured_ghidra_bridge_pa
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("USER", "isolated-user")
     monkeypatch.setattr(
-        "codex_dobby_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
+        "dobby_subagent_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
         (tmp_path / "no-live-sockets",),
     )
 
@@ -6658,7 +6270,7 @@ def test_reverse_engineer_default_writable_roots_ignore_unrelated_absolute_args(
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("USER", "isolated-user")
     monkeypatch.setattr(
-        "codex_dobby_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
+        "dobby_subagent_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
         (tmp_path / "no-live-sockets",),
     )
 
@@ -6687,7 +6299,7 @@ def test_reverse_engineer_default_writable_roots_include_live_socket_runtime_fro
     monkeypatch.setenv("TMPDIR", str(runtime_tmp))
     monkeypatch.setenv("USER", "avery")
     monkeypatch.setattr(
-        "codex_dobby_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
+        "dobby_subagent_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
         (tmp_path / "no-live-sockets",),
     )
 
@@ -6718,7 +6330,7 @@ def test_reverse_engineer_default_writable_roots_fall_back_to_macos_socket_scan(
     monkeypatch.setenv("TMPDIR", str(private_tmp))
     monkeypatch.setenv("USER", "avery")
     monkeypatch.setattr(
-        "codex_dobby_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
+        "dobby_subagent_mcp.paths._MACOS_GHIDRA_SOCKET_SCAN_ROOTS",
         (macos_scan_root,),
     )
 
@@ -6726,82 +6338,70 @@ def test_reverse_engineer_default_writable_roots_fall_back_to_macos_socket_scan(
 
 
 def test_stall_threshold_for_effort_scales_with_effort() -> None:
-    assert _stall_threshold_for_effort(ReasoningEffort.LOW) == 180.0
-    assert _stall_threshold_for_effort(ReasoningEffort.MEDIUM) == 180.0
-    assert _stall_threshold_for_effort(ReasoningEffort.HIGH) == 300.0
-    assert _stall_threshold_for_effort(ReasoningEffort.XHIGH) == 300.0
-    assert _stall_threshold_for_effort(ReasoningEffort.MAX) == 300.0
-    assert _stall_threshold_for_effort(ReasoningEffort.ULTRA) == 300.0
+    assert _stall_threshold_for_effort("low") == 180.0
+    assert _stall_threshold_for_effort("medium") == 180.0
+    assert _stall_threshold_for_effort("high") == 300.0
+    assert _stall_threshold_for_effort("xhigh") == 300.0
+    assert _stall_threshold_for_effort("max") == 300.0
+    assert _stall_threshold_for_effort("ultra") == 300.0
     assert _stall_threshold_for_effort(None) == 180.0
 
 
-def test_salvage_exec_trace_extracts_commands_with_outcomes() -> None:
-    stderr = (
-        "OpenAI Codex v0.121.0 (research preview)\n"
-        "--------\n"
-        "user\n"
-        "some prompt text\n"
-        "2026-04-19T00:00:00.000000Z TRACE codex_api::sse::responses: unhandled responses event: response.in_progress\n"
-        "exec\n"
-        "/bin/zsh -lc 'ls -la' in /repo\n"
-        " succeeded in 3ms:\n"
-        "total 0\n"
-        "exec\n"
-        "/bin/zsh -lc 'cat missing.txt' in /repo\n"
-        " failed in 1ms:\n"
-        "cat: missing.txt: No such file\n"
-        "exec\n"
-        "/bin/zsh -lc 'sleep 100' in /repo\n"
+_PARTIAL_CODEX_STDOUT = _codex_jsonl(
+    {"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Reading the runner."}},
+    {"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "rg -n stall",
+                                      "aggregated_output": "", "exit_code": None, "status": "in_progress"}},
+    {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "rg -n stall",
+                                        "aggregated_output": "runner.py:1\n", "exit_code": 0, "status": "completed"}},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exit_code, timeout_hit, stall_hit, salvaged",
+    [(None, True, False, True), (None, False, True, True), (1, False, False, False)],
+)
+async def test_codex_salvages_a_stopped_run_from_its_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int | None,
+    timeout_hit: bool,
+    stall_hit: bool,
+    salvaged: bool,
+) -> None:
+    """A run Dobby stopped keeps what its --json stream shows; one that merely failed does not."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
     )
-    entries = _salvage_exec_trace(stderr)
-    assert len(entries) == 3
-    assert entries[0]["outcome"] == "succeeded"
-    assert entries[0]["cmd"].startswith("/bin/zsh -lc 'ls -la'")
-    assert entries[1]["outcome"] == "failed"
-    assert entries[2]["outcome"] == "in-flight"
 
+    async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return StreamingFake()
 
-def test_salvage_worker_result_from_trace_builds_partial_result() -> None:
-    stderr = (
-        "response.in_progress\n"
-        "exec\n"
-        "/bin/zsh -lc 'rg foo' in /repo\n"
-        " succeeded in 5ms:\n"
-        "hit\n"
-        "response.in_progress\n"
-        "exec\n"
-        "/bin/zsh -lc 'node script.js' in /repo\n"
-    )
-    result = _salvage_worker_result_from_trace(
-        ToolName.BUILD, stderr, stall_hit=False, timeout_hit=True
-    )
-    assert result is not None
-    assert result.completeness == Completeness.PARTIAL
-    joined = "\n".join(result.important_facts)
-    assert "2 model turn(s)" in joined
-    assert "2 shell command(s)" in joined
-    assert "rg foo" in joined
-    assert any("salvaged" in w.lower() for w in result.warnings)
+    async def stopped(process, payload, stdout_log, stderr_log, *args, **kwargs):  # type: ignore[no-untyped-def]
+        stdout_log.write_text(_PARTIAL_CODEX_STDOUT, encoding="utf-8")
+        stderr_log.write_text("", encoding="utf-8")
+        return exit_code, timeout_hit, stall_hit
 
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner._execute_process_with_streaming_logs", stopped)
 
-def test_salvage_worker_result_skips_when_not_stalled_or_timed_out() -> None:
-    stderr = "exec\n/bin/zsh -lc 'ls' in /repo\n succeeded in 1ms:\n"
-    assert _salvage_worker_result_from_trace(
-        ToolName.BUILD, stderr, stall_hit=False, timeout_hit=False
-    ) is None
+    result = await runner.run(ToolName.RESEARCH, _request(repo_root=str(repo_root), prompt="inspect"))
 
-
-def test_salvage_worker_result_skips_for_review_tool() -> None:
-    stderr = "exec\n/bin/zsh -lc 'ls' in /repo\n succeeded in 1ms:\nresponse.in_progress\n"
-    assert _salvage_worker_result_from_trace(
-        ToolName.REVIEW, stderr, stall_hit=False, timeout_hit=True
-    ) is None
-
-
-def test_salvage_worker_result_returns_none_when_trace_is_empty() -> None:
-    assert _salvage_worker_result_from_trace(
-        ToolName.BUILD, "", stall_hit=True, timeout_hit=False
-    ) is None
+    assert result.status == RunStatus.ERROR
+    if salvaged:
+        assert result.important_facts == [
+            "Partial worker narration: Reading the runner.",
+            "Completed tool call: rg -n stall",
+        ]
+        assert "Result reconstructed from the stream; it was not delivered by the worker." in result.warnings
+    else:
+        assert result.important_facts == []
 
 
 def test_stall_diagnostics_includes_bytes_and_last_line() -> None:
@@ -6838,27 +6438,27 @@ async def test_failed_run_persists_the_real_cause_not_the_cancelled_stub(
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
         codex_binary="/nonexistent/codex",
     )
 
     with pytest.raises(RunnerError, match="Codex executable not found"):
-        await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
-    run_dirs = list((repo_root / ".codex-dobby" / "runs").iterdir())
+    run_dirs = list((repo_root / ".dobby" / "runs").iterdir())
     assert len(run_dirs) == 1
     persisted = json.loads((run_dirs[0] / "result.json").read_text(encoding="utf-8"))
 
     assert persisted["status"] == "error"
     assert "Codex executable not found" in persisted["summary"]
     assert "cancelled or killed" not in persisted["summary"]
-    # The child scratch tree is still cleaned up on the exception path.
-    assert not (run_dirs[0] / "runtime").exists()
+    # The private runtime, scratch tree included, is still cleaned up on the
+    # exception path.
+    assert not (paths_module.private_runtime_base() / run_dirs[0].name).exists()
 
 
 @pytest.mark.asyncio
@@ -6875,19 +6475,18 @@ async def test_failure_artifact_is_not_recorded_as_a_sandbox_violation(
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
         codex_binary="/nonexistent/codex",
     )
 
     with pytest.raises(RunnerError):
-        await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
-    run_dir = next(iter((repo_root / ".codex-dobby" / "runs").iterdir()))
+    run_dir = next(iter((repo_root / ".dobby" / "runs").iterdir()))
     persisted = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
 
     assert persisted["status"] == "error"
@@ -6900,25 +6499,23 @@ async def test_failure_after_a_response_exists_still_persists_the_real_cause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If persisting a result is what failed, the artifact must say so.
+    """If persisting a result is what failed, the caller and the artifact must say so.
 
-    The caller receives the exception rather than the response, so keying the
-    failure artifact on "no response was produced" left result.json claiming
-    the run was cancelled.
+    The caller used to receive the exception, losing the response, and
+    result.json kept the stub claiming the run was cancelled.
     """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -6940,40 +6537,43 @@ async def test_failure_after_a_response_exists_still_persists_the_real_cause(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    real_write_json = runner_module.write_json
+    real_write_json = runner_module.write_run_artifact_json
     calls = {"n": 0}
 
-    def flaky_write_json(path, payload):  # type: ignore[no-untyped-def]
-        # _finalize persists the result first and run_resolved persists it
-        # again. Fail only the second write, so the failure happens with a
+    def flaky_write_json(artifacts, path, payload):  # type: ignore[no-untyped-def]
+        # Fail persisting the finished result, so the failure happens with a
         # response already in hand — the case that previously left the aborted
         # stub in place while the caller received an exception.
         if path.name == "result.json" and payload.get("status") == "success":
             calls["n"] += 1
-            if calls["n"] == 2:
-                raise OSError("disk full")
-        return real_write_json(path, payload)
+            raise OSError("disk full")
+        return real_write_json(artifacts, path, payload)
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("codex_dobby_mcp.runner.write_json", flaky_write_json)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.write_run_artifact_json", flaky_write_json)
 
-    with pytest.raises(OSError, match="disk full"):
-        await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+    response = await runner.run(
+        ToolName.PLAN,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"),
+    )
 
-    assert calls["n"] == 2
-    run_dir = next(iter((repo_root / ".codex-dobby" / "runs").iterdir()))
+    assert calls["n"] == 1
+    # The caller keeps what the worker produced, failed for the write.
+    assert response.status == RunStatus.ERROR
+    assert response.summary == "Could not write result.json: disk full"
+    assert response.important_facts == ["a fact"]
+    run_dir = next(iter((repo_root / ".dobby" / "runs").iterdir()))
     persisted = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
 
     assert persisted["status"] == "error"
-    assert "disk full" in persisted["summary"]
-    assert "cancelled or killed" not in persisted["summary"]
+    assert persisted["summary"] == "Could not write result.json: disk full"
+    assert persisted["important_facts"] == ["a fact"]
 
 
 @pytest.mark.asyncio
@@ -6991,12 +6591,11 @@ async def test_cancelled_run_still_reports_a_private_runtime_cleanup_failure(
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     async def cancel_mid_run(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -7008,15 +6607,15 @@ async def test_cancelled_run_still_reports_a_private_runtime_cleanup_failure(
             f"session data at {path}: resource busy"
         )
 
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", cancel_mid_run)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", cancel_mid_run)
     monkeypatch.setattr(
-        "codex_dobby_mcp.runner._cleanup_private_child_runtime", failing_private_cleanup
+        "dobby_subagent_mcp.runner.cleanup_private_runtime", failing_private_cleanup
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await runner.run(ToolName.PLAN, InvocationRequest(prompt="inspect"))
+        await runner.run(ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="inspect"))
 
-    run_dir = next(iter((repo_root / ".codex-dobby" / "runs").iterdir()))
+    run_dir = next(iter((repo_root / ".dobby" / "runs").iterdir()))
     persisted = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
 
     assert persisted["status"] == "error"
@@ -7026,58 +6625,13 @@ async def test_cancelled_run_still_reports_a_private_runtime_cleanup_failure(
     assert persisted["sandbox_violations"] == []
 
 
-def test_codex_home_warning_ignores_output_of_commands_the_child_ran() -> None:
-    """A validate/build child's captured command output is not Dobby's diagnostics.
-
-    Those tools exist to run commands, and the JSONL stream carries whatever
-    those commands printed. Scanning it for Codex-home permission problems
-    reported a project's own log text as a Dobby fault.
-    """
-    child_command_output = json.dumps(
-        {
-            "type": "item.completed",
-            "item": {
-                "id": "item_1",
-                "type": "command_execution",
-                "command": "/bin/zsh -lc 'pytest -q'",
-                "aggregated_output": (
-                    "codex cannot access session files at /users/x/.codex/sessions "
-                    "(permission denied)"
-                ),
-            },
-        }
-    )
-
-    assert _codex_home_permission_issue([], stdout=child_command_output) is None
-
-    # A genuine Codex diagnostic on stderr is still reported.
-    genuine = _codex_home_permission_issue(
-        [],
-        stderr="codex cannot access session files at /users/x/.codex/sessions (permission denied)",
-    )
-    assert genuine is not None
-    assert "could not access" in genuine
-
-    # And a non-command event on stdout is still scanned.
-    non_command = json.dumps(
-        {
-            "type": "error",
-            "message": (
-                "codex cannot access session files at /users/x/.codex/sessions "
-                "(permission denied)"
-            ),
-        }
-    )
-    assert _codex_home_permission_issue([], stdout=non_command) is not None
-
-
 def test_quarantine_reports_the_real_global_evidence_failure() -> None:
-    """The quarantine substitutes a manifest-less result and recomputes.
+    """A global failure is reported as itself.
 
-    That early-returned with only "omitted the required review_execution
-    manifest", discarding the actual tamper alarm — a nested child session, a
-    root that never proved v2 — and the rollouts proving it are deleted with
-    the private runtime moments later.
+    The quarantine once reported only that the parent "omitted the required
+    review_execution manifest", discarding the actual tamper alarm — a nested
+    child session, a root that never proved v2 — and the rollouts proving it
+    are deleted with the private runtime moments later.
     """
     evidence = ReviewRolloutEvidence(
         collected=True,
@@ -7088,7 +6642,6 @@ def test_quarantine_reports_the_real_global_evidence_failure() -> None:
     )
 
     diagnostics = _review_execution_diagnostics(
-        _quarantined_review_worker_result(),
         [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
         evidence,
     )
@@ -7112,29 +6665,28 @@ async def test_runner_wires_out_of_band_assignments_into_the_private_runtime(
     empty assignment mapping, or writing the per-run agent definitions into the
     repository instead of the auto-deleted private runtime, both left the suite
     green. The second would persist the caller's task prompt, files and context
-    under .codex-dobby/runs/<id>/ inside a directory mounted for the child.
+    under .dobby/runs/<id>/ inside a directory mounted for the child.
     """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
 
     project_root = Path(__file__).resolve().parents[1]
-    assets_root = project_root / "src" / "codex_dobby_mcp" / "assets"
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    assets_root = project_root / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
-        review_agents_root=review_agents_root(assets_root),
+        review_agents_root=review_agent_assets_root(assets_root),
     )
 
     captured: dict = {}
-    real_build = runner_module.build_codex_command
+    real_build = codex_worker_module.build_codex_command
 
     def capturing_build(*args, **kwargs):  # type: ignore[no-untyped-def]
         captured.update(kwargs)
         return real_build(*args, **kwargs)
 
-    class FakeProcess:
+    class FakeProcess(StreamingFake):
         returncode = 0
 
         async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
@@ -7155,25 +6707,18 @@ async def test_runner_wires_out_of_band_assignments_into_the_private_runtime(
                     "warnings": [],
                     "refused": False,
                     "file_diffs": [],
-                    "review_execution": None,
                 }
             ),
             encoding="utf-8",
         )
         return FakeProcess()
 
-    async def fake_v2_available(*_args, **_kwargs) -> None:
-        return None
-
-    monkeypatch.setattr("codex_dobby_mcp.runner.build_codex_command", capturing_build)
-    monkeypatch.setattr("codex_dobby_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(
-        "codex_dobby_mcp.runner._ensure_multi_agent_v2_available", fake_v2_available
-    )
+    monkeypatch.setattr("dobby_subagent_mcp.backends.codex.worker.build_codex_command", capturing_build)
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
 
     await runner.run(
         ToolName.REVIEW,
-        InvocationRequest(
+        InvocationRequest(provider="codex", model="gpt-6.1-sol",
             prompt="review it",
             repo_root=str(repo_root),
             agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
@@ -7191,7 +6736,7 @@ async def test_runner_wires_out_of_band_assignments_into_the_private_runtime(
     assert config_dir is not None
     # Must live in the private runtime, which is deleted with the run — never
     # in the repository, where it would persist the caller's prompt and context.
-    assert ".codex-dobby" not in str(config_dir), config_dir
+    assert ".dobby" not in str(config_dir), config_dir
     assert not str(config_dir).startswith(str(repo_root)), config_dir
     assert config_dir.name == "dobby-agents"
 
@@ -7245,16 +6790,12 @@ def test_a_single_child_reporting_file_diffs_is_an_integrity_failure(
     assert correctness.reported_file_diffs is True
     assert "sneaky.py" in correctness.reported_mutation_paths
 
-    issues = _rollout_validation_issues(
-        correctness, ReviewAgentExecutionStatus.COMPLETED
-    )
+    issues = _rollout_validation_issues(correctness)
     assert any("non-empty file_diffs" in issue for issue in issues.integrity)
 
     # The untouched lens is unaffected: this is per-lens integrity loss.
     assert regression.reported_file_diffs is False
-    assert not _rollout_validation_issues(
-        regression, ReviewAgentExecutionStatus.COMPLETED
-    ).integrity
+    assert not _rollout_validation_issues(regression).integrity
 
 
 # ---------------------------------------------------------------------------
@@ -7268,6 +6809,7 @@ def test_a_single_child_reporting_file_diffs_is_an_integrity_failure(
 
 _HEALTHY_COUNTS = {
     "spawn_attempt_count": 1,
+    # The synthetic tree logs one `item_completed` start per child.
     "started_count": 1,
     "delivered_count": 1,
     "terminal_event_count": 1,
@@ -7465,7 +7007,7 @@ def test_a_child_session_without_a_usable_thread_id_is_not_counted(
 
 
 def _manifest_details(statuses: dict[ReviewAgent, ReviewAgentExecutionStatus]) -> ReviewDetails:
-    from codex_dobby_mcp.models import (
+    from dobby_subagent_mcp.models import (
         ReviewAgentExecution,
         ReviewExecutionManifest,
         ReviewOrchestrationProtocol,

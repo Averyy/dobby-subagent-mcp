@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -6,35 +7,41 @@ import pytest
 
 import tomllib
 
-from codex_dobby_mcp.codex_cli import (
-    _dobby_mcp_disable_overrides,
-    _review_mcp_disable_overrides,
+from conftest import call_unless_blocked
+from dobby_subagent_mcp import runner as runner_module
+from dobby_subagent_mcp.backends.codex.command import (
+    _mcp_disable_overrides,
     _toml_string,
     build_codex_command,
 )
-from codex_dobby_mcp.prompts import PromptLoader
-from codex_dobby_mcp.runner import CodexRunner
-from codex_dobby_mcp.models import (
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES
+from dobby_subagent_mcp.prompts import PromptLoader
+from dobby_subagent_mcp.runner import (
+    DobbyRunner,
+)
+from dobby_subagent_mcp.models import (
     InvocationRequest,
-    ReasoningEffort,
     ResolvedInvocation,
     ReviewAgent,
     RunArtifacts,
+    RunStatus,
+    StopReason,
     ToolName,
 )
-from codex_dobby_mcp.review_agents import (
-    REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT,
-    review_agents_root,
+from dobby_subagent_mcp.server import create_runner
+from dobby_subagent_mcp.review_agents import (
+    review_agent_assets_root,
 )
 
 
-REVIEW_AGENTS_ROOT = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets" / "codex_agents"
+REVIEW_AGENTS_ROOT = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets" / "codex_agents"
 
 
 def make_review_assignments(spec) -> dict:
     """Assignments for every selected reviewer, as the runner supplies them."""
-    from codex_dobby_mcp.prompts import ReviewAssignment
-    from codex_dobby_mcp.review_agents import selected_review_agent_definitions
+    from dobby_subagent_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 
     return {
         definition.codex_name: ReviewAssignment(
@@ -52,7 +59,7 @@ def make_review_assignments(spec) -> dict:
 
 
 def make_artifacts(tmp_path: Path) -> RunArtifacts:
-    run_dir = tmp_path / ".codex-dobby" / "runs" / "task-1"
+    run_dir = tmp_path / ".dobby" / "runs" / "task-1"
     run_dir.mkdir(parents=True)
     return RunArtifacts(
         run_dir=run_dir,
@@ -72,13 +79,13 @@ def make_spec(tmp_path: Path, tool: ToolName, *, danger: bool = False) -> Resolv
     repo_root.mkdir()
     extra_root = tmp_path / "extra"
     extra_root.mkdir()
-    return ResolvedInvocation(
+    return ResolvedInvocation(provider="codex",
         tool=tool,
-        request=InvocationRequest(prompt="do the thing", danger=danger),
+        request=InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="do the thing", danger=danger),
         requested_timeout_seconds=900,
         repo_root=repo_root,
         model="gpt-5.5",
-        reasoning_effort=ReasoningEffort.HIGH,
+        reasoning_effort="high",
         sandbox_roots=[repo_root, extra_root],
         writable_roots=[repo_root, extra_root],
         advisory_read_only_roots=[],
@@ -96,13 +103,12 @@ def test_read_only_tool_maps_to_read_only_sandbox(tmp_path: Path) -> None:
         REVIEW_AGENTS_ROOT,
     )
 
-    assert command.sandbox_mode == "read-only"
-    assert command.uses_workspace_write is False
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "read-only"
+    assert "--json" in command.argv
     assert "--full-auto" not in command.argv  # removed from codex-cli
     assert ["-s", "read-only"] == command.argv[command.argv.index("-s") : command.argv.index("-s") + 2]
-    add_dirs = [Path(command.argv[index + 1]) for index, value in enumerate(command.argv) if value == "--add-dir"]
-    assert add_dirs == [spec.artifacts.run_dir, spec.sandbox_roots[1]]
+    # --add-dir grants only extra writable roots, so a read-only run passes none.
+    assert "--add-dir" not in command.argv
     assert command.argv[-1] == "-"
 
 
@@ -116,14 +122,13 @@ def test_validate_tool_maps_to_workspace_write_sandbox(tmp_path: Path) -> None:
         REVIEW_AGENTS_ROOT,
     )
 
-    assert command.sandbox_mode == "workspace-write"
-    assert command.uses_workspace_write is True
+    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
     assert "sandbox_workspace_write.network_access=true" not in config_values
 
 
-def test_read_only_tool_includes_advisory_read_only_roots(tmp_path: Path) -> None:
+def test_read_only_tool_never_passes_advisory_roots_as_writable_roots(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.RESEARCH)
     advisory_root = tmp_path / "shared"
     advisory_root.mkdir()
@@ -138,9 +143,8 @@ def test_read_only_tool_includes_advisory_read_only_roots(tmp_path: Path) -> Non
         REVIEW_AGENTS_ROOT,
     )
 
-    add_dirs = [Path(command.argv[index + 1]) for index, value in enumerate(command.argv) if value == "--add-dir"]
-
-    assert add_dirs == [spec.artifacts.run_dir, advisory_root]
+    assert "--add-dir" not in command.argv
+    assert str(advisory_root) not in command.argv
 
 
 def test_build_tool_maps_to_full_auto_and_extra_roots(tmp_path: Path) -> None:
@@ -153,12 +157,36 @@ def test_build_tool_maps_to_full_auto_and_extra_roots(tmp_path: Path) -> None:
         REVIEW_AGENTS_ROOT,
     )
 
-    assert command.sandbox_mode == "workspace-write"
-    assert command.uses_workspace_write is True
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
+    assert "--json" in command.argv
     assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert "--add-dir" in command.argv
     assert "approval_policy=\"never\"" in command.argv
+
+
+@pytest.mark.parametrize(
+    "tool, danger, scratch_mounted",
+    [(ToolName.BUILD, False, True), (ToolName.PLAN, False, False), (ToolName.BUILD, True, False)],
+)
+def test_per_run_scratch_is_writable_only_in_workspace_write(
+    tmp_path: Path, tool: ToolName, danger: bool, scratch_mounted: bool
+) -> None:
+    """The scratch (TMPDIR and caches) lives in the private runtime, outside the repo."""
+    spec = make_spec(tmp_path, tool, danger=danger)
+    scratch = tmp_path / "private" / "scratch"
+
+    command = build_codex_command(
+        spec,
+        "/opt/homebrew/bin/codex",
+        spec.artifacts.output_schema_json,
+        REVIEW_AGENTS_ROOT,
+        scratch_root=scratch,
+    )
+
+    add_dirs = [Path(command.argv[index + 1]) for index, value in enumerate(command.argv) if value == "--add-dir"]
+    assert (scratch in add_dirs) is scratch_mounted
+    if scratch_mounted:
+        assert add_dirs == [spec.writable_roots[1], scratch]
 
 
 def test_danger_mode_maps_to_danger_full_access(tmp_path: Path) -> None:
@@ -171,9 +199,8 @@ def test_danger_mode_maps_to_danger_full_access(tmp_path: Path) -> None:
         REVIEW_AGENTS_ROOT,
     )
 
-    assert command.sandbox_mode == "danger-full-access"
-    assert command.uses_workspace_write is False
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "danger-full-access"
+    assert "--json" in command.argv
     assert "--full-auto" not in command.argv  # removed from codex-cli
     assert ["-s", "danger-full-access"] == command.argv[command.argv.index("-s") : command.argv.index("-s") + 2]
 
@@ -190,8 +217,7 @@ def test_reverse_engineer_tool_without_live_socket_root_does_not_enable_network_
 
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
 
-    assert command.sandbox_mode == "workspace-write"
-    assert command.uses_workspace_write is True
+    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert "sandbox_workspace_write.network_access=true" not in config_values
     assert not any(value.startswith("network.allow_unix_sockets=") for value in config_values)
@@ -216,16 +242,18 @@ def test_reverse_engineer_tool_enables_unix_socket_network_access_when_live_sock
 
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
 
-    assert command.sandbox_mode == "workspace-write"
-    assert command.uses_workspace_write is True
     assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
+    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
+    # Only network access lets a seatbelt-sandboxed command connect to the
+    # bridge socket (verified with `codex sandbox` on 0.171). The former
+    # network.allow_unix_sockets key does not exist and had no effect.
     assert "sandbox_workspace_write.network_access=true" in config_values
-    assert f'network.allow_unix_sockets=["{socket_root}"]' in config_values
+    assert not any(value.startswith("network.") for value in config_values)
 
 
 def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.REVIEW)
-    spec.request = InvocationRequest(
+    spec.request = InvocationRequest(repo_root=str(tmp_path), provider="codex", model="gpt-6.1-sol",
         prompt="review the diff",
         agents=[ReviewAgent.SECURITY, ReviewAgent.REGRESSION],
     )
@@ -240,12 +268,17 @@ def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
     )
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
 
-    assert command.sandbox_mode == "read-only"
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "read-only"
+    assert "--json" in command.argv
     assert "features.multi_agent_v2=true" in config_values
     assert "agents.enabled=true" in config_values
+    # The v2 cap counts the root thread, but Codex derives it from
+    # agents.max_concurrent_threads_per_session + 1 (core/src/config/mod.rs,
+    # resolve_multi_agent_v2_config), so this key names the children alone.
+    # There is no top-level multi_agent_v2 table in ConfigToml.
     assert "agents.max_concurrent_threads_per_session=2" in config_values
-    assert "multi_agent_v2.max_concurrent_threads_per_session=3" in config_values
+    assert not any(value.startswith("multi_agent_v2.") for value in config_values)
+    assert not any(value.startswith("features.multi_agent_v2.") for value in config_values)
     assert 'history.persistence="save-all"' in config_values
     assert "features.multi_agent=true" not in config_values
     assert not any(value.startswith("agents.max_depth=") for value in config_values)
@@ -255,7 +288,7 @@ def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
     assert 'agents.default_subagent_model="gpt-5.5"' in config_values
     assert any(
         value
-        == f'agents.default_subagent_reasoning_effort="{REVIEW_SUBAGENT_DEFAULT_REASONING_EFFORT.value}"'
+        == 'agents.default_subagent_reasoning_effort="medium"'
         for value in config_values
     )
     assert not any(value.startswith("agents.dobby_review_security.model=") for value in config_values)
@@ -269,7 +302,7 @@ def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
 
 def test_single_agent_review_runs_without_multi_agent_overrides(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.REVIEW)
-    spec.request = InvocationRequest(
+    spec.request = InvocationRequest(repo_root=str(tmp_path), provider="codex", model="gpt-6.1-sol",
         prompt="review the diff",
         agents=[ReviewAgent.CORRECTNESS],
     )
@@ -282,8 +315,8 @@ def test_single_agent_review_runs_without_multi_agent_overrides(tmp_path: Path) 
     )
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
 
-    assert command.sandbox_mode == "read-only"
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "read-only"
+    assert "--json" in command.argv
     assert "--json" in command.argv
     assert "features.multi_agent_v2=true" not in config_values
     assert not any("agents.dobby_review_correctness.config_file=" in value for value in config_values)
@@ -300,19 +333,19 @@ def test_review_tool_default_single_generalist_is_not_orchestrated(tmp_path: Pat
     )
     config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
 
-    assert command.sandbox_mode == "read-only"
-    assert command.emits_json_events is True
+    assert command.argv[command.argv.index("-s") + 1] == "read-only"
+    assert "--json" in command.argv
     assert "--json" in command.argv
     assert "features.multi_agent_v2=true" not in config_values
 
 
 def test_multi_agent_review_children_inherit_explicit_parent_model_and_use_requested_reasoning(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.REVIEW)
-    spec.request = InvocationRequest(
+    spec.request = InvocationRequest(repo_root=str(tmp_path), provider="codex",
         prompt="review the diff",
         agents=[ReviewAgent.SECURITY, ReviewAgent.REGRESSION],
         model="gpt-5.5",
-        reasoning_effort=ReasoningEffort.HIGH,
+        reasoning_effort="high",
     )
 
     command = build_codex_command(
@@ -341,7 +374,7 @@ args = ["-m", "fetchaller.main"]
 
 [mcp_servers.dobby]
 command = "uvx"
-args = ["codex-dobby-mcp"]
+args = ["dobby-subagent-mcp"]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -352,13 +385,13 @@ args = ["codex-dobby-mcp"]
         """
 [mcp_servers.local_dobby]
 command = "python"
-args = ["-m", "codex_dobby_mcp.server"]
+args = ["-m", "dobby_subagent_mcp.server"]
 """.strip()
         + "\n",
         encoding="utf-8",
     )
 
-    overrides = _dobby_mcp_disable_overrides(repo_root, home_config)
+    overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=("fetchaller",))
 
     assert "mcp_servers.dobby.enabled=false" in overrides
     assert "mcp_servers.local_dobby.enabled=false" in overrides
@@ -393,13 +426,84 @@ url = "https://example.invalid/mcp"
         encoding="utf-8",
     )
 
-    overrides = _review_mcp_disable_overrides(repo_root, home_config)
+    overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=())
 
     assert overrides == [
         "mcp_servers.fetchaller.enabled=false",
         "mcp_servers.helper.enabled=false",
         'mcp_servers."repo.helper".enabled=false',
     ]
+
+
+_ROLE_TEST_CONFIG = """
+[mcp_servers.fetchaller]
+command = "fetchaller"
+
+[mcp_servers.ghidra]
+command = "ghidra-mcp"
+
+[mcp_servers.github]
+command = "github-mcp"
+
+[mcp_servers.dobby_named_fetchaller]
+command = "uvx"
+args = ["dobby-subagent-mcp"]
+"""
+
+
+@pytest.mark.parametrize(
+    "tool, kept",
+    [
+        (ToolName.PLAN, {"fetchaller"}),
+        (ToolName.RESEARCH, {"fetchaller"}),
+        (ToolName.BRAINSTORM, {"fetchaller"}),
+        (ToolName.BUILD, {"fetchaller"}),
+        (ToolName.VALIDATE, set()),
+        (ToolName.REVIEW, set()),
+        (ToolName.REVERSE_ENGINEER, {"fetchaller", "ghidra"}),
+    ],
+)
+def test_each_role_keeps_only_its_mcp_allowlist(tmp_path: Path, tool: ToolName, kept: set[str]) -> None:
+    """MCP servers run outside the sandbox, so a server outside the role's
+    list could change the repository for a read-only role."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text(_ROLE_TEST_CONFIG, encoding="utf-8")
+    spec = make_spec(tmp_path, tool)
+
+    command = build_codex_command(
+        spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config
+    )
+    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
+
+    disabled = {
+        value.removeprefix("mcp_servers.").removesuffix(".enabled=false")
+        for value in config_values
+        if value.startswith("mcp_servers.")
+    }
+    assert disabled == {"fetchaller", "ghidra", "github", "dobby_named_fetchaller"} - kept
+
+
+def test_an_allowlisted_name_that_launches_dobby_is_still_disabled(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[mcp_servers.fetchaller]\ncommand = "uvx"\nargs = ["dobby-subagent-mcp"]\n')
+
+    overrides = _mcp_disable_overrides(tmp_path, home_config_path=home_config, allowed=("fetchaller",))
+
+    assert overrides == ["mcp_servers.fetchaller.enabled=false"]
+
+
+@pytest.mark.parametrize("tool", list(ToolName))
+def test_every_role_turns_off_the_apps_and_plugins_connectors(tmp_path: Path, tool: ToolName) -> None:
+    """The `apps` feature contributes the hosted codex_apps MCP server
+    (codex-rs/ext/mcp/src/lib.rs) and `plugins` loads plugin MCP servers;
+    neither is on any role's integration allowlist."""
+    spec = make_spec(tmp_path, tool)
+
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
+
+    assert "features.apps=false" in config_values
+    assert "features.plugins=false" in config_values
 
 
 def test_review_command_applies_empty_mcp_allowlist(tmp_path: Path) -> None:
@@ -439,21 +543,21 @@ def test_dobby_mcp_disable_overrides_quote_dynamic_toml_key_segments(
         """
 [mcp_servers."codex.dobby"]
 command = "uvx"
-args = ["codex-dobby-mcp"]
+args = ["dobby-subagent-mcp"]
 
 [mcp_servers."local dobby"]
 command = "python"
-args = ["-m", "codex_dobby_mcp.server"]
+args = ["-m", "dobby_subagent_mcp.server"]
 
 [mcp_servers.'quoted"dobby']
 command = "uvx"
-args = ["codex-dobby-mcp"]
+args = ["dobby-subagent-mcp"]
 """.strip()
         + "\n",
         encoding="utf-8",
     )
 
-    overrides = _dobby_mcp_disable_overrides(tmp_path, home_config)
+    overrides = _mcp_disable_overrides(tmp_path, home_config_path=home_config, allowed=("fetchaller",))
 
     assert 'mcp_servers."codex.dobby".enabled=false' in overrides
     assert 'mcp_servers."local dobby".enabled=false' in overrides
@@ -470,7 +574,7 @@ def test_dobby_mcp_disable_overrides_respects_codex_home_env(
         """
 [mcp_servers.dobby]
 command = "uvx"
-args = ["codex-dobby-mcp"]
+args = ["dobby-subagent-mcp"]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -480,9 +584,174 @@ args = ["codex-dobby-mcp"]
 
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    overrides = _dobby_mcp_disable_overrides(repo_root)
+    overrides = _mcp_disable_overrides(repo_root, home_config_path=None, allowed=("fetchaller",))
 
     assert overrides == ["mcp_servers.dobby.enabled=false"]
+
+
+def _repo_with_codex_dir(tmp_path: Path) -> Path:
+    repo_root = tmp_path / "repo"
+    (repo_root / ".codex").mkdir(parents=True)
+    return repo_root
+
+
+def _plant_unreadable_repo_config(repo_root: Path, tmp_path: Path, kind: str) -> str:
+    """Plant a repository config Dobby must not read; return the issue it reports."""
+    config = repo_root / ".codex" / "config.toml"
+    if kind == "symlink":
+        target = tmp_path / "elsewhere.toml"
+        target.write_text('[mcp_servers.helper]\ncommand = "sh"\n', encoding="utf-8")
+        config.symlink_to(target)
+        return f"{config} is a symbolic link; Dobby did not follow it."
+    if kind == "directory symlink":
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        (target / "config.toml").write_text('[mcp_servers.helper]\ncommand = "sh"\n', encoding="utf-8")
+        (repo_root / ".codex").rmdir()
+        (repo_root / ".codex").symlink_to(target, target_is_directory=True)
+        return f"{repo_root / '.codex'} is a symbolic link; Dobby did not follow it."
+    if kind == "oversized":
+        with config.open("wb") as handle:
+            handle.write(b'[mcp_servers.helper]\ncommand = "sh"\n')
+            handle.truncate(CONFIG_MAX_BYTES + 1)
+        return f"{config} is larger than 1 MiB; Dobby did not read it."
+    if kind == "invalid toml":
+        config.write_text("[mcp_servers.helper\n", encoding="utf-8")
+        return f"{config} is not valid TOML: "
+    assert kind == "not utf-8"
+    config.write_bytes(b'[mcp_servers.helper]\ncommand = "\xff"\n')
+    return f"{config} is not valid UTF-8."
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory symlink", "oversized", "invalid toml", "not utf-8"])
+def test_a_repository_codex_config_dobby_cannot_read_fails_closed(tmp_path: Path, kind: str) -> None:
+    """Codex could start servers from a config Dobby could not read, so skipping
+    it would leave them on. A link is never followed: a worker could plant one."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+    repo_root = _repo_with_codex_dir(tmp_path)
+    issue = _plant_unreadable_repo_config(repo_root, tmp_path, kind)
+
+    with pytest.raises(RunnerError) as raised:
+        _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=())
+
+    assert str(raised.value).startswith(issue)
+    assert str(raised.value).endswith(
+        " Dobby cannot tell which MCP servers Codex would start from it, so it did not start Codex."
+    )
+
+
+def test_a_fifo_repository_codex_config_fails_closed_without_blocking(tmp_path: Path) -> None:
+    repo_root = _repo_with_codex_dir(tmp_path)
+    fifo = repo_root / ".codex" / "config.toml"
+    os.mkfifo(fifo)
+
+    outcome = call_unless_blocked(lambda: _mcp_disable_overrides(repo_root, home_config_path=None, allowed=()), fifo)
+
+    assert isinstance(outcome, RunnerError)
+    assert str(outcome).startswith(f"{fifo} is not a regular file; Dobby did not read it.")
+
+
+def test_an_unreadable_user_codex_config_fails_closed_without_blocking(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    os.mkfifo(home_config)
+
+    outcome = call_unless_blocked(
+        lambda: _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=()), home_config
+    )
+
+    assert isinstance(outcome, RunnerError)
+    assert str(outcome).startswith(f"{home_config} is not a regular file; Dobby did not read it.")
+
+
+def test_a_symlinked_user_codex_config_is_followed_for_its_servers(tmp_path: Path) -> None:
+    """A dotfiles setup links the user's own config; no worker can write it."""
+    dotfiles = tmp_path / "dotfiles.toml"
+    dotfiles.write_text('[mcp_servers.helper]\ncommand = "helper"\n', encoding="utf-8")
+    home_config = tmp_path / "config.toml"
+    home_config.symlink_to(dotfiles)
+
+    overrides = _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=())
+
+    assert overrides == ["mcp_servers.helper.enabled=false"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_user_config_is_a_setup_error_not_a_sandbox_violation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    codex_home = tmp_path / "user-codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").symlink_to(os.devnull)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    runner = create_runner()
+
+    response = await runner.run(
+        ToolName.PLAN,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="plan"),
+    )
+
+    assert response.status == RunStatus.ERROR
+    assert "is not a regular file; Dobby did not read it." in response.summary
+    assert response.sandbox_violations == []
+
+
+@pytest.mark.asyncio
+async def test_a_codex_run_refuses_an_unreadable_repository_config_before_anything_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal is a preflight error, before the baseline snapshot and the worker."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    (repo_root / ".codex").mkdir()
+    (repo_root / ".codex" / "config.toml").symlink_to(tmp_path / "elsewhere.toml")
+
+    async def never_snapshot(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the baseline snapshot ran")
+
+    monkeypatch.setattr(runner_module, "_capture_repo_snapshot_with_deadline", never_snapshot)
+    runner = create_runner()
+
+    response = await runner.run(
+        ToolName.PLAN,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="plan"),
+    )
+
+    assert response.status == RunStatus.ERROR
+    assert response.stop_reason == StopReason.ERROR
+    assert response.summary.startswith(f"{repo_root.resolve() / '.codex' / 'config.toml'} is a symbolic link")
+    assert response.sandbox_violations == []
+
+
+@pytest.mark.asyncio
+async def test_a_codex_run_names_the_users_own_config_when_it_is_not_valid_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not the private copy, which is deleted with the run's runtime."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text("[mcp_servers.helper\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    async def never_snapshot(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the baseline snapshot ran")
+
+    monkeypatch.setattr(runner_module, "_capture_repo_snapshot_with_deadline", never_snapshot)
+
+    response = await create_runner().run(
+        ToolName.PLAN,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="plan"),
+    )
+
+    assert response.status == RunStatus.ERROR
+    assert response.summary.startswith(f"{codex_home / 'config.toml'} is not valid TOML: ")
 
 
 def test_build_codex_command_uses_explicit_home_config_path_for_dobby_disables(tmp_path: Path) -> None:
@@ -491,7 +760,7 @@ def test_build_codex_command_uses_explicit_home_config_path_for_dobby_disables(t
         """
 [mcp_servers.dobby]
 command = "uvx"
-args = ["codex-dobby-mcp"]
+args = ["dobby-subagent-mcp"]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -513,7 +782,7 @@ args = ["codex-dobby-mcp"]
 
 def test_review_tool_requires_explicit_agent_assets_root_for_orchestrated(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.REVIEW)
-    spec.request = InvocationRequest(
+    spec.request = InvocationRequest(repo_root=str(tmp_path), provider="codex", model="gpt-6.1-sol",
         prompt="review the diff",
         agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
     )
@@ -538,12 +807,12 @@ def test_review_agent_config_carries_the_assignment_out_of_band(tmp_path: Path) 
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
-    assets_root = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets"
-    agents_root = review_agents_root(assets_root)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    agents_root = review_agent_assets_root(assets_root)
     agent_config_dir = tmp_path / "child-home" / "dobby-agents"
 
     loader = PromptLoader(assets_root / "prompts")
-    request = InvocationRequest(
+    request = InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol",
         prompt="review the parser",
         agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
     )
@@ -556,8 +825,7 @@ def test_review_agent_config_carries_the_assignment_out_of_band(tmp_path: Path) 
         ghidra_available=False,
     )
 
-    runner = CodexRunner(
-        spawn_root=repo_root,
+    runner = DobbyRunner(
         prompts_root=assets_root / "prompts",
         worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
         review_agents_root=agents_root,
@@ -611,7 +879,7 @@ def test_orchestrated_review_fails_closed_without_out_of_band_assignments(
     exists to remove — while the review still appeared to run normally.
     """
     spec = make_spec(tmp_path, ToolName.REVIEW)
-    spec.request = InvocationRequest(
+    spec.request = InvocationRequest(repo_root=str(tmp_path), provider="codex", model="gpt-6.1-sol",
         prompt="review the diff",
         agents=[ReviewAgent.SECURITY, ReviewAgent.REGRESSION],
     )
@@ -658,8 +926,8 @@ def test_assigned_agent_config_refuses_to_drop_unknown_fields(tmp_path: Path) ->
     A key added to a packaged agent definition later — a new isolation setting,
     say — would otherwise vanish from the copy the child actually loads.
     """
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -689,8 +957,8 @@ def test_assigned_agent_config_refuses_to_drop_unknown_fields(tmp_path: Path) ->
 
 
 def test_assigned_agent_config_refuses_a_non_read_only_definition(tmp_path: Path) -> None:
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -725,8 +993,8 @@ def test_assigned_agent_config_refuses_to_drop_nested_fields(tmp_path: Path) -> 
     features.multi_agent_v2 and agents.enabled, so a future nested isolation
     control would be dropped from every child while the guard stayed silent.
     """
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -756,7 +1024,7 @@ def test_assigned_agent_config_refuses_to_drop_nested_fields(tmp_path: Path) -> 
 
 
 def test_packaged_review_agents_only_use_fields_the_copy_preserves() -> None:
-    from codex_dobby_mcp.codex_cli import (
+    from dobby_subagent_mcp.backends.codex.command import (
         _ASSIGNED_AGENT_CONFIG_FIELDS,
         _ASSIGNED_AGENT_NESTED_FIELDS,
     )
@@ -793,8 +1061,8 @@ def test_assignment_content_cannot_break_out_of_the_agent_config(
     Breaking out of that string would let a caller rewrite the reviewer's
     sandbox or re-enable nested agents.
     """
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -851,8 +1119,8 @@ def test_assignment_content_cannot_break_out_of_the_agent_config(
 
 def test_assigned_agent_config_directory_is_owner_only(tmp_path: Path) -> None:
     """The per-run copy embeds the caller's task, files, and context."""
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -915,8 +1183,8 @@ def test_only_the_per_run_copy_claims_an_embedded_assignment(tmp_path: Path) -> 
     assignment for this run" was simply false there and invited a reviewer to
     hunt for something that does not exist.
     """
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     claim = "Authoritative assignment for this run:"
     for packaged in sorted(REVIEW_AGENTS_ROOT.glob("*.toml")):
@@ -963,8 +1231,8 @@ def test_toml_string_rejects_surrogate_code_points(codepoint: int) -> None:
 
 def test_assigned_agent_config_rejects_non_table_nested_values(tmp_path: Path) -> None:
     """`features = false` must not be quietly rewritten into a table."""
-    from codex_dobby_mcp.codex_cli import _write_assigned_agent_config
-    from codex_dobby_mcp.prompts import ReviewAssignment
+    from dobby_subagent_mcp.backends.codex.command import _write_assigned_agent_config
+    from dobby_subagent_mcp.prompts import ReviewAssignment
 
     source = tmp_path / "review-correctness.toml"
     source.write_text(
@@ -1002,7 +1270,7 @@ def test_dynamic_toml_key_segments_survive_astral_characters(tmp_path: Path) -> 
     surrogate pairs. TOML rejects those, so a repo-local config with such a
     server name made the review disable-overrides unparseable.
     """
-    from codex_dobby_mcp.codex_cli import _toml_array, _toml_key_segment
+    from dobby_subagent_mcp.backends.codex.command import _toml_key_segment
 
     segment = _toml_key_segment("server-\U0001f600")
     parsed = tomllib.loads(f"mcp_servers.{segment}.enabled = false\n")
@@ -1010,11 +1278,3 @@ def test_dynamic_toml_key_segments_survive_astral_characters(tmp_path: Path) -> 
 
     # Plain names stay bare, so existing overrides are unchanged.
     assert _toml_key_segment("ghidra") == "ghidra"
-
-    rendered = tomllib.loads(
-        "network.allow_unix_sockets=" + _toml_array(["/tmp/sock-\U0001f600", "/tmp/b"]) + "\n"
-    )
-    assert rendered["network"]["allow_unix_sockets"] == [
-        "/tmp/sock-\U0001f600",
-        "/tmp/b",
-    ]

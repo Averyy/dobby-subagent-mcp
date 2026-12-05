@@ -30,7 +30,7 @@ def _build_artifacts(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_package_tree_contains_no_ds_store_files() -> None:
-    package_root = REPO_ROOT / "src" / "codex_dobby_mcp"
+    package_root = REPO_ROOT / "src" / "dobby_subagent_mcp"
     assert list(package_root.rglob(".DS_Store")) == []
 
 
@@ -38,13 +38,13 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
     wheel, sdist = _build_artifacts(tmp_path)
 
     wheel_expected_paths = {
-        "codex_dobby_mcp/_version.py",
-        "codex_dobby_mcp/background_runs.py",
-        "codex_dobby_mcp/snapshot_worker.py",
-        "codex_dobby_mcp/assets/prompts/review-single.md",
-        "codex_dobby_mcp/assets/prompts/validate.md",
-        "codex_dobby_mcp/assets/codex_agents/review-security.toml",
-        "codex_dobby_mcp/assets/schemas/worker-output.schema.json",
+        "dobby_subagent_mcp/_version.py",
+        "dobby_subagent_mcp/background_runs.py",
+        "dobby_subagent_mcp/snapshot_worker.py",
+        "dobby_subagent_mcp/assets/prompts/review-single.md",
+        "dobby_subagent_mcp/assets/prompts/validate.md",
+        "dobby_subagent_mcp/assets/codex_agents/review-security.toml",
+        "dobby_subagent_mcp/assets/schemas/worker-output.schema.json",
     }
     sdist_prefix = f"{DIST_BASENAME}-{VERSION}"
     sdist_expected_paths = {
@@ -53,13 +53,17 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         f"{sdist_prefix}/README.md",
         f"{sdist_prefix}/pyproject.toml",
         f"{sdist_prefix}/scripts/check_release_tag.py",
-        f"{sdist_prefix}/src/codex_dobby_mcp/background_runs.py",
-        f"{sdist_prefix}/src/codex_dobby_mcp/snapshot_worker.py",
-        f"{sdist_prefix}/src/codex_dobby_mcp/assets/prompts/review-single.md",
-        f"{sdist_prefix}/src/codex_dobby_mcp/assets/prompts/validate.md",
-        f"{sdist_prefix}/src/codex_dobby_mcp/assets/codex_agents/review-security.toml",
-        f"{sdist_prefix}/tests/fixtures/codex-0.147-v2-review/PROVENANCE.md",
-        f"{sdist_prefix}/tests/fixtures/codex-0.147-v2-review/sessions/2026/08/14/root.jsonl",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/background_runs.py",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/snapshot_worker.py",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/assets/prompts/review-single.md",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/assets/prompts/validate.md",
+        f"{sdist_prefix}/src/dobby_subagent_mcp/assets/codex_agents/review-security.toml",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-exec-jsonl/PROVENANCE.md",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-exec-jsonl/events.jsonl",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/README.md",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/expected_spawn_messages.json",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/sessions/2026/12/04/"
+        "rollout-2026-12-04T01-26-02-01a23fbb-30f2-7521-92ee-7886ceb2d80f.jsonl",
         f"{sdist_prefix}/tests/test_codex_v2_compatibility.py",
     }
 
@@ -70,14 +74,14 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         metadata = archive.read(f"{DIST_BASENAME}-{VERSION}.dist-info/METADATA").decode("utf-8")
         entry_points = archive.read(f"{DIST_BASENAME}-{VERSION}.dist-info/entry_points.txt").decode("utf-8")
 
-    assert "Project-URL: Homepage, https://github.com/Averyy/codex-dobby-mcp" in metadata
-    assert "Project-URL: Repository, https://github.com/Averyy/codex-dobby-mcp" in metadata
-    assert "Project-URL: Issues, https://github.com/Averyy/codex-dobby-mcp/issues" in metadata
+    assert "Project-URL: Homepage, https://github.com/Averyy/dobby-subagent-mcp" in metadata
+    assert "Project-URL: Repository, https://github.com/Averyy/dobby-subagent-mcp" in metadata
+    assert "Project-URL: Issues, https://github.com/Averyy/dobby-subagent-mcp/issues" in metadata
     assert "Classifier: Development Status :: 3 - Alpha" in metadata
     assert "Classifier: Environment :: Console" in metadata
     assert f"Version: {VERSION}" in metadata
-    assert "# Codex Dobby MCP" in metadata
-    assert "codex-dobby-mcp = codex_dobby_mcp.server:main" in entry_points
+    assert "# Dobby Subagent MCP" in metadata
+    assert "dobby-subagent-mcp = dobby_subagent_mcp.server:main" in entry_points
 
     with tarfile.open(sdist, "r:gz") as archive:
         sdist_paths = set(archive.getnames())

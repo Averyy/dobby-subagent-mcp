@@ -6,41 +6,42 @@ grouped by the guarantee they protect, and each docstring names the mutation it
 kills so the intent survives future refactoring.
 """
 
+import json
 from pathlib import Path
 import subprocess
 
 import pytest
 
-from codex_dobby_mcp import runner as runner_module
-from codex_dobby_mcp.codex_cli import build_codex_command
-from codex_dobby_mcp.models import (
+from dobby_subagent_mcp import runner as runner_module
+from dobby_subagent_mcp.backends.codex.command import build_codex_command
+from dobby_subagent_mcp.models import (
     Completeness,
     InvocationRequest,
     ReviewAgent,
     ToolName,
     WorkerResult,
 )
-from codex_dobby_mcp.paths import (
-    PathResolutionError,
-    _validate_private_directory_metadata,
-    is_git_worktree,
+from dobby_subagent_mcp.paths import (
+    git_worktree_top_level,
 )
-from codex_dobby_mcp.prompts import PromptLoader
-from codex_dobby_mcp.review_agents import review_agent_assets_root
-from codex_dobby_mcp.runner import (
-    CodexRunner,
+from dobby_subagent_mcp.prompts import PromptLoader
+from dobby_subagent_mcp.review_agents import review_agent_assets_root
+from dobby_subagent_mcp.backends.codex.rollouts import (
     _assignment_digest_from_message,
     _canonical_spawn_contract,
     _looks_like_opaque_encrypted_message,
-    _strict_worker_result,
 )
+from dobby_subagent_mcp.result_contract import _strict_worker_result
+from dobby_subagent_mcp.runner import (
+    DobbyRunner,
+)
+from test_runner_schema import _fernet_shaped_token
 
-ASSETS = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets"
+ASSETS = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
 
 
-def _runner(spawn_root: Path) -> CodexRunner:
-    return CodexRunner(
-        spawn_root=spawn_root,
+def _runner(spawn_root: Path) -> DobbyRunner:
+    return DobbyRunner(
         prompts_root=ASSETS / "prompts",
         worker_schema_path=ASSETS / "schemas" / "worker-output.schema.json",
         review_agents_root=review_agent_assets_root(ASSETS),
@@ -67,7 +68,6 @@ def _worker_payload(**overrides) -> str:
         "warnings": [],
         "refused": False,
         "file_diffs": [],
-        "review_execution": None,
     }
     base.update(overrides)
     return json.dumps(base)
@@ -102,67 +102,124 @@ def test_conforming_worker_payload_still_parses() -> None:
     assert result.completeness is Completeness.FULL
 
 
-# ------------------------------------------------------- private dir symlinks
-def test_private_directory_metadata_does_not_follow_symlinks(tmp_path: Path) -> None:
-    """Kills `path.stat(follow_symlinks=False)` -> `follow_symlinks=True`.
-
-    The private runtime holds copied credentials. Validating through a symlink
-    would report the *target's* mode and owner, so an attacker-controlled link
-    pointing at a legitimately 0700 directory would pass the check while the
-    link itself was never vetted.
-    """
-    real = tmp_path / "real"
-    real.mkdir(mode=0o700)
-    link = tmp_path / "link"
-    link.symlink_to(real, target_is_directory=True)
-
-    # Following the link would see the compliant target and accept it.
-    _validate_private_directory_metadata(real, "private root")
-
-    with pytest.raises(PathResolutionError):
-        _validate_private_directory_metadata(link, "private root")
-
-
-# ------------------------------------------------- review disables MCP servers
-@pytest.mark.parametrize("tool", [ToolName.REVIEW])
-def test_review_disables_inherited_mcp_servers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName
+# --------------------------------------------- each role's MCP allowlist
+@pytest.mark.parametrize(
+    "tool, fetchaller, ghidra",
+    [
+        (ToolName.PLAN, True, False),
+        (ToolName.RESEARCH, True, False),
+        (ToolName.BRAINSTORM, True, False),
+        (ToolName.BUILD, True, False),
+        (ToolName.VALIDATE, False, False),
+        (ToolName.REVIEW, False, False),
+        (ToolName.REVERSE_ENGINEER, True, True),
+    ],
+)
+def test_codex_integrations_follow_the_role_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName, fetchaller: bool, ghidra: bool
 ) -> None:
-    """Kills `tool != ToolName.REVIEW and ...` -> `or` / `==` on both servers.
+    """The prompt's integration flags must match the servers the command keeps.
 
-    README and AGENTS.md state review runs disable every inherited MCP server;
-    the comment in `_resolve` notes this is also what makes recursive-Dobby
-    prevention independent of server names and wrapper commands. Nothing
-    asserted it, so review could have silently regained fetchaller and Ghidra.
+    Every server is configured and enabled here, so a flag that reads True
+    for a role whose allowlist omits the server would tell the worker to call
+    a server Codex was told to turn off.
     """
     monkeypatch.setattr(runner_module, "mcp_server_is_enabled", lambda *a, **k: True)
     repo = _git_repo(tmp_path)
     runner = _runner(repo)
 
-    review = runner._resolve(tool, InvocationRequest(prompt="look", agents=[]))
-    assert review.fetchaller_available is False
-    assert review.ghidra_available is False
+    spec = runner._resolve(tool, InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-6.1-sol", prompt="look"))
 
-    # The same configuration must still enable them for a non-review tool,
-    # otherwise this test would pass simply because nothing is ever enabled.
-    plan = runner._resolve(ToolName.PLAN, InvocationRequest(prompt="look"))
-    assert plan.fetchaller_available is True
-    assert plan.ghidra_available is True
+    assert spec.fetchaller_available is fetchaller
+    assert spec.ghidra_available is ghidra
+
+
+def test_a_disabled_codex_server_is_not_available_even_when_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_module, "mcp_server_is_enabled", lambda *a, **k: False)
+    repo = _git_repo(tmp_path)
+
+    spec = _runner(repo)._resolve(
+        ToolName.REVERSE_ENGINEER,
+        InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-6.1-sol", prompt="look"),
+    )
+
+    assert spec.fetchaller_available is False
+    assert spec.ghidra_available is False
 
 
 # ------------------------------------------------------ spawn-message parsing
 @pytest.mark.parametrize(
-    "length, expected",
-    [(127, False), (128, True), (129, True)],
+    "ciphertext_length, expected",
+    [(0, False), (15, False), (16, True), (17, False), (31, False), (32, True), (2944, True)],
 )
-def test_opaque_ciphertext_length_boundary(length: int, expected: bool) -> None:
-    """Kills `len(message) >= 128` -> `> 128`."""
-    assert _looks_like_opaque_encrypted_message("A" * length) is expected
+def test_opaque_ciphertext_needs_whole_aes_blocks(ciphertext_length: int, expected: bool) -> None:
+    """Kills `ciphertext_length > 0` -> `>= 0` and `% 16 == 0` -> `!= 0`.
+
+    A Fernet token decodes to 57 bytes of framing (version, timestamp, IV,
+    HMAC) around at least one 16-byte AES-CBC block. A token with framing but
+    no ciphertext is not one.
+    """
+    token = _fernet_shaped_token(ciphertext_length)
+
+    assert _looks_like_opaque_encrypted_message(token) is expected
 
 
-def test_opaque_ciphertext_rejects_out_of_class_characters() -> None:
-    assert _looks_like_opaque_encrypted_message("A" * 127 + " ") is False
-    assert _looks_like_opaque_encrypted_message("A" * 127 + ".") is False
+@pytest.mark.parametrize("version, expected", [(0x80, True), (0x81, False), (0x00, False), (0x7F, False)])
+def test_opaque_ciphertext_needs_the_fernet_version_byte(version: int, expected: bool) -> None:
+    """Kills `token[:1] == b"\\x80"` -> `!=`."""
+    assert _looks_like_opaque_encrypted_message(_fernet_shaped_token(version=version)) is expected
+
+
+@pytest.mark.parametrize("ciphertext_length", [16, 17 * 16, 2944, 2976])
+def test_opaque_ciphertext_accepts_padded_and_unpadded_tokens(ciphertext_length: int) -> None:
+    """Both padding remainders, with and without their `=` characters."""
+    padded = _fernet_shaped_token(ciphertext_length)
+    unpadded = _fernet_shaped_token(ciphertext_length, padded=False)
+
+    assert _looks_like_opaque_encrypted_message(padded) is True
+    assert _looks_like_opaque_encrypted_message(unpadded) is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Underscore-separated prose: the old character-class check accepted it.
+        "Required_custom_agent_dobby_review_correctness_Assigned_lens_correctness_"
+        "review_only_src_dobby_subagent_mcp_server_py_and_report_no_findings_at_all",
+        "review-only-the-server-module-and-report-that-nothing-is-wrong-" * 3,
+        # Base64url that is not Fernet-shaped.
+        "A" * 128,
+        "gAAAAAB" + "A" * 4000,
+        # Out-of-class characters around an otherwise valid token.
+        _fernet_shaped_token() + " ",
+        " " + _fernet_shaped_token(),
+        _fernet_shaped_token().replace("A", ".", 1),
+        _fernet_shaped_token() + "=",  # three padding characters
+        # Standard base64's `+` and `/` are not base64url.
+        _fernet_shaped_token().replace("-", "+").replace("_", "/"),
+        # A length that no base64 encoding has, so decoding raises.
+        _fernet_shaped_token(padded=False)[:-1],
+        "",
+    ],
+    ids=[
+        "underscore-prose",
+        "hyphen-prose",
+        "zero-bytes",
+        "fernet-prefix-only",
+        "trailing-space",
+        "leading-space",
+        "dot",
+        "excess-padding",
+        "standard-alphabet",
+        "impossible-length",
+        "empty",
+    ],
+)
+def test_opaque_ciphertext_rejects_what_is_not_a_fernet_token(message: str) -> None:
+    """Kills both `return False` -> `return True` guards and `is None` -> `is not None`."""
+    assert _looks_like_opaque_encrypted_message(message) is False
 
 
 @pytest.mark.parametrize(
@@ -242,7 +299,7 @@ def test_repo_root_is_not_passed_as_an_extra_add_dir(tmp_path: Path) -> None:
     runner = _runner(repo)
     spec = runner._resolve(
         ToolName.BUILD,
-        InvocationRequest(prompt="build", extra_roots=[str(extra)]),
+        InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-6.1-sol", prompt="build", extra_roots=[str(extra)]),
     )
 
     command = build_codex_command(
@@ -265,21 +322,19 @@ def test_repo_root_is_not_passed_as_an_extra_add_dir(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "returncode, stdout, expected",
     [
-        (0, "true\n", True),
-        (1, "true\n", False),  # git failed; its stdout must not be trusted
-        (0, "false\n", False),
-        (128, "", False),
+        (0, "/repo\n", Path("/repo")),
+        (1, "/repo\n", None),  # git failed; its stdout must not be trusted
+        (0, "\n", None),
+        (128, "", None),
     ],
 )
-def test_is_git_worktree_requires_both_success_and_true(
+def test_the_worktree_top_level_requires_both_success_and_a_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     returncode: int,
     stdout: str,
-    expected: bool,
+    expected: Path | None,
 ) -> None:
-    """Kills `returncode == 0 and stdout == "true"` -> `or`."""
-
     class _Result:
         pass
 
@@ -290,7 +345,7 @@ def test_is_git_worktree_requires_both_success_and_true(
         return result
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    assert is_git_worktree(tmp_path) is expected
+    assert git_worktree_top_level(tmp_path) == expected
 
 
 # ------------------------------------------------------- assignment fan-out
@@ -313,7 +368,7 @@ def test_out_of_band_assignments_only_for_real_fan_out(
     """
     loader = PromptLoader(ASSETS / "prompts")
     assignments = loader.review_subagent_assignments(
-        request=InvocationRequest(prompt="review", agents=agents, timeout_seconds=1200),
+        request=InvocationRequest(repo_root=str(tmp_path), provider="codex", model="gpt-6.1-sol", prompt="review", agents=agents, timeout_seconds=1200),
         repo_root=tmp_path,
         sandbox_roots=[tmp_path],
         advisory_read_only_roots=[],
@@ -338,24 +393,23 @@ def test_danger_defaults_to_false() -> None:
     the default passed the entire suite while silently removing sandboxing
     from every run.
     """
-    assert InvocationRequest(prompt="p").danger is False
+    assert InvocationRequest(repo_root="/repo", provider="codex", model="gpt-6.1-sol", prompt="p").danger is False
 
     repo = Path("/tmp")
     del repo  # the default matters even before any path resolution
-    from codex_dobby_mcp.models import ResolvedInvocation
+    from dobby_subagent_mcp.models import ResolvedInvocation
 
     assert "danger" in InvocationRequest.model_fields
     assert InvocationRequest.model_fields["danger"].default is False
     assert ResolvedInvocation.model_fields["fetchaller_available"].default is False
     assert ResolvedInvocation.model_fields["ghidra_available"].default is False
-    assert ResolvedInvocation.model_fields["gitignore_updated"].default is False
 
 
 def test_danger_default_produces_a_sandboxed_command(tmp_path: Path) -> None:
     """The safe default must reach the actual codex invocation, not just the model."""
     repo = _git_repo(tmp_path)
     runner = _runner(repo)
-    spec = runner._resolve(ToolName.BUILD, InvocationRequest(prompt="build"))
+    spec = runner._resolve(ToolName.BUILD, InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-6.1-sol", prompt="build"))
 
     command = build_codex_command(
         spec,
@@ -364,7 +418,7 @@ def test_danger_default_produces_a_sandboxed_command(tmp_path: Path) -> None:
         review_agent_assets_root(ASSETS),
     )
 
-    assert command.sandbox_mode == "workspace-write"
+    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert "danger-full-access" not in command.argv
 
 
@@ -378,29 +432,108 @@ def test_danger_default_produces_a_sandboxed_command(tmp_path: Path) -> None:
 )
 def test_response_contract_defaults(model_name: str, field: str, expected: bool) -> None:
     """Kills the bool-default flips on the caller-visible response contract."""
-    from codex_dobby_mcp import models as models_module
+    from dobby_subagent_mcp import models as models_module
 
     model = getattr(models_module, model_name)
     assert model.model_fields[field].default is expected
 
 
 # ------------------------------------------------- persisted artifact aliases
-def test_file_diffs_are_persisted_under_their_camelCase_aliases() -> None:
-    """Kills `model_dump(mode="json", by_alias=True)` -> `by_alias=False`.
+def test_file_diffs_are_persisted_under_their_camelCase_aliases(tmp_path: Path) -> None:
+    """`FileDiff` is the one model with aliases, so `by_alias` in `_persist` is
+    not cosmetic: without it `result.json` carries `old_text`/`new_text` instead
+    of the documented `oldText`/`newText`, silently breaking the ACP consumers
+    that read the artifact."""
+    from types import SimpleNamespace
 
-    `FileDiff` is the one model with aliases, so `by_alias` is not cosmetic:
-    without it `result.json` and the MCP response carry `old_text`/`new_text`
-    instead of the documented `oldText`/`newText`, silently breaking the ACP
-    consumers that read the artifact.
-    """
-    from codex_dobby_mcp.models import FileDiff
+    from dobby_subagent_mcp.models import FileDiff, ToolResponse
+    from dobby_subagent_mcp.paths import create_run_artifacts
 
-    dumped = FileDiff(path="a.py", old_text="a", new_text="b").model_dump(
-        mode="json", by_alias=True
+    artifacts = create_run_artifacts(tmp_path)
+    response = ToolResponse(
+        provider="codex",
+        task_id=artifacts.run_dir.name,
+        tool=ToolName.BUILD,
+        status="success",
+        summary="ok",
+        completeness="full",
+        model="m",
+        reasoning_effort="high",
+        artifact_paths={},
+        repo_root=str(tmp_path),
+        file_diffs=[FileDiff(path="a.py", old_text="a", new_text="b")],
     )
 
-    assert "oldText" in dumped and "newText" in dumped
-    assert "old_text" not in dumped and "new_text" not in dumped
+    runner_module._persist(SimpleNamespace(artifacts=artifacts), response)  # type: ignore[arg-type]
+
+    persisted = json.loads(artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted["file_diffs"] == [{"path": "a.py", "oldText": "a", "newText": "b", "truncated": False}]
+    assert ToolResponse.model_validate(persisted) == response
+
+
+def test_the_failed_result_written_after_a_write_error_keeps_the_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from dobby_subagent_mcp.models import FileDiff, ToolResponse
+    from dobby_subagent_mcp.paths import create_run_artifacts
+
+    artifacts = create_run_artifacts(tmp_path)
+    response = ToolResponse(
+        provider="codex",
+        task_id=artifacts.run_dir.name,
+        tool=ToolName.BUILD,
+        status="success",
+        summary="ok",
+        completeness="full",
+        model="m",
+        reasoning_effort="high",
+        artifact_paths={},
+        repo_root=str(tmp_path),
+        file_diffs=[FileDiff(path="a.py", old_text="a", new_text="b")],
+    )
+    real_write = runner_module.write_run_artifact_json
+    attempts: list[object] = []
+
+    def fails_once(artifacts_arg, path, payload):  # type: ignore[no-untyped-def]
+        attempts.append(payload)
+        if len(attempts) == 1:
+            raise OSError("disk full")
+        real_write(artifacts_arg, path, payload)
+
+    monkeypatch.setattr(runner_module, "write_run_artifact_json", fails_once)
+
+    failed = runner_module._persist(SimpleNamespace(artifacts=artifacts), response)  # type: ignore[arg-type]
+
+    assert len(attempts) == 2
+    persisted = json.loads(artifacts.result_json.read_text(encoding="utf-8"))
+    assert persisted["summary"] == "Could not write result.json: disk full"
+    assert persisted["file_diffs"] == [{"path": "a.py", "oldText": "a", "newText": "b", "truncated": False}]
+    assert ToolResponse.model_validate(persisted) == failed
+
+
+def test_a_recorded_last_message_satisfies_the_worker_contract_it_stands_in_for(tmp_path: Path) -> None:
+    """agy writes no last_message.txt, so Dobby records the result itself; with
+    file diffs it must still parse under the strict ``oldText``/``newText`` contract."""
+    from dobby_subagent_mcp.models import FileDiff
+    from dobby_subagent_mcp.paths import create_run_artifacts
+    from dobby_subagent_mcp.result_contract import write_salvage_last_message
+
+    artifacts = create_run_artifacts(tmp_path)
+    result = WorkerResult(
+        summary="built it",
+        completeness=Completeness.FULL,
+        important_facts=[],
+        next_steps=[],
+        files_changed=["a.py"],
+        warnings=[],
+        file_diffs=[FileDiff(path="a.py", old_text="old\n", new_text="new\n")],
+    )
+
+    write_salvage_last_message(artifacts, result)
+
+    assert _strict_worker_result(artifacts.last_message_txt.read_text(encoding="utf-8")) == result
 
 
 # ------------------------------------------------------- MCP disable overrides
@@ -411,7 +544,7 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
     already seen is emitted again rather than skipped, so the dedupe that keeps
     the override list bounded stops working.
     """
-    from codex_dobby_mcp.codex_cli import _mcp_disable_overrides
+    from dobby_subagent_mcp.backends.codex.command import _mcp_disable_overrides
 
     home = tmp_path / "config.toml"
     home.write_text(
@@ -428,7 +561,7 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
         "[mcp_servers.fetchaller]\ncommand = 'z'\n", encoding="utf-8"
     )
 
-    overrides = _mcp_disable_overrides(repo, home_config_path=home, disable_all=True)
+    overrides = _mcp_disable_overrides(repo, home_config_path=home, allowed=())
 
     assert sorted(overrides) == [
         "mcp_servers.fetchaller.enabled=false",
@@ -440,7 +573,7 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
 
 def test_mcp_server_name_needing_quoting_is_still_disabled(tmp_path: Path) -> None:
     """A server name that is not a bare TOML key must still be disabled safely."""
-    from codex_dobby_mcp.codex_cli import _mcp_disable_overrides
+    from dobby_subagent_mcp.backends.codex.command import _mcp_disable_overrides
 
     home = tmp_path / "config.toml"
     home.write_text('["my server.v2"]\n', encoding="utf-8")
@@ -450,78 +583,28 @@ def test_mcp_server_name_needing_quoting_is_still_disabled(tmp_path: Path) -> No
     repo = tmp_path / "repo"
     repo.mkdir()
 
-    overrides = _mcp_disable_overrides(repo, home_config_path=home, disable_all=True)
+    overrides = _mcp_disable_overrides(repo, home_config_path=home, allowed=())
 
     assert overrides == ['mcp_servers."my server.v2".enabled=false']
-
-
-# --------------------------------------------------------------- path tokens
-@pytest.mark.parametrize(
-    "value, expect_absolute_input",
-    [("/already/absolute/x.py", True), ("rel/dir/x.py", False)],
-)
-def test_resolve_path_only_rebases_relative_values(
-    tmp_path: Path, value: str, expect_absolute_input: bool
-) -> None:
-    """Kills `if not candidate.is_absolute():` -> `if candidate.is_absolute():`."""
-    from codex_dobby_mcp.paths import resolve_path
-
-    resolved = resolve_path(value, tmp_path)
-
-    if expect_absolute_input:
-        assert resolved == Path(value)
-        assert not str(resolved).startswith(str(tmp_path))
-    else:
-        assert str(resolved).startswith(str(tmp_path.resolve()))
-
-
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("see src/app/main.py for detail", ["src/app/main.py"]),
-        ("see `src/app/main.py` for detail", ["src/app/main.py"]),
-        # Absolute and ~ tokens are deliberately excluded: they are not
-        # repo-relative, so they must not drive repo inference.
-        #
-        # These must be BACKTICKED. The bare-token regex already refuses a
-        # leading `/` or `~`, so a bare absolute path never reaches the guard
-        # under test and cannot distinguish it from a broken one. Only the
-        # backtick branch feeds such a token to `_accept`.
-        ("see `/etc/passwd.py` for detail", []),
-        ("see `~/secrets/key.py` for detail", []),
-        ("see /etc/passwd.py for detail", []),
-        ("see ~/secrets/key.py for detail", []),
-    ],
-)
-def test_prompt_relative_path_extraction_excludes_absolute_tokens(
-    text: str, expected: list[str]
-) -> None:
-    """Kills the `or` -> `and` in `not token or startswith("/") or startswith("~")`.
-
-    Repo inference refuses to run against an unrelated cwd based on these
-    tokens, so admitting an absolute path here would let prompt text point
-    resolution outside the caller's repository.
-    """
-    from codex_dobby_mcp.paths import prompt_referenced_relative_paths
-
-    assert prompt_referenced_relative_paths(text) == expected
 
 
 # ------------------------------------------- quarantine diagnostics accuracy
 def _healthy_evidence(**overrides):
     """Evidence for a lens that did everything right."""
-    from codex_dobby_mcp.runner import ReviewRolloutAgentEvidence
+    from dobby_subagent_mcp.backends.codex.rollouts import ReviewRolloutAgentEvidence
 
     base = dict(
         review_agent="correctness",
         task_name="dobby_review_correctness",
         agent_role="dobby_review_correctness",
         spawn_attempt_count=1,
-        started_count=1,
+        # A 0.164+ v2 child: no started event, identified by its spawn output.
+        started_count=0,
         child_thread_ids=("child-1",),
         child_roles=("dobby_review_correctness",),
-        child_multi_agent_versions=("disabled",),
-        started_thread_ids=("child-1",),
+        child_multi_agent_versions=("v2",),
+        started_thread_ids=(),
+        spawn_output_task_names=("/root/dobby_review_correctness",),
         delivered_count=1,
         terminal_event_count=1,
         child_result=WorkerResult.model_validate_json(_worker_payload()),
@@ -532,83 +615,141 @@ def _healthy_evidence(**overrides):
 
 def test_healthy_evidence_produces_no_issues() -> None:
     """Control: without this, every case below could pass for the wrong reason."""
-    from codex_dobby_mcp.models import ReviewAgentExecutionStatus
-    from codex_dobby_mcp.runner import _rollout_validation_issues
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
 
-    issues = _rollout_validation_issues(
-        _healthy_evidence(), ReviewAgentExecutionStatus.COMPLETED
-    )
+    issues = _rollout_validation_issues(_healthy_evidence())
     assert not issues.integrity
     assert not issues.coverage
 
 
-def test_review_child_identity_rejects_unknown_mode() -> None:
-    from codex_dobby_mcp.models import ReviewAgentExecutionStatus
+@pytest.mark.parametrize("mode", [("unknown",), ("disabled",), (None,), ("v2", "v2")])
+def test_review_child_identity_rejects_every_mode_but_one_v2_child(mode) -> None:
+    """codex-cli 0.147's ``disabled`` child mode is no longer accepted either."""
+    from dobby_subagent_mcp.models import ReviewAgentExecutionStatus
 
-    evidence = _healthy_evidence(child_multi_agent_versions=("unknown",))
+    evidence = _healthy_evidence(child_multi_agent_versions=mode)
 
     assert evidence.child_identity_valid is False
     assert evidence.observed_status == ReviewAgentExecutionStatus.FAILED
 
 
 def test_v2_identity_and_spawn_output_diagnostics() -> None:
-    from codex_dobby_mcp.models import ReviewAgentExecutionStatus
-    from codex_dobby_mcp.runner import _rollout_validation_issues
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
 
-    valid = _healthy_evidence(
-        child_multi_agent_versions=("v2",),
-        started_count=0,
-        started_thread_ids=(),
-        spawn_output_task_names=("/root/dobby_review_correctness",),
-    )
+    valid = _healthy_evidence()
     assert valid.child_identity_valid
-    assert not _rollout_validation_issues(valid, ReviewAgentExecutionStatus.COMPLETED).integrity
+    assert not _rollout_validation_issues(valid).integrity
 
-    wrong_output = _healthy_evidence(
-        child_multi_agent_versions=("v2",),
-        started_count=0,
-        started_thread_ids=(),
-        spawn_output_task_names=("/root/other",),
-    )
-    issues = _rollout_validation_issues(wrong_output, ReviewAgentExecutionStatus.COMPLETED)
+    wrong_output = _healthy_evidence(spawn_output_task_names=("/root/other",))
+    assert wrong_output.child_identity_valid is False
+    issues = _rollout_validation_issues(wrong_output)
     assert any("spawn output did not match its child path" in issue for issue in issues.integrity)
 
 
+@pytest.mark.parametrize(
+    "started_count, started_thread_ids, valid",
+    [(0, (), True), (1, ("child-1",), True), (1, ("other",), False), (2, ("child-1", "child-1"), False)],
+)
+def test_a_v2_started_event_is_optional_but_must_name_the_child(started_count, started_thread_ids, valid) -> None:
+    evidence = _healthy_evidence(started_count=started_count, started_thread_ids=started_thread_ids)
+
+    assert evidence.child_identity_valid is valid
+
+
 def test_started_event_diagnostics_do_not_invent_missing_evidence() -> None:
-    from codex_dobby_mcp.models import ReviewAgentExecutionStatus
-    from codex_dobby_mcp.runner import _rollout_validation_issues
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
 
     def detail(**overrides):
-        issues = _rollout_validation_issues(
-            _healthy_evidence(child_result=None, **overrides),
-            ReviewAgentExecutionStatus.COMPLETED,
-        )
+        issues = _rollout_validation_issues(_healthy_evidence(child_result=None, **overrides))
         return " ".join((*issues.integrity, *issues.coverage))
 
-    assert "started_events=0" in detail(started_count=0)
-    assert "started_events=1" not in detail(started_count=1)
-    assert detail(started_count=2).count("started_events=2") == 1
+    assert "started_events" not in detail(started_count=0)
+    assert "started_events" not in detail(started_count=1, started_thread_ids=("child-1",))
+    assert detail(started_count=2, started_thread_ids=("child-1",)).count("started_events=2") == 1
+    assert "started_child_thread_match=false" not in detail(started_count=0, started_thread_ids=())
 
-    v2 = {
-        "child_multi_agent_versions": ("v2",),
-        "spawn_output_task_names": ("/root/dobby_review_correctness",),
-    }
-    assert "started_events=0" not in detail(**v2, started_count=0, started_thread_ids=())
-    assert "started_events=2" in detail(**v2, started_count=2, started_thread_ids=("child-1",))
-    assert "started_child_thread_match=false" not in detail(
-        **v2, started_count=0, started_thread_ids=()
+
+def _started_but_never_wrote_a_session(**overrides):
+    """A lens Codex logged as started whose child session never appeared."""
+    base = dict(
+        started_count=1,
+        started_thread_ids=("child-1",),
+        child_thread_ids=(),
+        child_roles=(),
+        child_multi_agent_versions=(),
+        delivered_count=0,
+        terminal_event_count=0,
+        child_result=None,
     )
+    base.update(overrides)
+    return _healthy_evidence(**base)
+
+
+@pytest.mark.parametrize("started_thread_ids", [("child-1",), ("unknown-thread",), (None,)])
+def test_a_start_with_no_child_session_is_coverage_loss(started_thread_ids) -> None:
+    """A start record names a thread; with no session there is nothing it contradicts.
+
+    The run can end after Codex logs a child's start and before that child's
+    rollout holds anything. The lens did not deliver, which costs only its own
+    slot, so it must not invalidate the manifest for the lenses that did.
+    """
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
+    from dobby_subagent_mcp.models import ReviewAgentExecutionStatus
+
+    evidence = _started_but_never_wrote_a_session(started_thread_ids=started_thread_ids)
+    issues = _rollout_validation_issues(evidence)
+
+    assert evidence.start_contradicts_child_session is False
+    assert evidence.observed_status == ReviewAgentExecutionStatus.FAILED
+    assert issues.integrity == []
+    assert issues.coverage == [
+        "dobby_review_correctness delivered no usable review result (child_sessions=0, "
+        "expected_child_role=false, verified_child_identity=false, final_deliveries=0, "
+        "terminal_events=0, matching_terminal_result=false)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "child_thread_ids, started_thread_ids, contradicts",
+    [
+        ((), (), False),
+        ((), ("child-1",), False),
+        (("child-1",), (), False),
+        (("child-1",), ("child-1",), False),
+        (("child-1",), ("other",), True),
+        (("child-1",), (None,), True),
+        (("child-1", "child-2"), ("child-1",), True),
+    ],
+)
+def test_only_an_existing_child_session_can_contradict_a_start(
+    child_thread_ids, started_thread_ids, contradicts
+) -> None:
+    """Pins each term of `child_thread_ids and started_thread_ids and !=`."""
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
+
+    evidence = _healthy_evidence(
+        child_thread_ids=child_thread_ids,
+        started_count=len(started_thread_ids),
+        started_thread_ids=started_thread_ids,
+    )
+    issues = _rollout_validation_issues(evidence)
+    mismatch = "dobby_review_correctness started-event thread ids do not match its child session"
+
+    assert evidence.start_contradicts_child_session is contradicts
+    assert (mismatch in issues.integrity) is contradicts
+    rendered = " ".join(issues.coverage)
+    assert ("started_child_thread_match=false" in rendered) is contradicts
 
 
 @pytest.mark.parametrize(
     "overrides, expected_token",
     [
         ({"spawn_attempt_count": 0}, "spawn_attempts=0"),
-        ({"started_count": 0}, "started_events=0"),
+        ({"started_count": 2}, "started_events=2"),
         ({"child_thread_ids": ()}, "child_sessions=0"),
         ({"started_thread_ids": ("other",)}, "started_child_thread_match=false"),
         ({"child_roles": ("wrong_role",)}, "expected_child_role=false"),
-        ({"child_multi_agent_versions": ("v2",)}, "verified_child_identity=false"),
+        ({"child_multi_agent_versions": ("disabled",)}, "verified_child_identity=false"),
         ({"delivered_count": 0}, "final_deliveries=0"),
         ({"terminal_event_count": 0}, "terminal_events=0"),
         ({"child_result": None}, "matching_terminal_result=false"),
@@ -625,12 +766,9 @@ def test_quarantine_message_names_the_evidence_that_failed(
     rollouts proving why are deleted moments later, so this string can be the
     only surviving account of the cause.
     """
-    from codex_dobby_mcp.models import ReviewAgentExecutionStatus
-    from codex_dobby_mcp.runner import _rollout_validation_issues
+    from dobby_subagent_mcp.backends.codex.rollouts import _rollout_validation_issues
 
-    issues = _rollout_validation_issues(
-        _healthy_evidence(**overrides), ReviewAgentExecutionStatus.COMPLETED
-    )
+    issues = _rollout_validation_issues(_healthy_evidence(**overrides))
 
     rendered = " ".join(issues.integrity) + " " + " ".join(issues.coverage)
     assert expected_token in rendered, rendered
@@ -648,7 +786,7 @@ def test_unusable_child_payload_claims_no_file_diffs(payload: str) -> None:
     files. Claiming it did turns an unparseable result into a *file mutation*
     integrity failure, which excludes the lens for the wrong reason.
     """
-    from codex_dobby_mcp.runner import _child_reported_mutations
+    from dobby_subagent_mcp.review_common import child_reported_mutations as _child_reported_mutations
 
     assert _child_reported_mutations(payload) == ((), False)
 
@@ -659,7 +797,7 @@ def test_child_mutation_paths_ignore_non_string_entries() -> None:
     With `or`, a non-string entry (or an empty string) is admitted and later
     rendered into the integrity message as a claimed mutated path.
     """
-    from codex_dobby_mcp.runner import _child_reported_mutations
+    from dobby_subagent_mcp.review_common import child_reported_mutations as _child_reported_mutations
 
     import json as _json
 
@@ -675,7 +813,7 @@ def test_child_mutation_paths_ignore_non_string_entries() -> None:
 def test_child_file_diffs_are_detected_and_their_paths_extracted() -> None:
     import json as _json
 
-    from codex_dobby_mcp.runner import _child_reported_mutations
+    from dobby_subagent_mcp.review_common import child_reported_mutations as _child_reported_mutations
 
     paths, has_file_diffs = _child_reported_mutations(
         _json.dumps({"file_diffs": [{"path": "touched.py"}, {"no_path": 1}]})
@@ -710,8 +848,8 @@ def test_strict_parse_rejects_a_malformed_file_diff_entry() -> None:
 
 def test_spawn_message_must_not_be_blank() -> None:
     """Kills `not isinstance(message, str) or not message.strip()` -> `and`."""
-    from codex_dobby_mcp.review_agents import selected_review_agent_definitions
-    from codex_dobby_mcp.runner import _spawn_contract_validation_issues
+    from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
+    from dobby_subagent_mcp.backends.codex.rollouts import _spawn_contract_validation_issues
 
     definition = selected_review_agent_definitions(
         [ReviewAgent.CORRECTNESS, ReviewAgent.SECURITY]

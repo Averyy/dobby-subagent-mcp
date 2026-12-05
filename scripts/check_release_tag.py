@@ -26,7 +26,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Require the release tag to equal v<project.version>."
     )
-    parser.add_argument("tag", help="Git tag being published, such as v0.1.4")
+    parser.add_argument("tag", help="Git tag being published, such as v0.2.0")
     parser.add_argument(
         "--pyproject",
         type=Path,

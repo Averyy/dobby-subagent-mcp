@@ -1,0 +1,136 @@
+"""The steps every worker backend provides, and what it reports back to the runner.
+
+A backend prepares its private runtime, checks its CLI, turns the rendered
+prompt into a launch, and reads the finished run into a ``WorkerOutcome``.
+Everything after that — repository verification, stop reasons, completeness,
+the response itself — is shared, in ``dobby_subagent_mcp.finalize``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from dobby_subagent_mcp.models import ResolvedInvocation, ReviewDetails, StopReason, WorkerResult
+from dobby_subagent_mcp.prompts import RenderedPrompt
+
+
+ChunkMapper = Callable[..., tuple[list[dict[str, Any]], bytes]]
+
+
+class PrivateRuntime(Protocol):
+    """The per-run directory a backend creates outside the repository."""
+
+    @property
+    def private_root(self) -> Path: ...
+
+    @property
+    def scratch_root(self) -> Path: ...
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    """How to start the worker process for one run."""
+
+    argv: list[str]
+    cwd: Path
+    env: dict[str, str]
+    stdin: bytes
+    chunk_mapper: ChunkMapper
+    # None turns stall detection off; the run deadline still applies.
+    stall_threshold_seconds: float | None
+    # Raised as a RunnerError when argv[0] does not exist.
+    missing_binary_message: str
+
+
+@dataclass(frozen=True)
+class RunExit:
+    """How the worker process ended."""
+
+    exit_code: int | None
+    timeout_hit: bool
+    stall_hit: bool
+    duration_ms: int
+    # What draining the worker's pipes revealed (pump failures, escaped descendants).
+    io_warnings: tuple[str, ...] = ()
+
+    @property
+    def interrupted(self) -> bool:
+        """Dobby stopped the worker itself, on a timeout or a stall."""
+        return self.timeout_hit or self.stall_hit
+
+
+@dataclass(frozen=True)
+class ReviewVerdict:
+    """What an orchestrated review's independent evidence proved."""
+
+    details: ReviewDetails
+    # The evidence chain held and at least one lens delivered usable findings.
+    usable: bool
+    all_completed: bool
+    warnings: tuple[str, ...]
+    # The error reason when the review is not usable.
+    failure: str
+    # Paths review children claimed to change; children must change nothing.
+    reported_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class WorkerOutcome:
+    """A backend's reading of one finished run, before repository verification."""
+
+    worker_result: WorkerResult | None
+    # Why the output cannot stand as a result. A verified orchestrated review
+    # survives it as a warning; anything else is an error.
+    error: str | None = None
+    # The stop reason the provider itself reported with ``error``.
+    stop_reason: StopReason | None = None
+    sandbox_violations: tuple[str, ...] = ()
+    # Provider diagnostics that never fail a run on their own.
+    warnings: tuple[str, ...] = ()
+    review: ReviewVerdict | None = None
+    # The result was rebuilt from evidence rather than delivered: never full.
+    recovered: bool = False
+    # Set when the run stalled: the stall's error reason.
+    stall_message: str | None = None
+    # A root-cause failure that leads the summary ahead of every error reason.
+    lead_summary: str | None = None
+    # The summary when there is no error reason and no worker summary.
+    fallback_summary: str = field(default="The worker failed before producing output")
+    # The run's ACP progress events, mapped from its whole stream: what the
+    # shared readers (salvage, Ghidra activity) see of the run.
+    events: tuple[dict[str, Any], ...] = ()
+
+
+class WorkerBackend(Protocol):
+    """One provider's steps. The runner calls them in this order."""
+
+    # How the prompt and the response name the worker.
+    prompt_name: str
+    io_label: str
+    # Why a read-only run cannot have made the changes the wrapper observed.
+    write_guard: str
+
+    def check_platform(self) -> None: ...
+
+    def prepare_runtime(self, spec: ResolvedInvocation) -> PrivateRuntime: ...
+
+    async def check_cli(self, spec: ResolvedInvocation, runtime: Any, deadline: float) -> None: ...
+
+    def worker_prompt(self, spec: ResolvedInvocation, runtime: Any, rendered: RenderedPrompt) -> str: ...
+
+    def launch(
+        self, spec: ResolvedInvocation, runtime: Any, rendered: RenderedPrompt, prompt_text: str
+    ) -> LaunchPlan: ...
+
+    async def read_outcome(
+        self,
+        spec: ResolvedInvocation,
+        runtime: Any,
+        rendered: RenderedPrompt,
+        run: RunExit,
+        stdout: str,
+        stderr: str,
+    ) -> WorkerOutcome: ...

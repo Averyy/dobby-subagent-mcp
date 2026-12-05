@@ -1,12 +1,12 @@
 from pathlib import Path
 import tomllib
 
-from codex_dobby_mcp.models import DEFAULT_REVIEW_AGENTS, ReviewAgent
-from codex_dobby_mcp.review_agents import REVIEW_AGENT_DEFINITIONS, review_agent_assets_root, selected_review_agents
+from dobby_subagent_mcp.models import DEFAULT_REVIEW_AGENTS, ReviewAgent
+from dobby_subagent_mcp.review_agents import REVIEW_AGENT_DEFINITIONS, review_agent_assets_root, selected_review_agents
 
 
 def test_shipped_review_agent_files_exist_and_match_registered_names() -> None:
-    assets_root = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets"
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
     agents_root = review_agent_assets_root(assets_root)
 
     for definition in REVIEW_AGENT_DEFINITIONS.values():
@@ -22,7 +22,7 @@ def test_shipped_review_agent_files_exist_and_match_registered_names() -> None:
 
 
 def test_review_agents_absorb_domain_specific_guidance() -> None:
-    assets_root = Path(__file__).resolve().parents[1] / "src" / "codex_dobby_mcp" / "assets"
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
     agents_root = review_agent_assets_root(assets_root)
 
     security = (agents_root / "review-security.toml").read_text(encoding="utf-8")

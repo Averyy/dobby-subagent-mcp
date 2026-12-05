@@ -1,0 +1,158 @@
+"""The Gemini provider steps: private ``HOME``, launch, and reading a finished ``agy`` run."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
+from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, WorkerOutcome
+from dobby_subagent_mcp.backends.gemini.command import (
+    build_gemini_command,
+    gemini_prompt,
+    mcp_servers_for_tool,
+    stdin_payload,
+)
+from dobby_subagent_mcp.backends.gemini.events import map_gemini_chunk
+from dobby_subagent_mcp.backends.gemini.results import read_outcome
+from dobby_subagent_mcp.backends.gemini.review import (
+    collect_review_evidence,
+    parent_prompt,
+    review_verdict,
+    review_worker_result,
+    write_lens_agents,
+)
+from dobby_subagent_mcp.backends.gemini.runtime import (
+    GeminiRuntime,
+    agy_environment,
+    ensure_agy_ready,
+    ensure_gemini_platform,
+    prepare_gemini_runtime,
+    user_mcp_servers,
+)
+from dobby_subagent_mcp.models import ResolvedInvocation
+from dobby_subagent_mcp.prompts import RenderedPrompt
+from dobby_subagent_mcp.result_contract import write_salvage_last_message
+from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
+from dobby_subagent_mcp.review_common import is_orchestrated_review
+from dobby_subagent_mcp.safeguards import child_environment, without_secret_variables
+
+
+class GeminiWorker:
+    prompt_name = "Gemini"
+    io_label = "agy"
+    write_guard = "not attributable to agy; agy's permission rules block repo writes"
+
+    def __init__(self, binary: str, worker_schema_path: Path, review_agents_root: Path) -> None:
+        self.binary = binary
+        self.worker_schema_path = worker_schema_path
+        self.review_agents_root = review_agents_root
+
+    def check_platform(self) -> None:
+        # Before anything is created for the run: off macOS there is no agy
+        # sandbox to prepare a runtime for.
+        ensure_gemini_platform()
+
+    def prepare_runtime(self, spec: ResolvedInvocation) -> GeminiRuntime:
+        return prepare_gemini_runtime(spec.artifacts, mcp_servers_for_tool(spec.tool, user_mcp_servers()))
+
+    async def check_cli(self, spec: ResolvedInvocation, runtime: GeminiRuntime, deadline: float) -> None:
+        await ensure_agy_ready(
+            self.binary,
+            runtime.workspace,
+            child_environment(without_secret_variables(os.environ)),
+            deadline,
+        )
+
+    def worker_prompt(self, spec: ResolvedInvocation, runtime: GeminiRuntime, rendered: RenderedPrompt) -> str:
+        orchestrated = is_orchestrated_review(spec)
+        if orchestrated:
+            # Each lens gets its own agent definition with its assignment
+            # inlined; the parent is told only which lenses to start.
+            write_lens_agents(
+                runtime.home,
+                spec.request.agents,
+                rendered.review_subagent_assignments,
+                self.review_agents_root,
+                self.worker_schema_path.read_text(encoding="utf-8"),
+            )
+            base_prompt = parent_prompt(selected_review_agent_definitions(spec.request.agents), spec.repo_root)
+        else:
+            base_prompt = rendered.text
+        return gemini_prompt(base_prompt, spec, subagents=orchestrated)
+
+    def launch(
+        self, spec: ResolvedInvocation, runtime: GeminiRuntime, rendered: RenderedPrompt, prompt_text: str
+    ) -> LaunchPlan:
+        command = build_gemini_command(
+            spec,
+            self.binary,
+            runtime,
+            spec.artifacts.output_schema_json,
+            tuple(mcp_servers_for_tool(spec.tool, user_mcp_servers())),
+        )
+        return LaunchPlan(
+            argv=command.argv,
+            # Never the repository: agy starts a workspace's MCP servers
+            # outside its sandbox.
+            cwd=runtime.workspace,
+            # agy's shell sees its whole environment, so credentials are
+            # dropped before Dobby's own overrides and recursion guard.
+            env=agy_environment(
+                runtime,
+                child_environment(without_secret_variables(os.environ), overrides=command.env_overrides),
+            ),
+            stdin=stdin_payload(prompt_text),
+            chunk_mapper=map_gemini_chunk,
+            # agy is silent for as long as a tool call runs, so silence says
+            # nothing about a stall. The run deadline still applies.
+            stall_threshold_seconds=None,
+            missing_binary_message=f"Antigravity CLI not found: {self.binary}",
+        )
+
+    async def read_outcome(
+        self,
+        spec: ResolvedInvocation,
+        runtime: GeminiRuntime,
+        rendered: RenderedPrompt,
+        run: RunExit,
+        stdout: str,
+        stderr: str,
+    ) -> WorkerOutcome:
+        outcome = read_outcome(stdout, stderr, run.exit_code, interrupted=run.interrupted)
+        events = map_stream(map_gemini_chunk, stdout)
+        worker = outcome.worker_result
+        review = None
+        if worker is None and run.interrupted:
+            # Dobby stopped the run before its result: what the stream shows.
+            worker = salvage_worker_result(events, "Gemini")
+        if is_orchestrated_review(spec):
+            evidence = await asyncio.to_thread(
+                collect_review_evidence,
+                stdout,
+                runtime.home,
+                spec.request.agents,
+                rendered.review_subagent_assignments,
+                model=spec.model,
+                reasoning_effort=spec.reasoning_effort,
+                # Dobby stopped the run, so a child may exist on disk whose
+                # identity never reached stdout.
+                interrupted=run.interrupted,
+            )
+            # The parent's own answer is not evidence; only verified children are.
+            worker = review_worker_result(evidence)
+            review = review_verdict(evidence, spec.requested_review_agents)
+        if worker is not None:
+            # agy writes no last_message.txt of its own.
+            write_salvage_last_message(spec.artifacts, worker)
+        denied = outcome.denied_actions if worker is not None else ()
+        return WorkerOutcome(
+            worker_result=worker,
+            error=outcome.error,
+            stop_reason=outcome.stop_reason,
+            sandbox_violations=outcome.sandbox_violations,
+            warnings=("agy denied permission for: " + ", ".join(denied),) if denied else (),
+            review=review,
+            events=tuple(events),
+        )

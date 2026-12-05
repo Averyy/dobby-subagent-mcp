@@ -1,0 +1,974 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from functools import wraps
+from pathlib import Path
+from typing import Annotated
+
+from mcp import types as mcp_types
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import AfterValidator, BeforeValidator, Field, ValidationError, WithJsonSchema
+
+from dobby_subagent_mcp._version import __version__
+from dobby_subagent_mcp.background_runs import BackgroundRunManager
+from dobby_subagent_mcp.binaries import worker_binary
+from dobby_subagent_mcp.catalog import (
+    STARTUP_CATALOG_TIMEOUT_SECONDS,
+    CatalogError,
+    CatalogService,
+    load_codex_catalog,
+    load_gemini_catalog,
+)
+from dobby_subagent_mcp.models import (
+    AsyncRunHandle,
+    DEFAULT_DANGER,
+    DEFAULT_REASONING_EFFORT,
+    DEFAULT_TOOL_TIMEOUT_SECONDS,
+    DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
+    InvocationRequest,
+    Provider,
+    MAX_WAIT_RUN_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
+    MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
+    ModelInfo,
+    ModelListResponse,
+    ProviderModels,
+    SUPPORTED_REVIEW_AGENTS_TEXT,
+    ReviewAgent,
+    RunListResponse,
+    RunLookupResponse,
+    ToolName,
+    ToolResponse,
+    parse_review_agents_input,
+)
+from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp.ownership import start_startup_sweep
+from dobby_subagent_mcp.paths import PathResolutionError, resolve_repo_root
+from dobby_subagent_mcp.review_agents import review_agent_assets_root, review_uses_orchestrator
+from dobby_subagent_mcp.errors import InvocationValidationError
+from dobby_subagent_mcp.runner import DobbyRunner
+from dobby_subagent_mcp.shutdown import serve_stdio
+
+
+def _report_input_errors(handler):
+    """Keep anticipated caller errors visible on every supported SDK 2.x.
+
+    SDK 2.3 hides unexpected exceptions. Translate only our known input-error
+    types into its public ToolError; programming errors retain SDK handling.
+    wraps preserves the signature and annotations used to publish tool schemas.
+    """
+    @wraps(handler)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except (InvocationValidationError, PathResolutionError, ValidationError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    return wrapped
+
+
+def _restore_json_pre_parsed_text(value: object) -> object:
+    """Normalise free-text arguments the SDK may have transformed.
+
+    ``FuncMetadata.pre_parse_json`` JSON-decodes any string argument whose
+    annotation is not *exactly* ``str`` (python-sdk #3055, present in 1.x and
+    2.x). ``ImportantContextParam`` therefore annotates plain ``str`` so the
+    pre-parse is skipped and the caller's text arrives byte for byte; see the
+    note there. This validator handles what is left: an explicit ``null`` from
+    a client following the advertised nullable schema, and a client that sends
+    a real JSON object instead of a string.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+# The annotation must stay exactly ``str``. ``pre_parse_json`` rewrites any
+# string argument whose annotation is not ``str`` — so ``str | None`` would
+# silently turn important_context='{"n": 1e3, "d": 1, "d": 2}' into
+# '{"n": 1000.0, "d": 2}' (whitespace collapsed, duplicate key dropped, number
+# reformatted, \uXXXX unescaped) and important_context='null' into no argument
+# at all. ``WithJsonSchema`` keeps the published wire contract nullable, and
+# the ``BeforeValidator`` above maps an explicit null back to "". Callers still
+# see the empty string as "no context": ``_request_from_params`` restores None.
+ImportantContextParam = Annotated[
+    str,
+    BeforeValidator(_restore_json_pre_parsed_text),
+    WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+    # Pydantic would otherwise publish the internal "" default. The advertised
+    # wire contract must not change just because the annotation did.
+    Field(
+        json_schema_extra={"default": None},
+        description=(
+            "Background the worker should treat as high priority: constraints, decisions, prior findings. "
+            "Delivered verbatim."
+        ),
+    ),
+]
+
+# Every one of these keeps its plain annotation inside Annotated, so the SDK's
+# JSON pre-parse treats it exactly as before; only the published schema gains
+# a description.
+PromptParam = Annotated[
+    str,
+    Field(description="The task, with one concrete outcome. Make separate calls for unrelated asks."),
+]
+
+FilesParam = Annotated[
+    list[str] | None,
+    Field(
+        description=(
+            "Files to start from, absolute or relative to repo_root. The worker widens scope only when they are "
+            "not enough; omit for a repository-wide task."
+        )
+    ),
+]
+
+ExtraRootsParam = Annotated[
+    list[str] | None,
+    Field(
+        description=(
+            "Extra directories the run needs, absolute or relative to repo_root (a relative one must stay inside "
+            "it). Read-only tools may read them; build, validate and reverse_engineer may also write them."
+        )
+    ),
+]
+
+def _timeout_text(default: str) -> str:
+    return (
+        f"Run budget in seconds, at least {MIN_TIMEOUT_SECONDS}. Omit it for {default}; a short timeout kills "
+        "the run, and Dobby returns as soon as the worker finishes."
+    )
+
+
+TimeoutParam = Annotated[int, Field(description=_timeout_text("the tool default"))]
+OptionalTimeoutParam = Annotated[
+    int | None,
+    Field(
+        description=_timeout_text(
+            f"the tool default ({MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds for a multi-agent review)"
+        )
+    ),
+]
+
+DangerParam = Annotated[
+    bool,
+    Field(
+        description=(
+            "Codex only, for build and reverse_engineer only: run without a sandbox (danger-full-access). "
+            "Rejected for every other tool and with provider gemini."
+        )
+    ),
+]
+
+TaskIdParam = Annotated[str, Field(description="A task_id returned by start_run or listed by list_runs.")]
+
+
+ReviewAgentsParam = Annotated[
+    list[ReviewAgent] | None,
+    BeforeValidator(parse_review_agents_input),
+    Field(
+        description=(
+            "Review lenses to run. Only used for `review`, or for `start_run` when `tool` is `review`. "
+            f"Supported values: {SUPPORTED_REVIEW_AGENTS_TEXT}."
+        ),
+        examples=[
+            ["correctness"],
+            ["correctness", "regression", "architecture"],
+        ],
+    ),
+]
+
+# Optional in the published schema on purpose: a missing choice is rejected by
+# Dobby with the live options in the message, which a schema error cannot carry.
+ProviderParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "REQUIRED. Which worker CLI runs the task: "
+            + " or ".join(f"`{p.value}`" for p in Provider)
+            + ". There is no default. Call list_models to see current options."
+        ),
+        examples=[p.value for p in Provider],
+    ),
+]
+
+ModelParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "REQUIRED. A model ID from the chosen provider's live catalog (for gemini, the model family without "
+            "an effort suffix). There is no default. Call list_models for current IDs and the suggested one."
+        )
+    ),
+]
+
+ReasoningEffortParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            f"Optional reasoning effort; defaults to `{DEFAULT_REASONING_EFFORT}`. Supported levels depend on "
+            "the model (see list_models). Lower it for easy, well-scoped work; raise it for hard, "
+            "ambiguous, or high-stakes tasks."
+        )
+    ),
+]
+
+
+def _validate_repo_root_param(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("repo_root must not be empty")
+    if not Path(normalized).expanduser().is_absolute():
+        raise ValueError("repo_root must be an absolute path")
+    return normalized
+
+
+RepoRootParam = Annotated[
+    str,
+    AfterValidator(_validate_repo_root_param),
+    Field(
+        description=(
+            "Absolute path to the top level of the target git worktree, not a directory inside it. "
+            "Always pass the caller's active repository root; Dobby deliberately has no implicit repo fallback."
+        )
+    ),
+]
+
+
+IgnoredRepoRootParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional and ignored. Model catalogs do not depend on a repository; this is accepted only so "
+            "callers that pass repo_root to every Dobby tool are not rejected."
+        )
+    ),
+]
+
+
+def _assets_root() -> Path:
+    return Path(__file__).resolve().parent / "assets"
+
+
+def _effective_start_run_timeout(
+    tool: ToolName,
+    timeout_seconds: int | None,
+    agents: list[ReviewAgent] | None,
+) -> int:
+    if timeout_seconds is not None:
+        return timeout_seconds
+    if tool == ToolName.REVIEW and review_uses_orchestrator(agents):
+        return MULTI_AGENT_REVIEW_TIMEOUT_SECONDS
+    return DEFAULT_TOOL_TIMEOUT_SECONDS[tool]
+
+
+def _recommended_timeout_phrase(tool: ToolName) -> str:
+    """Render a tool's default budget for its published description.
+
+    The number is interpolated from DEFAULT_TOOL_TIMEOUT_SECONDS so the tool
+    prose cannot restate a stale value.
+    """
+    seconds = DEFAULT_TOOL_TIMEOUT_SECONDS[tool]
+    if seconds % 60 == 0:
+        return f"Recommended timeout: {seconds // 60} minutes ({seconds}s)."
+    return f"Recommended timeout: {seconds} seconds."
+
+
+def _reject_unknown_tool_arguments(server: MCPServer) -> None:
+    """Make a misspelled argument an error instead of a silent default.
+
+    The SDK builds each tool's argument model with Pydantic's default
+    ``extra="ignore"`` (python-sdk #3067), so a caller who writes ``file=[...]``
+    instead of ``files=[...]`` has it dropped and unknowingly gets a whole-repo
+    run. Dobby's arguments materially change scope, cost, and permissions, so
+    an unknown name should fail loudly. Also republishes each tool's input
+    schema so ``additionalProperties: false`` is visible to clients rather than
+    only enforced server-side.
+    """
+    for tool in server._tool_manager.list_tools():
+        arg_model = tool.fn_metadata.arg_model
+        if arg_model.model_config.get("extra") == "forbid":
+            continue
+        arg_model.model_config["extra"] = "forbid"
+        arg_model.model_rebuild(force=True)
+        tool.parameters = arg_model.model_json_schema(by_alias=True)
+
+
+def create_catalogs() -> CatalogService:
+    return CatalogService(
+        {
+            Provider.CODEX: lambda: load_codex_catalog(worker_binary(Provider.CODEX)),
+            Provider.GEMINI: lambda: load_gemini_catalog(worker_binary(Provider.GEMINI)),
+        }
+    )
+
+
+def create_runner() -> DobbyRunner:
+    assets_root = _assets_root()
+    return DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+        codex_binary=worker_binary(Provider.CODEX),
+        agy_binary=worker_binary(Provider.GEMINI),
+    )
+
+
+def _request_from_params(
+    *,
+    prompt: str,
+    repo_root: str,
+    files: list[str] | None = None,
+    important_context: ImportantContextParam = "",
+    # No default on purpose: every tool passes its own resolved budget, so a
+    # fallback here would be unreachable in production yet free to drift.
+    timeout_seconds: int,
+    extra_roots: list[str] | None = None,
+    catalogs: CatalogService,
+    provider: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    agents: list[ReviewAgent] | None = None,
+    danger: bool = DEFAULT_DANGER,
+) -> InvocationRequest:
+    chosen_provider, chosen_model, chosen_effort = catalogs.choose(provider, model, reasoning_effort)
+    return InvocationRequest(
+        prompt=prompt,
+        repo_root=repo_root,
+        files=files or [],
+        important_context=important_context or None,
+        timeout_seconds=timeout_seconds,
+        extra_roots=extra_roots or [],
+        provider=chosen_provider,
+        model=chosen_model,
+        # Left unset when the caller did not pass one, so request.json records
+        # what was asked and the runner applies the single default.
+        reasoning_effort=chosen_effort if reasoning_effort else None,
+        agents=agents or [],
+        danger=danger,
+    )
+
+
+def _progress_token_from_ctx(ctx: Context | None) -> str | int | None:
+    if ctx is None or ctx._request_context is None:
+        return None
+    # MCP SDK 2.x: request `_meta` is a `RequestParamsMeta` TypedDict keyed by
+    # the snake_case protocol field, not a model with a camelCase attribute.
+    meta = ctx.request_context.meta
+    if meta is None:
+        return None
+    token = meta.get("progress_token")
+    if token is None:
+        return None
+    return token
+
+
+def _build_event_sink(ctx: Context | None):
+    """Return an async sink that forwards ACP events as MCP progress notifications.
+
+    Returns ``None`` when there is no caller-side progressToken, which keeps
+    runs silent for clients that never asked for streaming. The full
+    structured event lives in ``_meta.acpEvent`` on each notification; the
+    short ``message`` field carries a human-readable summary so even clients
+    that ignore ``_meta`` see something useful.
+    """
+    progress_token = _progress_token_from_ctx(ctx)
+    if progress_token is None or ctx is None:
+        return None
+
+    session = ctx.request_context.session
+
+    async def sink(event: dict, count: int) -> None:
+        message = event.get("title") or event.get("type")
+        params = mcp_types.ProgressNotificationParams(
+            progress_token=progress_token,
+            progress=float(count),
+            message=message if isinstance(message, str) else None,
+            _meta={"acpEvent": event},
+        )
+        await session.send_notification(mcp_types.ProgressNotification(params=params))
+
+    return sink
+
+
+def _build_wait_event_sink(ctx: Context | None):
+    """Sink for ``wait_run`` — same shape as the worker sink, but tagged per task.
+
+    MCP requires ``progress`` to be strictly monotonic per ``progressToken``.
+    A single ``wait_run`` may forward events from multiple background runs,
+    each with its own per-run counter starting at 1, so we maintain a
+    wait-run-level counter that increments across every event regardless of
+    which task it came from.
+    """
+    progress_token = _progress_token_from_ctx(ctx)
+    if progress_token is None or ctx is None:
+        return None
+
+    session = ctx.request_context.session
+    counter = [0]
+
+    async def sink(event: dict, count: int, task_id: str) -> None:
+        counter[0] += 1
+        message = event.get("title") or event.get("type")
+        params = mcp_types.ProgressNotificationParams(
+            progress_token=progress_token,
+            progress=float(counter[0]),
+            message=message if isinstance(message, str) else None,
+            _meta={
+                "acpEvent": event,
+                "taskId": task_id,
+                "perTaskCount": count,
+            },
+        )
+        await session.send_notification(mcp_types.ProgressNotification(params=params))
+
+    return sink
+
+
+def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> ModelListResponse:
+    listed = []
+    for provider in providers:
+        try:
+            catalog = catalogs.get(provider)
+        except CatalogError as exc:
+            listed.append(ProviderModels(provider=provider, error=str(exc)))
+            continue
+        listed.append(
+            ProviderModels(
+                provider=provider,
+                suggested_model=catalog.suggested_model,
+                models=[
+                    ModelInfo(model=o.model, reasoning_efforts=list(o.efforts), description=o.description)
+                    for o in catalog.models
+                ],
+            )
+        )
+    return ModelListResponse(default_reasoning_effort=DEFAULT_REASONING_EFFORT, providers=listed)
+
+
+def create_server(
+    *,
+    catalogs: CatalogService | None = None,
+    advertise_catalog: bool = False,
+) -> MCPServer:
+    """Build the server.
+
+    ``advertise_catalog`` reads the live catalogs now, concurrently and for at
+    most ``STARTUP_CATALOG_TIMEOUT_SECONDS``, so the options appear in the
+    server instructions. It runs worker CLIs, so only ``main`` asks for it.
+    """
+    return _build_server(catalogs=catalogs, advertise_catalog=advertise_catalog)[0]
+
+
+def _build_server(
+    *,
+    catalogs: CatalogService | None = None,
+    advertise_catalog: bool,
+) -> tuple[MCPServer, DobbyRunner, BackgroundRunManager]:
+    """The server, with the runner and background-run manager that shutdown needs to stop its runs."""
+    runner = create_runner()
+    catalogs = catalogs or create_catalogs()
+    options = (
+        " Model options when this server started (list_models is current):\n"
+        + catalogs.describe_at_startup(STARTUP_CATALOG_TIMEOUT_SECONDS)
+        if advertise_catalog
+        else ""
+    )
+    background_runs = BackgroundRunManager(runner)
+    server = MCPServer(
+        "dobby-subagent-mcp",
+        version=__version__,
+        instructions=(
+            "Delegate one scoped task to a worker CLI, Codex (codex exec) or Gemini (Antigravity agy, macOS "
+            "only), and get a structured result. Every worker call and start_run must name provider and model; "
+            "neither has a default, and list_models shows the current options. Pass the absolute path of the "
+            "top level of the caller's active git worktree as repo_root on every call except list_models; Dobby "
+            "never guesses it. "
+            "Use each tool's default timeout_seconds or longer: a short timeout kills the run. Review is direct "
+            "with zero or one lens; two or more canonical lenses fan out to one subagent each (Codex multi-agent "
+            "v2 or Gemini agy subagents). Multi-agent start_run defaults to "
+            f"{MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds when timeout_seconds is omitted. For long review, "
+            "research, build, validate or reverse_engineer work, prefer start_run plus wait_run, and wait for "
+            "each start_run to return its task_id before looking that run up; independent start_run calls may "
+            "run in parallel. wait_run returns when the first run finishes or its own timeout_seconds elapses; "
+            "re-call it as wait_run(task_ids=<the returned pending_task_ids>) until that list is empty. To keep "
+            "working instead of blocking, a Claude Code caller can schedule get_run polls with /loop or "
+            "ScheduleWakeup. get_run and list_runs peek without blocking and recover task ids after a "
+            "caller-side timeout. cancel_run(repo_root, task_id) stops a background run and returns it as "
+            "get_run would, with stop_reason cancelled. Runs accept no further input once started. In "
+            "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
+            "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent."
+        )
+        + options,
+    )
+
+    @server.tool(
+        name="plan",
+        structured_output=True,
+        description=(
+            "Break down a task and propose a scoped plan. Read-only. "
+            f"{_recommended_timeout_phrase(ToolName.PLAN)}"
+        ),
+    )
+    @_report_input_errors
+    async def plan(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.PLAN],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        return await runner.run(ToolName.PLAN, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="research",
+        structured_output=True,
+        description=(
+            "Investigate code, docs and context, and report findings with evidence. Read-only; uses the "
+            "fetchaller MCP server for web research when it is configured. "
+            f"{_recommended_timeout_phrase(ToolName.RESEARCH)}"
+        ),
+    )
+    @_report_input_errors
+    async def research(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.RESEARCH],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        return await runner.run(ToolName.RESEARCH, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="brainstorm",
+        structured_output=True,
+        description=(
+            "Evaluate an idea, scope an MVP, and recommend whether it is worth building. Read-only; uses the "
+            "fetchaller MCP server for outside evidence when it is configured. "
+            f"{_recommended_timeout_phrase(ToolName.BRAINSTORM)}"
+        ),
+    )
+    @_report_input_errors
+    async def brainstorm(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.BRAINSTORM],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        return await runner.run(ToolName.BRAINSTORM, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="build",
+        structured_output=True,
+        description=(
+            "Implement a change, run focused verification, and report the changed files with diffs. "
+            "Workspace-write; commits are forbidden. "
+            f"{_recommended_timeout_phrase(ToolName.BUILD)}"
+        ),
+    )
+    @_report_input_errors
+    async def build(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.BUILD],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        danger: DangerParam = DEFAULT_DANGER,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            danger=danger,
+        )
+        return await runner.run(ToolName.BUILD, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="validate",
+        structured_output=True,
+        description=(
+            "Run the repository's existing build, test or lint commands and report the results. "
+            "Workspace-write so tools can write their outputs; source edits and commits are forbidden. "
+            f"{_recommended_timeout_phrase(ToolName.VALIDATE)}"
+        ),
+    )
+    @_report_input_errors
+    async def validate(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.VALIDATE],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        return await runner.run(ToolName.VALIDATE, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="review",
+        structured_output=True,
+        description=(
+            "Review code, read-only. Zero or one lens reviews directly; two or more canonical lenses fan out "
+            "to one specialist subagent per lens (Codex multi-agent v2 or Gemini agy subagents), each given its "
+            "scope by Dobby through its own private agent definition rather than by the orchestrating parent. "
+            "Dobby builds each lens's manifest entry from private Codex session rollouts or agy transcripts "
+            "it verifies itself, and returns only verified child findings. In review_details, "
+            "manifest_validated proves the evidence is intact and coverage_complete proves every selected lens "
+            f"completed. Defaults to {DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.REVIEW]} seconds, "
+            f"or {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds for multi-agent review, "
+            "when timeout_seconds is omitted."
+        ),
+    )
+    @_report_input_errors
+    async def review(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: OptionalTimeoutParam = None,
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        agents: ReviewAgentsParam = None,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        # Same default as start_run: a multi-agent fan-out through the same
+        # orchestrator needs the same budget whichever entry point launched it.
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=_effective_start_run_timeout(
+                ToolName.REVIEW, timeout_seconds, agents
+            ),
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            agents=agents,
+        )
+        return await runner.run(ToolName.REVIEW, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="reverse_engineer",
+        structured_output=True,
+        description=(
+            "Investigate binaries with reverse-engineering tooling, using the Ghidra MCP server when it is "
+            "configured; reverse_engineer_details.ghidra reports what was used. Workspace-write. "
+            f"{_recommended_timeout_phrase(ToolName.REVERSE_ENGINEER)}"
+        ),
+    )
+    @_report_input_errors
+    async def reverse_engineer(
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: TimeoutParam = DEFAULT_TOOL_TIMEOUT_SECONDS[ToolName.REVERSE_ENGINEER],
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        danger: DangerParam = DEFAULT_DANGER,
+        ctx: Context | None = None,
+    ) -> ToolResponse:
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            danger=danger,
+        )
+        return await runner.run(ToolName.REVERSE_ENGINEER, request, event_sink=_build_event_sink(ctx))
+
+    @server.tool(
+        name="start_run",
+        structured_output=True,
+        description=(
+            "Start any worker tool in the background, with that tool's parameters, and return at once with a "
+            "task_id (an AsyncRunHandle). Wait for this call to return before looking the run up; independent "
+            "start_run calls may run in parallel. Then use wait_run(task_id=...) for one run or "
+            "wait_run(task_ids=[...]) to be woken by whichever finishes first, get_run or list_runs for a "
+            "non-blocking peek, and cancel_run to stop it. An omitted timeout_seconds means the tool's own "
+            f"default. Multi-agent review defaults to {MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds."
+        ),
+    )
+    @_report_input_errors
+    async def start_run(
+        tool: Annotated[ToolName, Field(description="The worker tool to run in the background.")],
+        prompt: PromptParam,
+        repo_root: RepoRootParam,
+        files: FilesParam = None,
+        important_context: ImportantContextParam = "",
+        timeout_seconds: OptionalTimeoutParam = None,
+        extra_roots: ExtraRootsParam = None,
+        provider: ProviderParam = None,
+        model: ModelParam = None,
+        reasoning_effort: ReasoningEffortParam = None,
+        agents: ReviewAgentsParam = None,
+        danger: DangerParam = DEFAULT_DANGER,
+        ctx: Context | None = None,
+    ) -> AsyncRunHandle:
+        effective_timeout_seconds = _effective_start_run_timeout(
+            tool,
+            timeout_seconds,
+            agents,
+        )
+        request = await asyncio.to_thread(
+            _request_from_params,
+            catalogs=catalogs,
+            provider=provider,
+            prompt=prompt,
+            repo_root=repo_root,
+            files=files,
+            important_context=important_context,
+            timeout_seconds=effective_timeout_seconds,
+            extra_roots=extra_roots,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            agents=agents,
+            danger=danger,
+        )
+        spec = runner.prepare(tool, request)
+        return background_runs.start(spec)
+
+    @server.tool(
+        name="list_models",
+        structured_output=True,
+        description=(
+            "List each provider's models, their reasoning efforts and the suggested model, read live from "
+            "`codex debug models` and `agy models` and cached for 10 minutes. Use it to choose provider and "
+            "model for a worker tool or start_run. A provider whose catalog cannot be read reports why in error."
+        ),
+    )
+    @_report_input_errors
+    async def list_models(
+        provider: Annotated[
+            str | None, Field(description="`codex` or `gemini` to list one provider; omit for both.")
+        ] = None,
+        repo_root: IgnoredRepoRootParam = None,
+    ) -> ModelListResponse:
+        wanted = catalogs.providers
+        if provider:
+            wanted = (catalogs.resolve_provider(provider, show_options=False),)
+        return await asyncio.to_thread(_list_models, catalogs, wanted)
+
+    @server.tool(
+        name="get_run",
+        structured_output=True,
+        description=(
+            "Non-blocking: return a run's state (running, finished, unknown or not_found) and, once finished, "
+            "its final ToolResponse in result. Reads .dobby/runs when the run is not live in this server, so it "
+            "also recovers results after a blocking call timed out or the server restarted."
+        ),
+    )
+    @_report_input_errors
+    async def get_run(
+        task_id: TaskIdParam,
+        repo_root: RepoRootParam,
+        ctx: Context | None = None,
+    ) -> RunLookupResponse:
+        resolved_repo_root = resolve_repo_root(repo_root)
+        return background_runs.get(resolved_repo_root, task_id)
+
+    @server.tool(
+        name="wait_run",
+        structured_output=True,
+        description=(
+            "Call after start_run to block until a background run finishes. Pass task_id for one run, "
+            "task_ids=[...] to return when the FIRST of several finishes, or neither to wait on every run "
+            "live for the repo when called. Returns the get_run shape: on completion, state finished with "
+            "the run's final ToolResponse in result and pending_task_ids naming the others still running; on "
+            "timeout, state running with pending_task_ids, so call wait_run(task_ids=pending_task_ids) again "
+            "until it is empty. A run not live in this server is answered from its artifacts at once. Runs "
+            "are shielded from the waiter, so a cancelled or timed-out wait loses nothing. "
+            f"Default {DEFAULT_WAIT_RUN_TIMEOUT_SECONDS}s ({DEFAULT_WAIT_RUN_TIMEOUT_SECONDS // 60} min); "
+            f"clamped to [1, {MAX_WAIT_RUN_TIMEOUT_SECONDS:_}s / ~{MAX_WAIT_RUN_TIMEOUT_SECONDS / 3600:.1f}h], "
+            "matching Claude Code's MCP_TOOL_TIMEOUT default. Keep timeout_seconds below your MCP client's "
+            "tools/call ceiling: Claude Code's is ~28h; Codex CLI's is 300s unless "
+            "[mcp_servers.<id>].tool_timeout_sec raises it; other clients vary."
+        ),
+    )
+    @_report_input_errors
+    async def wait_run(
+        repo_root: RepoRootParam,
+        task_id: Annotated[str | None, Field(description="One run to wait for.")] = None,
+        task_ids: Annotated[
+            list[str] | None,
+            Field(description="Several runs; returns when the first finishes. Not with task_id, and not empty."),
+        ] = None,
+        timeout_seconds: Annotated[
+            int,
+            Field(
+                description=(
+                    f"Seconds to block before returning a running lookup; clamped to 1 to "
+                    f"{MAX_WAIT_RUN_TIMEOUT_SECONDS}."
+                )
+            ),
+        ] = DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
+        ctx: Context | None = None,
+    ) -> RunLookupResponse:
+        resolved_repo_root = resolve_repo_root(repo_root)
+        clamped = max(1, min(int(timeout_seconds), MAX_WAIT_RUN_TIMEOUT_SECONDS))
+        return await background_runs.wait(
+            resolved_repo_root,
+            task_id=task_id,
+            task_ids=task_ids,
+            timeout_seconds=clamped,
+            event_sink=_build_wait_event_sink(ctx),
+        )
+
+    @server.tool(
+        name="cancel_run",
+        structured_output=True,
+        description=(
+            "Cancel a background run this server started with start_run: kills its worker and everything "
+            "the worker started, writes a final result with status error and stop_reason cancelled, removes "
+            "its private runtime, and returns the run as get_run would. Cancelling an unknown or already "
+            "finished run changes nothing and says so in warnings."
+        ),
+    )
+    @_report_input_errors
+    async def cancel_run(
+        task_id: Annotated[str, Field(description="The task_id start_run returned for the run to stop.")],
+        repo_root: RepoRootParam,
+        ctx: Context | None = None,
+    ) -> RunLookupResponse:
+        resolved_repo_root = resolve_repo_root(repo_root)
+        return await background_runs.cancel(resolved_repo_root, task_id)
+
+    @server.tool(
+        name="list_runs",
+        structured_output=True,
+        description=(
+            "List a repository's most recent runs from .dobby/runs, newest first, with each run's task_id, "
+            "provider, tool, state, status, stop_reason and summary. Use it to recover a task_id after a "
+            "caller-side timeout."
+        ),
+    )
+    @_report_input_errors
+    async def list_runs(
+        repo_root: RepoRootParam,
+        limit: Annotated[int, Field(description="How many runs to return.")] = 10,
+        ctx: Context | None = None,
+    ) -> RunListResponse:
+        resolved_repo_root = resolve_repo_root(repo_root)
+        return background_runs.list(resolved_repo_root, limit=limit)
+
+    _reject_unknown_tool_arguments(server)
+    return server, runner, background_runs
+
+
+app = create_server()
+
+
+def main() -> None:
+    # Orphans of servers that died without cleaning up, in the background so
+    # initialize never waits for it.
+    start_startup_sweep(paths_module.private_runtime_base())
+    server, runner, background_runs = _build_server(advertise_catalog=True)
+    serve_stdio(server, runner, background_runs)
+
+
+if __name__ == "__main__":
+    main()
