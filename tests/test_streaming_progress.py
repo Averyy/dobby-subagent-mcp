@@ -1083,7 +1083,7 @@ async def test_a_wait_that_reaches_its_deadline_exactly_has_timed_out(monkeypatc
     worker = _Unfinished(exits_after=0.2)
 
     with pytest.raises(asyncio.TimeoutError):
-        await runner_module._wait_for_process(worker, 5.0, kill_process_group=True)
+        await runner_module._wait_for_process(worker, 5.0, kill_process_group=True, pipe_tasks=())
     assert worker.returncode is None
 
 
@@ -1092,7 +1092,7 @@ async def test_a_wait_that_times_out_stops_waiting_on_the_worker() -> None:
     worker = _Unfinished()
 
     with pytest.raises(asyncio.TimeoutError):
-        await runner_module._wait_for_process(worker, 0.05, kill_process_group=True)
+        await runner_module._wait_for_process(worker, 0.05, kill_process_group=True, pipe_tasks=())
     assert worker.wait_cancelled is True
 
 
@@ -1125,11 +1125,90 @@ async def test_an_exited_worker_whose_group_still_holds_its_pipes_has_the_group_
 
     monkeypatch.setattr(runner_module, "_kill_process_group", kill_group)
 
-    abandoned = await runner_module._wait_for_process(worker, 30.0, kill_process_group=True)
+    abandoned = await runner_module._wait_for_process(worker, 30.0, kill_process_group=True, pipe_tasks=())
 
     assert killed == [worker]
     # The kill released the pipes, so the wait completed rather than being abandoned.
     assert abandoned is False
+
+
+class _ExitedAtOnce:
+    """A worker whose ``wait()`` returns at exit, as since CPython gh-119710, whatever holds its pipes."""
+
+    pid = None
+    returncode = 0
+
+    async def wait(self) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_kill_closes_the_pipe", [True, False])
+async def test_an_exit_is_not_the_end_while_a_pipe_is_still_open(
+    monkeypatch: pytest.MonkeyPatch, group_kill_closes_the_pipe: bool
+) -> None:
+    """A completed ``wait()`` proves nothing about the pipes; only the pumps reaching EOF does.
+
+    Killing the group closes the pipe a member held, and the wait completes.
+    A descendant that left the group (setsid) keeps it open, and the wait is
+    abandoned so that the drain is bounded.
+    """
+    monkeypatch.setattr(runner_module, "_ORPHANED_GROUP_GRACE_SECONDS", 0.01)
+    pipe_closed = asyncio.Event()
+    pump = asyncio.create_task(pipe_closed.wait())
+    killed: list[object] = []
+
+    def kill_group(process) -> bool:  # type: ignore[no-untyped-def]
+        killed.append(process)
+        if group_kill_closes_the_pipe:
+            pipe_closed.set()
+        return True
+
+    monkeypatch.setattr(runner_module, "_kill_process_group", kill_group)
+    worker = _ExitedAtOnce()
+    try:
+        abandoned = await runner_module._wait_for_process(worker, 30.0, kill_process_group=True, pipe_tasks=(pump,))
+
+        assert killed == [worker]
+        assert abandoned is not group_kill_closes_the_pipe
+        # Waiting never cancels a pump; the caller drains it.
+        assert pump.done() is group_kill_closes_the_pipe
+    finally:
+        pump.cancel()
+
+
+@pytest.mark.asyncio
+async def test_without_a_session_an_open_pipe_is_abandoned_after_the_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing Dobby can kill holds the pipe, so after the grace the drain is bounded instead."""
+    monkeypatch.setattr(runner_module, "_ORPHANED_GROUP_GRACE_SECONDS", 0.2)
+    killed: list[object] = []
+
+    def kill_group(process) -> bool:  # type: ignore[no-untyped-def]
+        killed.append(process)
+        return True
+
+    monkeypatch.setattr(runner_module, "_kill_process_group", kill_group)
+    pipe_closed = asyncio.Event()
+    pump = asyncio.create_task(pipe_closed.wait())
+    try:
+        started = time.monotonic()
+        abandoned = await runner_module._wait_for_process(
+            _ExitedAtOnce(), 30.0, kill_process_group=False, pipe_tasks=(pump,)
+        )
+        assert abandoned is True
+        assert time.monotonic() - started < 10.0
+        assert killed == []
+        assert not pump.done()
+
+        pipe_closed.set()
+        await pump
+        abandoned = await runner_module._wait_for_process(
+            _ExitedAtOnce(), 30.0, kill_process_group=False, pipe_tasks=(pump,)
+        )
+        assert abandoned is False
+        assert killed == []
+    finally:
+        pump.cancel()
 
 
 class _WaitFails:

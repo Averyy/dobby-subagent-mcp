@@ -682,8 +682,11 @@ def _children(parent: int, needle: str) -> list[int]:
 
 
 def _slow_probes_scenario(world: _World) -> dict:
-    server = world.server(env={"FAKE_PROBE_SLEEP": "30", "DOBBY_TEST_STARTUP_CATALOG_TIMEOUT": "0.2"})
-    probes = wait_for(lambda: _children(server.process.pid, " models"), 5)
+    # The probes outlive every window below, so one seen late is still a live
+    # probe for shutdown to leave behind or not. The wait to see them is long
+    # because seven other scenarios start servers and fake CLIs at the same time.
+    server = world.server(env={"FAKE_PROBE_SLEEP": "60", "DOBBY_TEST_STARTUP_CATALOG_TIMEOUT": "0.2"})
+    probes = wait_for(lambda: _children(server.process.pid, " models"), 20)
     started = time.monotonic()
     os.kill(server.process.pid, signal.SIGTERM)
     exit_code = server.wait_exit(timeout=shutdown.WATCHDOG_SECONDS + 2)

@@ -88,8 +88,8 @@ _POST_TIMEOUT_IO_DRAIN_SECONDS = 1.0
 # notifications are dropped; events.jsonl and stdout.log still get everything.
 _EVENT_SINK_QUEUE_MAXSIZE = 1024
 # How often to notice that the direct child exited while a descendant still
-# holds its pipes (Process.wait() does not return until they close). A
-# normal exit completes the wait immediately and is never delayed by this.
+# holds its pipes. A normal exit, which closes them, completes the wait
+# immediately and is never delayed by this.
 _CHILD_EXIT_POLL_INTERVAL_SECONDS = 0.25
 _ORPHANED_GROUP_GRACE_SECONDS = 0.25
 _STALL_CHECK_INTERVAL_SECONDS = 15.0
@@ -912,35 +912,54 @@ class _EventEmitter:
                 self.live_queue.put_nowait(None)
 
 
+async def _exited_with_pipes_at_eof(
+    process,  # type: ignore[no-untyped-def]
+    pipe_tasks: tuple[asyncio.Task, ...],
+) -> int:
+    """The worker's exit status, once it has exited and ``pipe_tasks`` have read its pipes to EOF.
+
+    ``Process.wait()`` alone does not say the pipes closed: on Python 3.12 it
+    returns only once they have, but since CPython gh-119710 (in 3.13.16 and
+    3.14.8, not in 3.13.13 or 3.14.4) it returns as soon as the process
+    exits, while a descendant may still hold them. The pumps that read the
+    pipes finish only at EOF, whichever Python runs. Waiting on them never
+    cancels them; they belong to the caller.
+    """
+    returncode = await process.wait()
+    if pipe_tasks:
+        await asyncio.wait(pipe_tasks)
+    return returncode
+
+
 async def _wait_for_process(
     process,  # type: ignore[no-untyped-def]
     timeout: float,
     *,
     kill_process_group: bool,
+    pipe_tasks: tuple[asyncio.Task, ...],
 ) -> bool:
-    """Wait for the worker; return True when the wait was abandoned after a group kill.
+    """Wait for the worker; return True when the wait was abandoned with a pipe still open.
 
-    ``False`` means ``process.wait()`` completed, so the pipes reached EOF and
-    draining them cannot hang. ``True`` means a descendant still held them
-    after Dobby killed the session's process group.
+    ``False`` means the worker exited and ``pipe_tasks``, the pumps reading
+    its stdout and stderr, reached EOF, so draining them cannot hang.
+    ``True`` means a descendant still held a pipe after the worker exited:
+    after Dobby killed the session's process group, or, for a worker not
+    started in its own session, once a brief grace had passed.
     """
-    if not kill_process_group:
-        await asyncio.wait_for(process.wait(), timeout=timeout)
-        return False
     deadline = time.monotonic() + timeout
-    wait_task = asyncio.create_task(process.wait())
+    wait_task = asyncio.create_task(_exited_with_pipes_at_eof(process, pipe_tasks))
     try:
         while not wait_task.done():
             if getattr(process, "returncode", None) is not None:
-                # On Python 3.12 Process.wait() does not return while a
-                # descendant holds stdout/stderr open, even though the direct
-                # child already exited and process.returncode is set. Allow a
-                # brief grace period, then kill the session's process group.
+                # The direct child exited, but a descendant still holds
+                # stdout or stderr open. Allow a brief grace period, then
+                # kill the session's process group. Without one, nothing
+                # Dobby can do will close the pipe.
                 remaining = max(0.0, deadline - time.monotonic())
                 grace = min(_ORPHANED_GROUP_GRACE_SECONDS, remaining)
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(asyncio.shield(wait_task), timeout=grace)
-                if not wait_task.done():
+                if not wait_task.done() and kill_process_group:
                     _kill_process_group(process)
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(
@@ -1037,6 +1056,7 @@ async def _execute_process_with_streaming_logs(
                     process,
                     timeout,
                     kill_process_group=kill_process_group,
+                    pipe_tasks=(stdout_task, stderr_task),
                 )
             except asyncio.TimeoutError:
                 cleanup_timeout = _POST_TIMEOUT_IO_DRAIN_SECONDS
