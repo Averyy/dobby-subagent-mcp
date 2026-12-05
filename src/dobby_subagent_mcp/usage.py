@@ -3,7 +3,8 @@
 Codex reports them through ``codex app-server`` (``account/read``, then
 ``account/rateLimits/read``) for a ChatGPT sign-in; ``agy usage --json``
 reports Gemini's. Both have a 5-hour and a weekly window. Readings are
-cached for ``USAGE_TTL_SECONDS``.
+cached for ``USAGE_TTL_SECONDS``. A run's ``cost`` compares the reading its
+check used with a fresh one taken right after its worker exits.
 
 Only a limit the provider reports as used up refuses a run, before any
 worker starts. A reading that fails never blocks one: the run goes ahead
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
@@ -33,6 +35,9 @@ from dobby_subagent_mcp.models import Provider, ProviderUsage, UsageWindow
 
 USAGE_TTL_SECONDS = 60.0
 USAGE_COMMAND_TIMEOUT_SECONDS = 15.0
+# How long a finished run waits for the reading that measures what it used.
+# The reading itself goes on past this, and still refreshes the cache.
+USAGE_AFTER_RUN_WAIT_SECONDS = 10.0
 # A window with less than this much left draws a warning on every run.
 LOW_USAGE_PERCENT = 10
 _WINDOW_NAMES = {300: "5h", 1440: "daily", 10080: "weekly"}
@@ -265,8 +270,20 @@ def _resets(window: UsageWindow) -> str:
     return f" (resets {window.resets_at})" if window.resets_at else ""
 
 
+@dataclass(frozen=True)
+class UsageReading:
+    """A cached reading and when it was taken, on the service's clock."""
+
+    usage: ProviderUsage | None
+    taken_at: float
+
+
 class UsageService:
-    """Cache each provider's usage and refuse runs whose limit is used up."""
+    """Cache each provider's usage and refuse runs whose limit is used up.
+
+    Lock order: a caller holding the runner's registry lock may take
+    ``_lock``, never ``_loading``; nothing here takes the runner's.
+    """
 
     def __init__(
         self,
@@ -289,13 +306,37 @@ class UsageService:
                 cached = self._cache.get(provider)
                 if cached is not None and self._clock() - cached[0] < USAGE_TTL_SECONDS:
                     return cached[1]
-            try:
-                usage = self._loaders[provider]()
-            except (UsageError, CatalogError, OSError, ValueError) as exc:
-                usage = ProviderUsage(error=str(exc))
-            with self._lock:
-                self._cache[provider] = (self._clock(), usage)
-            return usage
+            return self._load(provider)
+
+    def reading(self, provider: Provider) -> UsageReading | None:
+        """The cached reading while it is fresh, else None. Never loads, so it never blocks for long."""
+        with self._lock:
+            cached = self._cache.get(provider)
+            if cached is not None and self._clock() - cached[0] < USAGE_TTL_SECONDS:
+                return UsageReading(cached[1], cached[0])
+        return None
+
+    def refresh(self, provider: Provider) -> ProviderUsage | None:
+        """A fresh reading, cached however fresh the last one was. Never raises."""
+        if provider not in self._loaders:
+            return None
+        with self._loading[provider]:
+            return self._load(provider)
+
+    def forget(self, provider: Provider) -> None:
+        """Drop the cached reading, so the next one is taken anew."""
+        with self._lock:
+            self._cache.pop(provider, None)
+
+    def _load(self, provider: Provider) -> ProviderUsage | None:
+        """Read and cache the provider's usage; the caller holds its ``_loading`` lock."""
+        try:
+            usage = self._loaders[provider]()
+        except (UsageError, CatalogError, OSError, ValueError) as exc:
+            usage = ProviderUsage(error=str(exc))
+        with self._lock:
+            self._cache[provider] = (self._clock(), usage)
+        return usage
 
     def check(self, provider: Provider) -> list[str]:
         """Warnings for a run on ``provider``; an InvocationValidationError when its limit is used up."""

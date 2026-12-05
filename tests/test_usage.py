@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -439,6 +440,80 @@ def test_a_failed_reading_is_reported_and_cached_not_raised(error: Exception) ->
 def test_a_provider_without_a_reader_has_no_usage() -> None:
     assert UsageService({}).get(Provider.CODEX) is None
     assert UsageService({}).check(Provider.CODEX) == []
+    assert UsageService({}).refresh(Provider.CODEX) is None
+    assert UsageService({}).reading(Provider.CODEX) is None
+
+
+def _counting(clock: list[float]) -> tuple[UsageService, list[int]]:
+    loads: list[int] = []
+
+    def load() -> ProviderUsage:
+        loads.append(1)
+        return ProviderUsage(windows=[UsageWindow(window="5h", remaining_percent=100 - len(loads))])
+
+    return UsageService({Provider.CODEX: load}, clock=lambda: clock[0]), loads
+
+
+def test_a_reading_is_the_fresh_cached_one_and_never_loads() -> None:
+    now = [10.0]
+    service, loads = _counting(now)
+
+    assert service.reading(Provider.CODEX) is None
+    assert loads == []
+    usage = service.get(Provider.CODEX)
+    now[0] = 10.0 + USAGE_TTL_SECONDS - 1
+    assert service.reading(Provider.CODEX) == usage_module.UsageReading(usage, 10.0)
+    now[0] = 10.0 + USAGE_TTL_SECONDS
+    assert service.reading(Provider.CODEX) is None
+    assert loads == [1]
+
+
+def test_a_reading_never_waits_for_a_load_in_progress() -> None:
+    service, _loads = _counting([0.0])
+    service.get(Provider.CODEX)
+
+    # A load holds only its provider's loading lock while it reads.
+    with service._loading[Provider.CODEX]:
+        assert service.reading(Provider.CODEX) is not None
+
+
+def test_a_refresh_always_loads_and_caches_what_it_read() -> None:
+    now = [0.0]
+    service, loads = _counting(now)
+    first = service.get(Provider.CODEX)
+
+    refreshed = service.refresh(Provider.CODEX)
+
+    assert loads == [1, 1]
+    assert refreshed != first and refreshed.windows[0].remaining_percent == 98
+    assert service.get(Provider.CODEX) == refreshed
+    assert service.reading(Provider.CODEX) == usage_module.UsageReading(refreshed, 0.0)
+    assert loads == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "error", [UsageError("u"), CatalogError("c"), OSError("o"), ValueError("v")]
+)
+def test_a_failed_refresh_is_reported_and_cached_not_raised(error: Exception) -> None:
+    def load() -> ProviderUsage:
+        raise error
+
+    service = UsageService({Provider.GEMINI: load})
+
+    assert service.refresh(Provider.GEMINI) == ProviderUsage(error=str(error))
+    assert service.reading(Provider.GEMINI).usage == ProviderUsage(error=str(error))
+
+
+def test_forgetting_makes_the_next_check_read_again() -> None:
+    service, loads = _counting([0.0])
+    service.get(Provider.CODEX)
+
+    service.forget(Provider.CODEX)
+    service.forget(Provider.GEMINI)
+
+    assert service.reading(Provider.CODEX) is None
+    service.get(Provider.CODEX)
+    assert loads == [1, 1]
 
 
 def _service(usage: ProviderUsage | None) -> UsageService:
@@ -525,7 +600,7 @@ class _Background:
 
 def _wired_tools(monkeypatch: pytest.MonkeyPatch, usage: ProviderUsage | None) -> tuple[dict, _Recorder]:
     recorder = _Recorder()
-    monkeypatch.setattr(server_module, "create_runner", lambda: recorder)
+    monkeypatch.setattr(server_module, "create_runner", lambda usage=None: recorder)
     monkeypatch.setattr(server_module, "BackgroundRunManager", _Background)
     server = server_module.create_server(catalogs=static_catalogs(), usage=_service(usage))
     return {tool.name: tool for tool in server._tool_manager.list_tools()}, recorder
@@ -594,6 +669,15 @@ def test_list_models_reports_usage_even_when_the_catalog_fails() -> None:
     )
 
     assert (listed.providers[0].error, listed.providers[0].usage) == ("agy is not signed in", usage)
+
+
+def test_the_servers_runner_measures_runs_with_the_servers_own_usage_service() -> None:
+    service = _service(None)
+
+    _server, runner, _background = server_module._build_server(usage=service, advertise_catalog=False)
+
+    assert runner._usage is service
+    assert server_module.create_runner()._usage is None
 
 
 def test_launch_warnings_reach_every_persisted_response_once(tmp_path: Path) -> None:
@@ -686,6 +770,79 @@ def test_a_low_codex_limit_runs_with_a_warning_and_list_models_shows_it(harness,
     }
 
 
+def _hours_ahead() -> int:
+    """A reset time no run in the test can reach, so each window's use is measured."""
+    return int(time.time()) + 5 * 3600
+
+
+def _run_to_the_end(server: DobbyServer, groups: list[int], repo: Path, provider: str) -> tuple[dict, dict, dict]:
+    """(the response, result.json, get_run's result) of one plan run."""
+    result = server.result(
+        server.call("plan", {"prompt": "p", "repo_root": str(repo), "provider": provider, "model": MODELS[provider]}),
+        timeout=60,
+    )
+    for run_dir in (repo / ".dobby" / "runs").iterdir():
+        state = worker_state(run_dir)
+        if state is not None:
+            groups.append(state["pgid"])
+    persisted = json.loads(Path(result["artifact_paths"]["result_json"]).read_text(encoding="utf-8"))
+    looked_up = server.result(server.call("get_run", {"repo_root": str(repo), "task_id": result["task_id"]}))
+    return result, persisted, looked_up["result"]
+
+
+def test_a_codex_run_reports_what_it_cost_and_leaves_a_fresh_reading(harness, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    start, groups = harness
+    ledger = tmp_path / "ledger"
+    resets = _hours_ahead()
+    server = start(
+        FAKE_CODEX_USED_PERCENT="10", FAKE_CODEX_RUN_PERCENT="3", FAKE_USAGE_LEDGER=str(ledger),
+        FAKE_RESETS_AT=str(resets),
+    )
+    repo = init_repo(tmp_path / "repo")
+
+    result, persisted, looked_up = _run_to_the_end(server, groups, repo, "codex")
+    listed = server.result(server.call("list_models", {"provider": "codex"}))
+
+    assert result["status"] == "success", result
+    assert ledger.read_text(encoding="utf-8") == "codex\n"
+    cost = result["cost"]
+    assert cost["usage_windows"][0] == {
+        "window": "5h", "used_percent": 3, "remaining_percent": 87, "resets_at": usage_module._utc(resets),
+    }
+    assert cost["usage_windows"][1]["used_percent"] == 0
+    # The fake writes no rollout, so the stream's turn.completed is counted.
+    assert cost["tokens"] == {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": None}
+    assert (cost["tokens_complete"], cost["usage_note"], cost["concurrent_runs"]) == (True, None, False)
+    assert persisted["cost"] == cost == looked_up["cost"]
+    # The reading taken after the run, not the one from before it, though that is under a minute old.
+    assert listed["providers"][0]["usage"]["windows"][0]["remaining_percent"] == 87
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the gemini provider is macOS only")
+def test_a_gemini_run_reports_what_it_cost(harness, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    start, groups = harness
+    ledger = tmp_path / "ledger"
+    server = start(
+        FAKE_GEMINI_REMAINING="0.9", FAKE_GEMINI_RUN_FRACTION="0.04", FAKE_USAGE_LEDGER=str(ledger),
+        FAKE_RESETS_AT=str(_hours_ahead()),
+    )
+    repo = init_repo(tmp_path / "repo")
+
+    result, persisted, looked_up = _run_to_the_end(server, groups, repo, "gemini")
+    listed = server.result(server.call("list_models", {"provider": "gemini"}))
+
+    assert result["status"] == "success", result
+    cost = result["cost"]
+    assert [(w["window"], w["used_percent"], w["remaining_percent"]) for w in cost["usage_windows"]] == [
+        ("weekly", 0, 100), ("5h", 4, 86),
+    ]
+    # agy's input count leaves out its cache reads.
+    assert cost["tokens"] == {"input_tokens": 7, "cached_input_tokens": 4, "output_tokens": 2, "reasoning_tokens": 1}
+    assert (cost["tokens_complete"], cost["usage_note"], cost["concurrent_runs"]) == (True, None, False)
+    assert persisted["cost"] == cost == looked_up["cost"]
+    assert listed["providers"][0]["usage"]["windows"][1]["remaining_percent"] == 86
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the gemini provider is macOS only")
 def test_a_used_up_gemini_limit_refuses_the_run(harness, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     start, _groups = harness
@@ -710,3 +867,25 @@ def test_the_docs_restate_the_usage_threshold_and_cache_time() -> None:
     assert "Readings are cached for a minute" in readme
     assert "A window under 10% left lets the run go ahead with a warning" in readme
     assert "cached 1 min" in llms and "under 10% left runs with a warning" in llms
+
+
+def test_the_docs_describe_what_a_run_cost() -> None:
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    llms = (root / "llms.txt").read_text(encoding="utf-8")
+
+    assert usage_module.USAGE_AFTER_RUN_WAIT_SECONDS == 10
+    for document in (readme, llms):
+        assert "`cost`" in document and "whole percents" in document
+    assert "at most 10 seconds" in readme
+    assert "refreshed right after each run" in llms
+    server = server_module.create_server(catalogs=static_catalogs(), usage=_service(None))
+    assert (
+        "carries a warning. Every worker response's cost reports the tokens the run used and the share of each "
+        "usage window it took, in whole percents." in server.instructions
+    )
+    plan_output = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"].output_schema
+    assert set(plan_output["$defs"]["RunCost"]["properties"]) == {
+        "tokens", "tokens_complete", "usage_windows", "usage_note", "concurrent_runs",
+    }
+    assert "cost" in plan_output["properties"]

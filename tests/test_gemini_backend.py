@@ -41,6 +41,7 @@ from dobby_subagent_mcp.backends.gemini.command import (
 from dobby_subagent_mcp.acp_events import map_stream
 from dobby_subagent_mcp.backends.gemini.events import map_gemini_chunk, map_gemini_event
 from dobby_subagent_mcp.backends.gemini.results import read_outcome
+from dobby_subagent_mcp.backends.gemini.review import LensEvidence, ReviewEvidence
 from dobby_subagent_mcp.errors import InvocationValidationError, RunnerError
 from dobby_subagent_mcp.models import (
     Completeness,
@@ -51,9 +52,11 @@ from dobby_subagent_mcp.models import (
     ReviewOrchestrationProtocol,
     RunStatus,
     StopReason,
+    TokenUsage,
     ToolName,
     WorkerResult,
 )
+from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 from dobby_subagent_mcp.paths import create_run_artifacts
 from dobby_subagent_mcp.review_common import review_details_for_spec
 from dobby_subagent_mcp.server import create_runner
@@ -3579,3 +3582,77 @@ async def test_a_run_that_ended_on_its_own_without_a_result_is_not_salvaged(
     assert response.status == RunStatus.ERROR
     assert response.important_facts == []
     assert response.summary == "agy exited (1) without a result: AGY_ERROR: quota"
+
+
+def _tokens(input_tokens: int, cached: int = 0, output: int = 1, reasoning: int | None = None) -> TokenUsage:
+    return TokenUsage(
+        input_tokens=input_tokens, cached_input_tokens=cached, output_tokens=output, reasoning_tokens=reasoning
+    )
+
+
+def _evidence(*lenses: tuple[bool, TokenUsage | None]) -> ReviewEvidence:
+    """One lens per (started, tokens), in the order the definitions come."""
+    definitions = selected_review_agent_definitions(
+        [ReviewAgent.CORRECTNESS, ReviewAgent.SECURITY, ReviewAgent.REGRESSION][: len(lenses)]
+    )
+    return ReviewEvidence(
+        lenses=[
+            LensEvidence(definition, [f"{index}" * 8] if started else [], tokens=tokens)
+            for index, (definition, (started, tokens)) in enumerate(zip(definitions, lenses, strict=True))
+        ],
+        global_issues=[],
+    )
+
+
+def test_a_reviews_tokens_add_each_started_reviewer_to_the_parent() -> None:
+    evidence = _evidence((True, _tokens(10, 1, 2)), (True, _tokens(20, 2, 3)))
+
+    assert gemini_worker_module.review_tokens(_tokens(5, 0, 1, 4), evidence) == (_tokens(35, 3, 6), True)
+
+
+@pytest.mark.parametrize(
+    ("parent", "lenses", "complete"),
+    [
+        (None, ((True, _tokens(10)), (True, _tokens(20))), False),
+        (_tokens(5), ((True, _tokens(10)), (True, None)), False),
+        # A lens that never started used nothing, so it never leaves the count short.
+        (_tokens(5), ((True, _tokens(10)), (False, None)), True),
+    ],
+)
+def test_a_reviews_tokens_are_complete_only_with_the_parent_and_every_started_reviewer(
+    parent: TokenUsage | None, lenses: tuple, complete: bool
+) -> None:
+    tokens, counted_all = gemini_worker_module.review_tokens(parent, _evidence(*lenses))
+
+    assert counted_all is complete
+    expected = sum(part.input_tokens for part in (parent, *(t for _s, t in lenses)) if part is not None)
+    assert tokens is not None and tokens.input_tokens == expected
+
+
+def test_a_review_with_nothing_counted_has_no_tokens() -> None:
+    assert gemini_worker_module.review_tokens(None, _evidence((True, None), (False, None))) == (None, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "tokens", "complete"),
+    [
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_tokens": 5, "thinking_tokens": 1}, _tokens(15, 5, 2, 1), True),
+        (None, None, False),
+    ],
+)
+async def test_a_direct_gemini_run_counts_the_results_usage(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch, usage: dict | None, tokens, complete: bool
+) -> None:
+    repo = _repo(tmp_path)
+    fields = {"structured_output": _result_payload()}
+    if usage is not None:
+        fields["usage"] = usage
+    _fake_agy(monkeypatch, _FakeAgy(_stream(_result(**fields))))
+
+    response = await create_runner().run(ToolName.PLAN, _request(repo))
+
+    assert response.status == RunStatus.SUCCESS
+    assert (response.cost.tokens, response.cost.tokens_complete) == (tokens, complete)
+    # This runner has no usage service, so the run's share of the limits is not measured.
+    assert response.cost.usage_note == "Dobby had no reading of Gemini's usage from just before the run."

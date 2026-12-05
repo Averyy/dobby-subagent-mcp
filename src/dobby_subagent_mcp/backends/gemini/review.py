@@ -19,6 +19,7 @@ import stat
 import tomllib
 
 from dobby_subagent_mcp.backends.base import ReviewVerdict
+from dobby_subagent_mcp.backends.gemini.results import transcript_tokens
 from dobby_subagent_mcp.collections_util import _merge_preserving_order
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import write_private_text
@@ -33,6 +34,7 @@ from dobby_subagent_mcp.models import (
     ReviewExecutionEvidence,
     ReviewExecutionManifest,
     ReviewOrchestrationProtocol,
+    TokenUsage,
     WorkerResult,
 )
 from dobby_subagent_mcp.prompts import ReviewAssignment
@@ -137,6 +139,9 @@ class LensEvidence:
     integrity_issue: str | None = None
     coverage_issue: str | None = None
     reported_paths: tuple[str, ...] = ()
+    # The tokens the child's transcript records, whatever its verdict. Only
+    # the run's cost reads them: never status, integrity or coverage.
+    tokens: TokenUsage | None = None
 
     @property
     def status(self) -> ReviewAgentExecutionStatus:
@@ -511,6 +516,7 @@ def _read_child(lens: LensEvidence, home: Path, parent_id: str, assignment: Revi
     except (OSError, UnicodeDecodeError) as exc:
         lens.coverage_issue = f"no readable child transcript ({type(exc).__name__})"
         return
+    lens.tokens = transcript_tokens(text)
     messages: list[str] = []
     calls, corrupt_line = _model_tool_calls(text)
     for call in calls:

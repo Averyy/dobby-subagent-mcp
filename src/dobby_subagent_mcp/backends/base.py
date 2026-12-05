@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
-from dobby_subagent_mcp.models import ResolvedInvocation, ReviewDetails, StopReason, WorkerResult
+from dobby_subagent_mcp.models import ResolvedInvocation, ReviewDetails, StopReason, TokenUsage, WorkerResult
 from dobby_subagent_mcp.prompts import RenderedPrompt
 
 
@@ -113,6 +113,11 @@ class WorkerOutcome:
     # The run's ACP progress events, mapped from its whole stream: what the
     # shared readers (salvage, Ghidra activity) see of the run.
     events: tuple[dict[str, Any], ...] = ()
+    # Tokens the run's model calls used, a review's reviewers included; None
+    # when the provider reported none. Informational: nothing judges by it.
+    tokens: TokenUsage | None = None
+    # Every session the run started was counted, so ``tokens`` is not a lower bound.
+    tokens_complete: bool = False
 
 
 class WorkerBackend(Protocol):

@@ -12,6 +12,12 @@ record order, record types and keys.
 lens, taken from the orchestration prompt that Dobby rendered for the run.
 These are the strings Dobby passes to `_review_rollout_evidence`.
 
+`root-turn-completed.jsonl` is the `turn.completed` line the same run's
+`codex exec --json` printed on stdout, copied unchanged from its
+`stdout.log`. Its `usage` is the root thread's running total, equal to the
+last `token_count` total in the root rollout, so it shows that the stream
+and the rollout agree and that the stream leaves out the reviewers.
+
 ## What was changed
 
 - The home directory was replaced with `/home/user` and the time zone with
@@ -20,8 +26,11 @@ These are the strings Dobby passes to `_review_rollout_evidence`.
 - In `session_meta`, `creator_user_id`, `creator_account_id`, and the git
   commit and remote were replaced with placeholders, and
   `base_instructions.text` was omitted. Rate-limit `plan_type` was redacted.
-- Records that Dobby does not read (`_is_consumed_rollout_record` is false)
-  keep their keys and short values. Any string over 200 characters was
+- Records that the review evidence does not read
+  (`_is_consumed_rollout_record` is false) keep their keys and short values.
+  The `token_count` events among them keep their numbers unchanged: a run's
+  `cost` sums the last `info.total_token_usage` in each rollout
+  (`backends/codex/tokens.py`). Any string over 200 characters was
   replaced with `<omitted from fixture: N characters>`. That covers prompts,
   AGENTS.md text, skill lists, tool descriptions, command output with file
   contents, and encrypted reasoning.
@@ -53,8 +62,13 @@ These are the strings Dobby passes to `_review_rollout_evidence`.
   and in a completed `list_agents` snapshot. The correctness result appears
   in two snapshots, so the capture also covers duplicate deliveries of the
   same result.
+- Every rollout logs `event_msg` `token_count` events whose
+  `info.total_token_usage` is that thread's running total, so each file's
+  last one counts its session once: 135243, 104879 and 60267 input tokens
+  for the root and the two reviewers. The root's matches its `turn.completed`.
 
 The fixture is static on purpose. Tests in
 `tests/test_codex_v2_compatibility.py` run it through the production
 evidence path, tamper with copies of it, and check that the synthetic
 rollout writer still models every field the parser reads from it.
+`tests/test_run_cost.py` counts its tokens.

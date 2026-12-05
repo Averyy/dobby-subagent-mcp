@@ -20,13 +20,18 @@ import pytest
 import dobby_subagent_mcp.process as process_module
 import dobby_subagent_mcp.runner as runner_module
 from dobby_subagent_mcp import ownership
+from dobby_subagent_mcp.backends.base import RunExit, WorkerOutcome
+from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.models import (
     GhidraUsageMode,
     InvocationRequest,
+    Provider,
+    ProviderUsage,
     ResultArtifactState,
     StopReason,
     ToolName,
     ToolResponse,
+    UsageWindow,
 )
 from dobby_subagent_mcp.paths import private_runtime_root
 from dobby_subagent_mcp.review_agents import review_agent_assets_root
@@ -35,6 +40,7 @@ from dobby_subagent_mcp.runner import (
     ActiveRun,
     DobbyRunner,
 )
+from dobby_subagent_mcp.usage import USAGE_TTL_SECONDS, UsageReading, UsageService
 from stop_harness import (
     MODELS,
     init_repo,
@@ -367,6 +373,123 @@ async def test_recording_a_worker_before_the_runtime_exists_records_only_the_run
         assert (run.process.pid, run.private_root) == (4242, None)
     finally:
         runner._unregister_run(run)
+
+
+def _runner_with(home: Path, usage, codex_binary: str | None = None) -> DobbyRunner:  # type: ignore[no-untyped-def]
+    assets = Path(runner_module.__file__).resolve().parent / "assets"
+    return DobbyRunner(
+        prompts_root=assets / "prompts",
+        worker_schema_path=assets / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets),
+        codex_binary=codex_binary,
+        usage=usage,
+    )
+
+
+@pytest.mark.asyncio
+async def test_runs_on_the_same_provider_overlap_and_runs_on_another_do_not(world) -> None:
+    repo, runner, _home, _groups = world
+    first = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    try:
+        assert first.concurrent is False
+        other = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "gemini")))
+        assert (first.concurrent, other.concurrent) == (False, False)
+        second = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        assert (first.concurrent, second.concurrent, other.concurrent) == (True, True, False)
+    finally:
+        for run in runner.active_runs():
+            runner._unregister_run(run)
+
+
+@pytest.mark.asyncio
+async def test_a_settled_run_no_longer_overlaps_a_newcomer(world) -> None:
+    repo, runner, _home, _groups = world
+    settled = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    try:
+        settled.settled = True
+        newcomer = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        assert (settled.concurrent, newcomer.concurrent) == (False, False)
+        # Any run still measuring overlaps the next one.
+        latest = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        assert (settled.concurrent, newcomer.concurrent, latest.concurrent) == (False, True, True)
+    finally:
+        for run in runner.active_runs():
+            runner._unregister_run(run)
+
+
+@pytest.mark.asyncio
+async def test_measuring_a_run_settles_it_and_reports_its_overlap(world) -> None:
+    repo, runner, _home, _groups = world
+    run_exit = RunExit(exit_code=0, timeout_hit=False, stall_hit=False, duration_ms=1)
+    first = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    second = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    try:
+        cost = await runner._run_cost(first, run_exit, WorkerOutcome(worker_result=None), None, "why")
+        assert (cost.concurrent_runs, cost.usage_note, first.settled) == (True, "why", True)
+        lone = await runner._run_cost(second, run_exit, WorkerOutcome(worker_result=None), None, None)
+        assert lone.concurrent_runs is True
+        later = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        # Both earlier runs have settled: the newcomer overlaps neither.
+        assert later.concurrent is False
+        assert (await runner._run_cost(later, run_exit, WorkerOutcome(worker_result=None), None, None)).concurrent_runs is False
+    finally:
+        for run in runner.active_runs():
+            runner._unregister_run(run)
+
+
+@pytest.mark.asyncio
+async def test_a_run_starts_from_the_reading_its_check_used(world) -> None:
+    repo, runner, home, _groups = world
+    now = [100.0]
+    usage = ProviderUsage(windows=[UsageWindow(window="5h", remaining_percent=70)])
+    service = UsageService({Provider.CODEX: lambda: usage}, clock=lambda: now[0])
+    measured = _runner_with(home, service)
+
+    def spec():  # type: ignore[no-untyped-def]
+        return measured.prepare(ToolName.PLAN, _request(repo, "codex"))
+
+    unread = measured._register_run(spec())
+    service.get(Provider.CODEX)
+    checked = measured._register_run(spec())
+    now[0] = 100.0 + USAGE_TTL_SECONDS
+    stale = measured._register_run(spec())
+    unmeasured = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    try:
+        assert unread.usage_before is None
+        assert checked.usage_before == UsageReading(usage, 100.0)
+        assert stale.usage_before is None
+        assert unmeasured.usage_before is None
+    finally:
+        for run in (unread, checked, stale):
+            measured._unregister_run(run)
+        runner._unregister_run(unmeasured)
+
+
+class _RecordingUsage:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Provider]] = []
+
+    def reading(self, provider: Provider) -> None:
+        self.calls.append(("reading", provider))
+
+    def refresh(self, provider: Provider) -> None:
+        self.calls.append(("refresh", provider))
+
+    def forget(self, provider: Provider) -> None:
+        self.calls.append(("forget", provider))
+
+
+@pytest.mark.asyncio
+async def test_a_worker_launch_forgets_the_reading_even_when_it_fails(world, tmp_path: Path) -> None:
+    repo, _runner, home, _groups = world
+    usage = _RecordingUsage()
+    runner = _runner_with(home, usage, codex_binary=str(tmp_path / "no-such-codex"))
+
+    with pytest.raises(RunnerError, match="Codex executable not found"):
+        await runner.run(ToolName.PLAN, _request(repo, "codex"))
+
+    # Nothing measures a run whose worker never started.
+    assert usage.calls == [("reading", Provider.CODEX), ("forget", Provider.CODEX)]
 
 
 def test_finalizing_gives_up_when_another_thread_holds_the_lock(world) -> None:

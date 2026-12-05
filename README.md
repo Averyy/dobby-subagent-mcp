@@ -158,6 +158,18 @@ Both providers meter usage in a 5-hour window and a weekly window. `list_models`
 
 Before every worker call and `start_run`, Dobby checks the chosen provider. A used-up limit refuses the call before any worker starts, naming when each spent window resets, so the caller can switch provider or wait. A window under 10% left lets the run go ahead with a warning in its response. A reading that fails never blocks a run: the run goes ahead with a warning that its limits went unchecked. Dobby never spends Codex's free limit resets.
 
+#### What a run cost
+
+Every worker response reports `cost`:
+
+- `tokens`: what the run's model calls used, the same way for both providers: `input_tokens` (prompt-cache reads included), `cached_input_tokens`, `output_tokens` (reasoning included) and `reasoning_tokens`, which is null unless every session counted reports it. A multi-agent review counts its reviewers too: a Codex reviewer from the last running total in its private session rollout, an `agy` reviewer from the model calls its transcript records, which carry no reasoning count.
+- `tokens_complete: false` means part of the run went uncounted, so `tokens` is a lower bound: a run Dobby stopped on timeout or stall, whose last request is never reported; a session or reviewer whose usage could not be read; or a Gemini run stopped before `agy`'s final result.
+- `usage_windows`: for each window, `used_percent` (the percentage points the run took), `remaining_percent` and `resets_at`. Both providers report whole percents, so a short run often shows 0. `used_percent` is null when the window reset during the run, or when the earlier reading lacked that window.
+- `usage_note` says why `usage_windows` is null: the provider reports no limits for this sign-in (a Codex API key), a reading failed or took too long, or Dobby had no reading from just before the run.
+- `concurrent_runs: true` means another run on the same provider in this server overlapped the measurement, so `used_percent` includes its use. Use of the account elsewhere, such as another Dobby server or your own Codex or `agy` sessions, is not detected.
+
+The earlier reading is the one the run's check used, at most a minute old. The later one is taken fresh as soon as the worker exits, while Dobby reads the result and checks the repository, and the run waits for it at most 10 seconds. Both readings are account-wide, so other use of the same account in that time counts too. The later reading also replaces the cached one, so `list_models` shows it at once. `cost` is null when Dobby did not finish reading a launched worker: the run was refused or failed before launch, was cancelled, or failed inside Dobby. It is only reported: it never changes a run's status, completeness or stop reason.
+
 ### Defaults
 
 Any explicit `timeout_seconds` must be at least 300s.
@@ -203,7 +215,7 @@ A synchronous worker call can still hit the client's `tools/call` ceiling, so pr
 
 ## Results
 
-Worker tools return a `ToolResponse`: `task_id`, `tool`, `status` (`success` or `error`), `summary`, `completeness` (`full`, `partial` or `blocked`), `important_facts`, `next_steps`, `files_changed` (this run only), `file_diffs`, `artifact_paths`, `sandbox_violations`, `repo_root`, `exit_code`, `duration_ms`, `warnings`, `raw_output_available`, `provider`, `model`, `reasoning_effort`, `result_state`, `stop_reason`, plus `review_details` for `review` and `reverse_engineer_details` for `reverse_engineer`. `sandbox_violations` lists sandbox and permission problems the run hit, such as a declined command or a patch Codex could not apply, whatever its stop reason. A denial the worker hit does not by itself fail the run; the checks under `sandbox_violation` below do.
+Worker tools return a `ToolResponse`: `task_id`, `tool`, `status` (`success` or `error`), `summary`, `completeness` (`full`, `partial` or `blocked`), `important_facts`, `next_steps`, `files_changed` (this run only), `file_diffs`, `artifact_paths`, `sandbox_violations`, `repo_root`, `exit_code`, `duration_ms`, `warnings`, `raw_output_available`, `provider`, `model`, `reasoning_effort`, `result_state`, `stop_reason`, `cost` ([what the run cost](#what-a-run-cost)), plus `review_details` for `review` and `reverse_engineer_details` for `reverse_engineer`. `sandbox_violations` lists sandbox and permission problems the run hit, such as a declined command or a patch Codex could not apply, whatever its stop reason. A denial the worker hit does not by itself fail the run; the checks under `sandbox_violation` below do.
 
 A run Dobby stops on a timeout or stall before the worker answers still returns what its progress events show: the tail of the worker's narration and its last completed tool calls in `important_facts`, marked as reconstructed in `warnings`.
 

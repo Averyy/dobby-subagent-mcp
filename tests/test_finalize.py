@@ -36,8 +36,10 @@ from dobby_subagent_mcp.models import (
     ResolvedInvocation,
     ReviewAgent,
     ReviewDetails,
+    RunCost,
     RunStatus,
     StopReason,
+    TokenUsage,
     ToolName,
     WorkerResult,
 )
@@ -366,6 +368,38 @@ async def test_a_provider_stop_reason_survives_unless_dobby_stopped_the_run(tmp_
 
     assert (finished.stop_reason, finished.summary) == (StopReason.CANCELLED, "agy ended with status CANCELED")
     assert timed_out.stop_reason == StopReason.TIMEOUT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        WorkerOutcome(worker_result=_worker()),
+        WorkerOutcome(worker_result=None, error="boom"),
+        WorkerOutcome(worker_result=_worker(completeness=Completeness.PARTIAL)),
+    ],
+)
+async def test_cost_is_reported_as_it_is_and_never_judges_the_run(tmp_path: Path, outcome: WorkerOutcome) -> None:
+    cost = RunCost(
+        tokens=TokenUsage(input_tokens=5, cached_input_tokens=1, output_tokens=2, reasoning_tokens=None),
+        tokens_complete=False,
+        usage_note="Codex reports no usage limits for this sign-in.",
+        concurrent_runs=True,
+    )
+    spec = _spec(tmp_path)
+
+    with_cost = await finalize_run(
+        spec, _run(), outcome, write_guard=GUARD, baseline=_snapshot(), after=_snapshot(), baseline_dirty_contents={},
+        cost=cost,
+    )
+    without = await _finalize(spec, outcome)
+
+    assert with_cost.cost == cost and without.cost is None
+    assert with_cost.model_dump(exclude={"cost", "duration_ms"}) == without.model_dump(exclude={"cost", "duration_ms"})
+
+
+def test_a_run_without_a_worker_result_has_no_cost(tmp_path: Path) -> None:
+    assert blocked_response(_spec(tmp_path), "stopped", stop_reason=StopReason.CANCELLED).cost is None
 
 
 @pytest.mark.asyncio

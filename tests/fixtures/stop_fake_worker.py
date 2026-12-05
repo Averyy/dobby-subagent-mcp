@@ -10,11 +10,13 @@ seconds before answering.
 ``FAKE_IGNORE_TERM=1`` makes the worker and its grandchild ignore SIGTERM, so
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
 The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
-used and ``FAKE_GEMINI_REMAINING`` of Gemini's left.
+used and ``FAKE_GEMINI_REMAINING`` of Gemini's left; the run-cost knobs below
+make each finished worker run use some more.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -37,6 +39,47 @@ RESULT = {
 }
 
 
+# ---------------------------------------------------------------- run-cost knobs
+# All unset by default. ``FAKE_USAGE_LEDGER`` names a file each worker run
+# appends a line to when it exits normally; the usage probes then report
+# ``FAKE_CODEX_RUN_PERCENT`` more of Codex's 5-hour window used, and
+# ``FAKE_GEMINI_RUN_FRACTION`` less of Gemini's left, per line.
+# ``FAKE_RESETS_AT`` (epoch seconds) replaces every window's fixed reset time.
+def _ledger_lines() -> int:
+    ledger = os.environ.get("FAKE_USAGE_LEDGER")
+    if not ledger or not os.path.exists(ledger):
+        return 0
+    with open(ledger, encoding="utf-8") as handle:
+        return sum(1 for _line in handle)
+
+
+def _record_run_usage() -> None:
+    ledger = os.environ.get("FAKE_USAGE_LEDGER")
+    if ledger:
+        with open(ledger, "a", encoding="utf-8") as handle:
+            handle.write(f"{NAME}\n")
+
+
+def _codex_reset(fixed: int) -> int:
+    return int(os.environ.get("FAKE_RESETS_AT", fixed))
+
+
+def _agy_reset(fixed: str) -> str:
+    epoch = os.environ.get("FAKE_RESETS_AT")
+    if epoch is None:
+        return fixed
+    return datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+CODEX_RUN_PERCENT = int(os.environ.get("FAKE_CODEX_RUN_PERCENT", "0"))
+GEMINI_RUN_FRACTION = float(os.environ.get("FAKE_GEMINI_RUN_FRACTION", "0"))
+# What agy's result reports the run used.
+AGY_RESULT_USAGE = {
+    "input_tokens": 3, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 4, "total_tokens": 5,
+}
+# ---------------------------------------------------------------- end of run-cost knobs
+
+
 def _probe_pause() -> None:
     time.sleep(float(os.environ.get("FAKE_PROBE_SLEEP", "0")))
 
@@ -46,12 +89,12 @@ if NAME == "agy":
         print("agy 1.5.24")
         sys.exit(0)
     if ARGS[:1] == ["usage"]:
+        remaining = float(os.environ.get("FAKE_GEMINI_REMAINING", "1")) - GEMINI_RUN_FRACTION * _ledger_lines()
         print(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [{
             "name": "Gemini Models",
             "buckets": [
-                {"window": "weekly", "remaining_fraction": 1, "reset_time": "2026-12-10T21:36:41Z"},
-                {"window": "5h", "remaining_fraction": float(os.environ.get("FAKE_GEMINI_REMAINING", "1")),
-                 "reset_time": "2026-12-05T21:02:11Z"},
+                {"window": "weekly", "remaining_fraction": 1, "reset_time": _agy_reset("2026-12-10T21:36:41Z")},
+                {"window": "5h", "remaining_fraction": remaining, "reset_time": _agy_reset("2026-12-05T21:02:11Z")},
             ],
         }]}}}))
         sys.exit(0)
@@ -71,14 +114,14 @@ else:
         sys.exit(0)
     if ARGS[:1] == ["app-server"]:
         # Answers while stdin stays open, like the real app server.
-        used = int(os.environ.get("FAKE_CODEX_USED_PERCENT", "0"))
+        used = int(os.environ.get("FAKE_CODEX_USED_PERCENT", "0")) + CODEX_RUN_PERCENT * _ledger_lines()
         replies = {
             0: {"userAgent": "fake"},
             1: {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
             2: {"ordinaryUsageAllowed": used < 100, "rateLimits": {
                 "limitId": "codex",
-                "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1796515121},
-                "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1796941765},
+                "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": _codex_reset(1796515121)},
+                "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": _codex_reset(1796941765)},
                 "credits": {"hasCredits": False, "unlimited": False, "balance": "0"},
                 "rateLimitReachedType": "rate_limit_reached" if used >= 100 else None,
             }},
@@ -173,11 +216,12 @@ else:
 
 time.sleep(float(os.environ.get("FAKE_SILENCE", "60")))
 if NAME == "agy":
-    emit({"event": "result", "result": {"status": "SUCCESS", "structured_output": RESULT}})
+    emit({"event": "result", "result": {"status": "SUCCESS", "structured_output": RESULT, "usage": AGY_RESULT_USAGE}})
 else:
     with open(_arg_after("--output-last-message"), "w", encoding="utf-8") as handle:
         handle.write(json.dumps(RESULT))
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+_record_run_usage()
 log("normal exit")
 grandchild.terminate()
 sys.exit(0)

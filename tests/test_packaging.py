@@ -62,6 +62,7 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         f"{sdist_prefix}/tests/fixtures/codex-0.171-exec-jsonl/events.jsonl",
         f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/README.md",
         f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/expected_spawn_messages.json",
+        f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/root-turn-completed.jsonl",
         f"{sdist_prefix}/tests/fixtures/codex-0.171-v2-review/sessions/2026/12/04/"
         "rollout-2026-12-04T01-26-02-01a23fbb-30f2-7521-92ee-7886ceb2d80f.jsonl",
         f"{sdist_prefix}/tests/test_codex_v2_compatibility.py",
