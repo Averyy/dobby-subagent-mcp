@@ -146,6 +146,18 @@ Which to pick, as of December 2026, following OpenAI's and Google's own guidance
 
 Which effort level: higher levels reason longer, so they are slower and use more quota. `low` suits quick, well-scoped tasks; `medium`, Dobby's default outside `review`, balances speed and depth for everyday work; `high`, the `review` default, suits multi-step work, tracing logic across files, and reviews or security checks (OpenAI recommends it for reviewer agents, and it is Google's default for Neon and Hydrogen); `xhigh` is for hard problems where `high` falls short; Codex's `max` gives the single hardest task the most reasoning, which most tasks do not need.
 
+### Usage limits
+
+Both providers meter usage in a 5-hour window and a weekly window. `list_models` reports what is left of each as `usage`: `windows` (`window`, `remaining_percent`, `resets_at` in UTC), `limit_reached` and `error`. Readings are cached for a minute and spend no quota:
+
+| | `codex` | `gemini` |
+| --- | --- | --- |
+| Source | `codex app-server`: `account/read`, then `account/rateLimits/read` | `agy usage --json`, the Gemini group |
+| Used up | the backend withholds ordinary usage, names a reached limit, or a window is fully used, unless credits cover it | a window with nothing left |
+| No reading | an API-key sign-in, or a model provider that does not use Codex's sign-in (`usage` is null) | off macOS |
+
+Before every worker call and `start_run`, Dobby checks the chosen provider. A used-up limit refuses the call before any worker starts, naming when each spent window resets, so the caller can switch provider or wait. A window under 10% left lets the run go ahead with a warning in its response. A reading that fails never blocks a run: the run goes ahead with a warning that its limits went unchecked. Dobby never spends Codex's free limit resets.
+
 ### Defaults
 
 Any explicit `timeout_seconds` must be at least 300s.

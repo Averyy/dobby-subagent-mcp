@@ -458,6 +458,24 @@ class ModelInfo(BaseModel):
     )
 
 
+class UsageWindow(BaseModel):
+    window: str = Field(description="The limit's window: `5h`, `weekly`, or its length.")
+    remaining_percent: int = Field(ge=0, le=100, description="How much of the limit is left.")
+    resets_at: str | None = Field(
+        default=None, description="When the window resets, ISO 8601 UTC; null when the provider gives no time."
+    )
+
+
+class ProviderUsage(BaseModel):
+    windows: list[UsageWindow] = Field(default_factory=list)
+    limit_reached: bool = Field(
+        default=False, description="A limit is used up: Dobby refuses this provider's runs until it resets."
+    )
+    error: str | None = Field(
+        default=None, description="Why the usage could not be read; runs then go ahead unchecked."
+    )
+
+
 class ProviderModels(BaseModel):
     provider: Provider
     suggested_model: str | None = Field(
@@ -466,6 +484,13 @@ class ProviderModels(BaseModel):
     )
     models: list[ModelInfo] = Field(default_factory=list)
     error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")
+    usage: ProviderUsage | None = Field(
+        default=None,
+        description=(
+            "The provider's remaining usage limits, read within the last minute; null when it reports none, "
+            "as for Codex signed in with an API key."
+        ),
+    )
 
 
 class ModelListResponse(BaseModel):
@@ -518,6 +543,9 @@ class ResolvedInvocation(BaseModel):
     fetchaller_available: bool = False
     ghidra_available: bool = False
     artifacts: RunArtifacts
+    # Found before the run started, such as a usage limit running low; every
+    # response the run persists carries them.
+    launch_warnings: list[str] = Field(default_factory=list)
 
 
 class RepoSnapshot(BaseModel):

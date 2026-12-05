@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -224,9 +224,12 @@ class DobbyRunner:
         ownership.record_worker(run.private_root, pid, pid)
 
     # ------------------------------------------------------------ running
-    def prepare(self, tool: ToolName, request: InvocationRequest) -> ResolvedInvocation:
+    def prepare(
+        self, tool: ToolName, request: InvocationRequest, *, warnings: Sequence[str] = ()
+    ) -> ResolvedInvocation:
+        """Resolve a request; ``warnings``, found before the run, go into every response it persists."""
         ensure_not_recursive()
-        return self._resolve(tool, request)
+        return self._resolve(tool, request).model_copy(update={"launch_warnings": list(warnings)})
 
     async def run(
         self,
@@ -234,8 +237,9 @@ class DobbyRunner:
         request: InvocationRequest,
         *,
         event_sink: EventSink | None = None,
+        warnings: Sequence[str] = (),
     ) -> ToolResponse:
-        spec = self.prepare(tool, request)
+        spec = self.prepare(tool, request, warnings=warnings)
         return await self.run_resolved(spec, event_sink=event_sink)
 
     async def run_resolved(
@@ -745,8 +749,12 @@ def _persist(spec: ResolvedInvocation, response: ToolResponse) -> ToolResponse:
     cannot be written (a full disk, a directory a worker put there) fails
     the run too, but the caller still gets everything the response holds,
     its file changes and diffs included, and the failed response is written
-    in its place where the disk allows.
+    in its place where the disk allows. The run's launch warnings are added
+    first, so the caller and a later get_run both see them.
     """
+    response = response.model_copy(
+        update={"warnings": _merge_preserving_order(response.warnings, spec.launch_warnings)}
+    )
     try:
         write_run_artifact_json(
             spec.artifacts, spec.artifacts.result_json, response.model_dump(mode="json", by_alias=True)

@@ -43,12 +43,12 @@ class _RecordingRunner:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    async def run(self, tool, request, *, event_sink=None):
-        self.calls.append({"tool": tool, "request": request, "event_sink": event_sink})
+    async def run(self, tool, request, *, event_sink=None, warnings=()):
+        self.calls.append({"tool": tool, "request": request, "event_sink": event_sink, "warnings": list(warnings)})
         return _response(tool)
 
-    def prepare(self, tool, request):
-        self.calls.append({"tool": tool, "request": request, "prepared": True})
+    def prepare(self, tool, request, *, warnings=()):
+        self.calls.append({"tool": tool, "request": request, "prepared": True, "warnings": list(warnings)})
         return {"tool": tool, "request": request}
 
 

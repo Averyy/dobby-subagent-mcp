@@ -17,6 +17,7 @@ from dobby_subagent_mcp.backends.codex import command as codex_command_module
 from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
 from dobby_subagent_mcp.catalog import Catalog, CatalogService, ModelOption
 from dobby_subagent_mcp.models import RECURSION_GUARD_ENV, Provider
+from dobby_subagent_mcp.usage import UsageService
 
 
 def call_unless_blocked(call: Callable[[], object], fifo: Path, timeout: float = 10.0) -> object:
@@ -221,9 +222,15 @@ def static_catalogs() -> CatalogService:
     )
 
 
+def static_usage() -> UsageService:
+    """Providers that report no usage limits, so server tests never run a worker CLI to read them."""
+    return UsageService({provider: lambda: None for provider in Provider})
+
+
 @pytest.fixture(autouse=True)
 def _static_model_catalogs(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(server_module, "create_catalogs", static_catalogs)
+    monkeypatch.setattr(server_module, "create_usage", static_usage)
 
 
 @pytest.fixture(autouse=True)

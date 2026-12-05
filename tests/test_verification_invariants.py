@@ -467,7 +467,7 @@ def test_file_diffs_are_persisted_under_their_camelCase_aliases(tmp_path: Path) 
         file_diffs=[FileDiff(path="a.py", old_text="a", new_text="b")],
     )
 
-    runner_module._persist(SimpleNamespace(artifacts=artifacts), response)  # type: ignore[arg-type]
+    runner_module._persist(SimpleNamespace(artifacts=artifacts, launch_warnings=[]), response)  # type: ignore[arg-type]
 
     persisted = json.loads(artifacts.result_json.read_text(encoding="utf-8"))
     assert persisted["file_diffs"] == [{"path": "a.py", "oldText": "a", "newText": "b", "truncated": False}]
@@ -507,7 +507,7 @@ def test_the_failed_result_written_after_a_write_error_keeps_the_aliases(
 
     monkeypatch.setattr(runner_module, "write_run_artifact_json", fails_once)
 
-    failed = runner_module._persist(SimpleNamespace(artifacts=artifacts), response)  # type: ignore[arg-type]
+    failed = runner_module._persist(SimpleNamespace(artifacts=artifacts, launch_warnings=[]), response)  # type: ignore[arg-type]
 
     assert len(attempts) == 2
     persisted = json.loads(artifacts.result_json.read_text(encoding="utf-8"))

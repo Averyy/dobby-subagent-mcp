@@ -9,8 +9,8 @@ comes from the user's own CLI settings, falling back to the catalog's ordering.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -264,13 +264,25 @@ def _running_probes() -> list[subprocess.Popen]:
 
 
 def kill_catalog_probes() -> None:
-    """Kill every catalog CLI still running; its caller then sees a CatalogError."""
+    """Kill every catalog or usage CLI still running; its caller then sees an error."""
     for process in _running_probes():
         with suppress(OSError):
             process.kill()
 
 
-def _run_catalog_command(argv: list[str]) -> str:
+@contextmanager
+def tracked_probe(process: subprocess.Popen) -> Iterator[None]:
+    """Let a server shutting down kill ``process`` while it runs."""
+    with _probes_lock:
+        _probes.add(process)
+    try:
+        yield
+    finally:
+        with _probes_lock:
+            _probes.discard(process)
+
+
+def run_catalog_command(argv: list[str]) -> str:
     """Run a catalog command from a fresh empty private directory.
 
     Never the server's cwd, which is usually the user's repository: ``agy``
@@ -283,17 +295,13 @@ def _run_catalog_command(argv: list[str]) -> str:
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, cwd=neutral,
             )
-            with _probes_lock:
-                _probes.add(process)
-            try:
-                stdout, stderr = process.communicate(timeout=CATALOG_COMMAND_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-                raise
-            finally:
-                with _probes_lock:
-                    _probes.discard(process)
+            with tracked_probe(process):
+                try:
+                    stdout, stderr = process.communicate(timeout=CATALOG_COMMAND_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CatalogError(f"Could not run `{spelled}`: {exc}") from exc
     if process.returncode != 0:
@@ -303,13 +311,13 @@ def _run_catalog_command(argv: list[str]) -> str:
 
 
 def load_codex_catalog(binary: str) -> Catalog:
-    return parse_codex_catalog(_run_catalog_command([binary, "debug", "models"]), _configured_codex_model())
+    return parse_codex_catalog(run_catalog_command([binary, "debug", "models"]), _configured_codex_model())
 
 
 def load_gemini_catalog(binary: str) -> Catalog:
     if sys.platform != "darwin":
         raise CatalogError("the gemini provider is macOS only")
-    return parse_gemini_catalog(_run_catalog_command([binary, "models"]), _configured_gemini_label())
+    return parse_gemini_catalog(run_catalog_command([binary, "models"]), _configured_gemini_label())
 
 
 class CatalogService:

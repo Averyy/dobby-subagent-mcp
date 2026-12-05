@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from conftest import call_unless_blocked, static_catalogs
+from conftest import call_unless_blocked, static_catalogs, static_usage
 from dobby_subagent_mcp import catalog as catalog_module
 from dobby_subagent_mcp import server as server_module
 from dobby_subagent_mcp.catalog import (
@@ -410,7 +410,7 @@ def test_list_models_describes_a_model_by_its_purpose_else_its_name() -> None:
     catalog = parse_gemini_catalog(GEMINI_TEXT + "gemini-4-boron-low\tGemini 4 Boron (Low)\n")
     service = CatalogService({Provider.GEMINI: lambda: catalog})
 
-    listed = server_module._list_models(service, (Provider.GEMINI,))
+    listed = server_module._list_models(service, static_usage(), (Provider.GEMINI,))
 
     assert [(m.model, m.description) for m in listed.providers[0].models] == [
         ("gemini-4-neon", catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-neon"]),
@@ -561,7 +561,7 @@ def test_catalog_commands_run_in_a_neutral_empty_private_directory() -> None:
         "print(json.dumps([os.getcwd(), os.listdir('.'), stat.S_IMODE(os.stat('.').st_mode)]))"
     )
 
-    cwd, listing, mode = json.loads(catalog_module._run_catalog_command([sys.executable, "-c", script]))
+    cwd, listing, mode = json.loads(catalog_module.run_catalog_command([sys.executable, "-c", script]))
 
     assert Path(cwd).resolve() != Path.cwd().resolve()
     assert listing == []
@@ -574,7 +574,7 @@ def test_a_scratch_directory_that_cannot_be_removed_never_costs_the_catalog() ->
     # The CLI leaves a file where its directory was, so the removal fails.
     script = "import os; cwd = os.getcwd(); os.rmdir(cwd); open(cwd, 'w').close(); print(cwd)"
 
-    output = catalog_module._run_catalog_command([sys.executable, "-c", script])
+    output = catalog_module.run_catalog_command([sys.executable, "-c", script])
 
     left_behind = Path(output.strip())
     try:
@@ -589,7 +589,7 @@ def test_a_running_catalog_probe_is_killed_on_shutdown() -> None:
 
     def probe() -> None:
         try:
-            catalog_module._run_catalog_command([sys.executable, "-c", "import time; time.sleep(30)"])
+            catalog_module.run_catalog_command([sys.executable, "-c", "import time; time.sleep(30)"])
         except CatalogError as exc:
             outcome["error"] = exc
 
@@ -617,7 +617,7 @@ def test_a_timed_out_catalog_probe_is_killed_and_reported(monkeypatch: pytest.Mo
     monkeypatch.setattr(catalog_module, "CATALOG_COMMAND_TIMEOUT_SECONDS", 0.2)
 
     with pytest.raises(CatalogError, match="timed out after 0.2 seconds"):
-        catalog_module._run_catalog_command([sys.executable, "-c", "import time; time.sleep(30)"])
+        catalog_module.run_catalog_command([sys.executable, "-c", "import time; time.sleep(30)"])
     assert catalog_module._running_probes() == []
 
 
@@ -635,21 +635,21 @@ def test_a_failing_catalog_probe_reports_the_last_line_of_stderr_else_stdout(
     script = f"import sys; sys.stdout.write({stdout!r}); sys.stderr.write({stderr!r}); sys.exit(3)"
 
     with pytest.raises(CatalogError) as raised:
-        catalog_module._run_catalog_command([sys.executable, "-c", script])
+        catalog_module.run_catalog_command([sys.executable, "-c", script])
 
     assert str(raised.value).endswith(f"exited 3: {reported}")
 
 
 def test_a_missing_catalog_binary_is_a_catalog_error() -> None:
     with pytest.raises(CatalogError, match="Could not run"):
-        catalog_module._run_catalog_command(["/nonexistent/dobby-catalog-cli", "models"])
+        catalog_module.run_catalog_command(["/nonexistent/dobby-catalog-cli", "models"])
     assert catalog_module._running_probes() == []
 
 
 @pytest.mark.parametrize("platform, offered", [("darwin", True), ("linux", False)])
 def test_gemini_catalog_is_macos_only(monkeypatch: pytest.MonkeyPatch, platform: str, offered: bool) -> None:
     monkeypatch.setattr(catalog_module.sys, "platform", platform)
-    monkeypatch.setattr(catalog_module, "_run_catalog_command", lambda argv: GEMINI_TEXT)
+    monkeypatch.setattr(catalog_module, "run_catalog_command", lambda argv: GEMINI_TEXT)
     monkeypatch.setattr(catalog_module, "_configured_gemini_label", lambda: None)
 
     if offered:

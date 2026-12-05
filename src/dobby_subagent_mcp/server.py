@@ -51,6 +51,7 @@ from dobby_subagent_mcp.paths import PathResolutionError, resolve_repo_root
 from dobby_subagent_mcp.review_agents import review_agent_assets_root, review_uses_orchestrator
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.runner import DobbyRunner
+from dobby_subagent_mcp.usage import LOW_USAGE_PERCENT, UsageService, load_codex_usage, load_gemini_usage
 from dobby_subagent_mcp.shutdown import serve_stdio
 
 
@@ -326,6 +327,15 @@ def create_catalogs() -> CatalogService:
     )
 
 
+def create_usage() -> UsageService:
+    return UsageService(
+        {
+            Provider.CODEX: lambda: load_codex_usage(worker_binary(Provider.CODEX)),
+            Provider.GEMINI: lambda: load_gemini_usage(worker_binary(Provider.GEMINI)),
+        }
+    )
+
+
 def create_runner() -> DobbyRunner:
     assets_root = _assets_root()
     return DobbyRunner(
@@ -451,13 +461,16 @@ def _build_wait_event_sink(ctx: Context | None):
     return sink
 
 
-def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> ModelListResponse:
+def _list_models(
+    catalogs: CatalogService, usage: UsageService, providers: tuple[Provider, ...]
+) -> ModelListResponse:
     listed = []
     for provider in providers:
+        remaining = usage.get(provider)
         try:
             catalog = catalogs.get(provider)
         except CatalogError as exc:
-            listed.append(ProviderModels(provider=provider, error=str(exc)))
+            listed.append(ProviderModels(provider=provider, error=str(exc), usage=remaining))
             continue
         listed.append(
             ProviderModels(
@@ -467,6 +480,7 @@ def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> M
                     ModelInfo(model=o.model, reasoning_efforts=list(o.efforts), description=o.purpose or o.description)
                     for o in catalog.models
                 ],
+                usage=remaining,
             )
         )
     return ModelListResponse(
@@ -479,6 +493,7 @@ def _list_models(catalogs: CatalogService, providers: tuple[Provider, ...]) -> M
 def create_server(
     *,
     catalogs: CatalogService | None = None,
+    usage: UsageService | None = None,
     advertise_catalog: bool = False,
 ) -> MCPServer:
     """Build the server.
@@ -487,17 +502,19 @@ def create_server(
     most ``STARTUP_CATALOG_TIMEOUT_SECONDS``, so the options appear in the
     server instructions. It runs worker CLIs, so only ``main`` asks for it.
     """
-    return _build_server(catalogs=catalogs, advertise_catalog=advertise_catalog)[0]
+    return _build_server(catalogs=catalogs, usage=usage, advertise_catalog=advertise_catalog)[0]
 
 
 def _build_server(
     *,
     catalogs: CatalogService | None = None,
+    usage: UsageService | None = None,
     advertise_catalog: bool,
 ) -> tuple[MCPServer, DobbyRunner, BackgroundRunManager]:
     """The server, with the runner and background-run manager that shutdown needs to stop its runs."""
     runner = create_runner()
     catalogs = catalogs or create_catalogs()
+    usage = usage or create_usage()
     options = (
         " Model options when this server started (list_models is current):\n"
         + catalogs.describe_at_startup(STARTUP_CATALOG_TIMEOUT_SECONDS)
@@ -527,10 +544,17 @@ def _build_server(
             "caller-side timeout. cancel_run(repo_root, task_id) stops a background run and returns it as "
             "get_run would, with stop_reason cancelled. Runs accept no further input once started. In "
             "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
-            "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent."
+            "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
+            "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
+            f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning."
         )
         + options,
     )
+
+    async def _launchable(**params) -> tuple[InvocationRequest, list[str]]:
+        """The caller's request and warnings about its provider's usage; refused when a limit is used up."""
+        request = await asyncio.to_thread(_request_from_params, catalogs=catalogs, **params)
+        return request, await asyncio.to_thread(usage.check, request.provider)
 
     @server.tool(
         name="plan",
@@ -553,10 +577,8 @@ def _build_server(
         reasoning_effort: ReasoningEffortParam = None,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.PLAN,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -567,7 +589,7 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
         )
-        return await runner.run(ToolName.PLAN, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.PLAN, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="research",
@@ -591,10 +613,8 @@ def _build_server(
         reasoning_effort: ReasoningEffortParam = None,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.RESEARCH,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -605,7 +625,7 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
         )
-        return await runner.run(ToolName.RESEARCH, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.RESEARCH, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="brainstorm",
@@ -629,10 +649,8 @@ def _build_server(
         reasoning_effort: ReasoningEffortParam = None,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.BRAINSTORM,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -643,7 +661,7 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
         )
-        return await runner.run(ToolName.BRAINSTORM, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.BRAINSTORM, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="build",
@@ -668,10 +686,8 @@ def _build_server(
         danger: DangerParam = DEFAULT_DANGER,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.BUILD,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -683,7 +699,7 @@ def _build_server(
             reasoning_effort=reasoning_effort,
             danger=danger,
         )
-        return await runner.run(ToolName.BUILD, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.BUILD, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="validate",
@@ -708,10 +724,8 @@ def _build_server(
         reasoning_effort: ReasoningEffortParam = None,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.VALIDATE,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -722,7 +736,7 @@ def _build_server(
             model=model,
             reasoning_effort=reasoning_effort,
         )
-        return await runner.run(ToolName.VALIDATE, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.VALIDATE, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="review",
@@ -755,10 +769,8 @@ def _build_server(
     ) -> ToolResponse:
         # Same default as start_run: a multi-agent fan-out through the same
         # orchestrator needs the same budget whichever entry point launched it.
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.REVIEW,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -772,7 +784,7 @@ def _build_server(
             reasoning_effort=reasoning_effort,
             agents=agents,
         )
-        return await runner.run(ToolName.REVIEW, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.REVIEW, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="reverse_engineer",
@@ -798,10 +810,8 @@ def _build_server(
         danger: DangerParam = DEFAULT_DANGER,
         ctx: Context | None = None,
     ) -> ToolResponse:
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=ToolName.REVERSE_ENGINEER,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -813,7 +823,7 @@ def _build_server(
             reasoning_effort=reasoning_effort,
             danger=danger,
         )
-        return await runner.run(ToolName.REVERSE_ENGINEER, request, event_sink=_build_event_sink(ctx))
+        return await runner.run(ToolName.REVERSE_ENGINEER, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
     @server.tool(
         name="start_run",
@@ -848,10 +858,8 @@ def _build_server(
             timeout_seconds,
             agents,
         )
-        request = await asyncio.to_thread(
-            _request_from_params,
+        request, usage_warnings = await _launchable(
             tool=tool,
-            catalogs=catalogs,
             provider=provider,
             prompt=prompt,
             repo_root=repo_root,
@@ -864,7 +872,7 @@ def _build_server(
             agents=agents,
             danger=danger,
         )
-        spec = runner.prepare(tool, request)
+        spec = runner.prepare(tool, request, warnings=usage_warnings)
         return background_runs.start(spec)
 
     @server.tool(
@@ -873,8 +881,10 @@ def _build_server(
         description=(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
             "`codex debug models` and `agy models` and cached for 10 minutes. Only the newest models are offered; "
-            "each model's description says what it is for. Use it to choose provider and model for a "
-            "worker tool or start_run. A provider whose catalog cannot be read reports why in error."
+            "each model's description says what it is for. usage gives each provider's remaining 5-hour and "
+            "weekly limits, read within the last minute; Dobby refuses a run on a provider whose limit is used "
+            "up, so choose one with room. Use it to choose provider and model for a worker tool or start_run. A "
+            "provider whose catalog cannot be read reports why in error."
         ),
     )
     @_report_input_errors
@@ -887,7 +897,7 @@ def _build_server(
         wanted = catalogs.providers
         if provider:
             wanted = (catalogs.resolve_provider(provider, show_options=False),)
-        return await asyncio.to_thread(_list_models, catalogs, wanted)
+        return await asyncio.to_thread(_list_models, catalogs, usage, wanted)
 
     @server.tool(
         name="get_run",

@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- Dobby reads each provider's remaining usage, the 5-hour and weekly limits, from `codex app-server` (ChatGPT sign-in) and `agy usage --json`, and `list_models` reports it as `usage`. A worker call or `start_run` on a provider whose limit is used up is refused before any worker starts, saying when the limit resets; one with under 10% left runs with a warning. A reading that fails never blocks a run.
+
 ## 0.2.1 - 2026-12-05
 
 - Require the MCP Python SDK 2.3.0 or newer and pydantic 2.14.4 or newer, the releases every test now runs against. Earlier 2.x SDK releases are no longer tested.

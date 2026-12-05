@@ -9,6 +9,8 @@ seconds before answering.
 
 ``FAKE_IGNORE_TERM=1`` makes the worker and its grandchild ignore SIGTERM, so
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
+The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
+used and ``FAKE_GEMINI_REMAINING`` of Gemini's left.
 """
 
 from __future__ import annotations
@@ -43,6 +45,16 @@ if NAME == "agy":
     if ARGS[:1] == ["--version"]:
         print("agy 1.5.24")
         sys.exit(0)
+    if ARGS[:1] == ["usage"]:
+        print(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [{
+            "name": "Gemini Models",
+            "buckets": [
+                {"window": "weekly", "remaining_fraction": 1, "reset_time": "2026-12-10T21:36:41Z"},
+                {"window": "5h", "remaining_fraction": float(os.environ.get("FAKE_GEMINI_REMAINING", "1")),
+                 "reset_time": "2026-12-05T21:02:11Z"},
+            ],
+        }]}}}))
+        sys.exit(0)
     if ARGS[:1] == ["models"]:
         _probe_pause()
         print("Fetching models...")
@@ -56,6 +68,25 @@ else:
             "slug": "gpt-fake", "description": "fake", "priority": 1, "visibility": "list",
             "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high")],
         }]}))
+        sys.exit(0)
+    if ARGS[:1] == ["app-server"]:
+        # Answers while stdin stays open, like the real app server.
+        used = int(os.environ.get("FAKE_CODEX_USED_PERCENT", "0"))
+        replies = {
+            0: {"userAgent": "fake"},
+            1: {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
+            2: {"ordinaryUsageAllowed": used < 100, "rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1796515121},
+                "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1796941765},
+                "credits": {"hasCredits": False, "unlimited": False, "balance": "0"},
+                "rateLimitReachedType": "rate_limit_reached" if used >= 100 else None,
+            }},
+        }
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request.get("id") in replies:
+                print(json.dumps({"id": request["id"], "result": replies[request["id"]]}), flush=True)
         sys.exit(0)
     if ARGS[:2] == ["features", "list"]:
         print("multi_agent_v2                     experimental       true")
