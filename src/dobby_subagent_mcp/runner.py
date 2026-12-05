@@ -9,11 +9,19 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
 from dobby_subagent_mcp import ownership
-from dobby_subagent_mcp.backends.base import LaunchPlan, PrivateRuntime, RunExit, WorkerBackend, WriteRoots
+from dobby_subagent_mcp.backends.base import (
+    LaunchPlan,
+    PrivateRuntime,
+    RunExit,
+    WorkerBackend,
+    WorkerOutcome,
+    WriteRoots,
+)
 from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
 from dobby_subagent_mcp.backends.gemini.command import mcp_servers_for_tool
@@ -43,6 +51,7 @@ from dobby_subagent_mcp.models import (
     ResolvedInvocation,
     ResultArtifactState,
     RunArtifacts,
+    RunCost,
     StopReason,
     ToolName,
     ToolResponse,
@@ -80,7 +89,9 @@ from dobby_subagent_mcp.repo_state import (
     _snapshot_uses_metadata,
 )
 from dobby_subagent_mcp.review_agents import review_uses_orchestrator, selected_review_agents
+from dobby_subagent_mcp.run_cost import window_costs
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
+from dobby_subagent_mcp.usage import _PROVIDER_NAMES, USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
 
 
 _POST_TIMEOUT_IO_DRAIN_SECONDS = 1.0
@@ -114,6 +125,13 @@ class ActiveRun:
     process: object | None = None
     # Why Dobby is stopping the run; the first reason given wins.
     stop_reason: str | None = None
+    # The provider's usage as the run's check read it, which its cost compares
+    # with a reading taken after the worker exits; None when there was none.
+    usage_before: UsageReading | None = None
+    # Another run on the same provider overlapped this one's measurement.
+    concurrent: bool = False
+    # The run's measurement is over: a run registered later no longer overlaps it.
+    settled: bool = False
 
     @property
     def task_id(self) -> str:
@@ -132,6 +150,7 @@ class DobbyRunner:
         review_agents_root: Path,
         codex_binary: str | None = None,
         agy_binary: str | None = None,
+        usage: UsageService | None = None,
     ):
         self.prompts = PromptLoader(prompts_root)
         self.worker_schema_path = worker_schema_path.resolve()
@@ -140,10 +159,14 @@ class DobbyRunner:
         self.agy_binary = agy_binary or worker_binary(Provider.GEMINI)
         self.logger = get_logger("runner")
         # Every run in progress, direct or background, by task id. Read by a
-        # shutdown watchdog thread, so guarded by a lock.
+        # shutdown watchdog thread, so guarded by a lock. Taken before the
+        # usage service's own lock, never after it.
         self._active: dict[str, ActiveRun] = {}
         self._active_lock = threading.Lock()
         self._finalize_lock = threading.Lock()
+        # The server's usage readings, for each run's cost; without it no
+        # run measures what it used of its provider's limits.
+        self._usage = usage
 
     # ------------------------------------------------------------ registry
     def active_runs(self) -> list[ActiveRun]:
@@ -204,6 +227,14 @@ class DobbyRunner:
     def _register_run(self, spec: ResolvedInvocation) -> ActiveRun:
         run = ActiveRun(spec=spec, task=asyncio.current_task())
         with self._active_lock:
+            if self._usage is not None:
+                # The reading the run's check just used; it never loads.
+                run.usage_before = self._usage.reading(spec.provider)
+            for other in self._active.values():
+                # Each one's use shows in the other's measurement.
+                if other.spec.provider == spec.provider and not other.settled:
+                    other.concurrent = True
+                    run.concurrent = True
             self._active[run.task_id] = run
         return run
 
@@ -299,7 +330,7 @@ class DobbyRunner:
         failure: BaseException | None = None
         cancelled = False
         try:
-            response = _persist(spec, await self._check_cli_and_run(backend, spec, runtime, started, event_sink))
+            response = _persist(spec, await self._check_cli_and_run(backend, spec, runtime, started, event_sink, run))
         except asyncio.CancelledError:
             # The aborted stub describes cancellation accurately on its own,
             # but a cleanup failure during cancellation still has to surface.
@@ -380,6 +411,7 @@ class DobbyRunner:
         runtime: PrivateRuntime,
         started: float,
         event_sink: EventSink | None,
+        active_run: ActiveRun,
     ) -> ToolResponse:
         deadline = started + spec.request.timeout_seconds
         try:
@@ -389,7 +421,9 @@ class DobbyRunner:
         except RunnerError as exc:
             # The CLI is missing, too old, or lacks a feature: not a sandbox problem.
             return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
-        return await self._run_worker(backend, spec, runtime, started, deadline, event_sink=event_sink)
+        return await self._run_worker(
+            backend, spec, runtime, started, deadline, event_sink=event_sink, active_run=active_run
+        )
 
     async def _run_worker(
         self,
@@ -400,6 +434,7 @@ class DobbyRunner:
         deadline: float,
         *,
         event_sink: EventSink | None,
+        active_run: ActiveRun,
     ) -> ToolResponse:
         mutating = spec.tool in MUTATING_TOOLS
         use_metadata_fingerprints = _snapshot_uses_metadata(spec.tool)
@@ -453,6 +488,8 @@ class DobbyRunner:
             return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
         plan = backend.launch(spec, runtime, rendered, prompt_text)
         run_exit = await self._launch(spec, plan, started, deadline, io_label=backend.io_label, event_sink=event_sink)
+        # Started now, so the reading overlaps reading the run and verifying it.
+        usage_after, usage_note = self._start_usage_reading(active_run, spec)
 
         # Off the loop: the logs can be hundreds of MB.
         stdout, stderr, read_issues = await asyncio.to_thread(_read_worker_logs, spec.artifacts)
@@ -462,6 +499,7 @@ class DobbyRunner:
         after = await _post_run_snapshot(
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
+        cost = await self._run_cost(active_run, run_exit, outcome, usage_after, usage_note)
         return await finalize_run(
             spec,
             run_exit,
@@ -470,6 +508,69 @@ class DobbyRunner:
             baseline=baseline,
             after=after,
             baseline_dirty_contents=baseline_dirty_contents,
+            cost=cost,
+        )
+
+    def _start_usage_reading(
+        self, active_run: ActiveRun, spec: ResolvedInvocation
+    ) -> tuple[asyncio.Task | None, str | None]:
+        """(the post-run usage reading, started; or why the run's use of its limits is not measured).
+
+        Measured only against a good reading from just before the run, the
+        one its check used.
+        """
+        name = _PROVIDER_NAMES[spec.provider]
+        before = active_run.usage_before
+        if self._usage is None or before is None:
+            return None, f"Dobby had no reading of {name}'s usage from just before the run."
+        if before.usage is None:
+            return None, f"{name} reports no usage limits for this sign-in."
+        if before.usage.error is not None:
+            return None, f"Dobby could not read {name}'s usage before the run ({before.usage.error})."
+        return asyncio.create_task(asyncio.to_thread(self._usage.refresh, spec.provider)), None
+
+    async def _run_cost(
+        self,
+        active_run: ActiveRun,
+        run_exit: RunExit,
+        outcome: WorkerOutcome,
+        usage_after: asyncio.Task | None,
+        usage_note: str | None,
+    ) -> RunCost:
+        """What the run cost. Only this waits for the post-run reading, and never for long.
+
+        A reading still going when the wait ends finishes on its own and
+        refreshes the cache; a cancel never waits for it.
+        """
+        name = _PROVIDER_NAMES[active_run.spec.provider]
+        windows = None
+        if usage_after is not None:
+            done, _pending = await asyncio.wait({usage_after}, timeout=USAGE_AFTER_RUN_WAIT_SECONDS)
+            after = usage_after.result() if done else None
+            if not done:
+                usage_note = (
+                    f"{name}'s usage reading after the run took longer than {USAGE_AFTER_RUN_WAIT_SECONDS:g} seconds."
+                )
+            elif after is None:
+                usage_note = f"{name} reported no usage limits after the run."
+            elif after.error is not None:
+                usage_note = f"Dobby could not read {name}'s usage after the run ({after.error})."
+            else:
+                # The reading started only after a good one from before the run.
+                before = active_run.usage_before.usage  # type: ignore[union-attr]
+                windows = window_costs(before, after, datetime.now(timezone.utc))  # type: ignore[arg-type]
+        with self._active_lock:
+            # Settled together with the read, so a run registered from now on
+            # is not counted as overlapping this measurement.
+            concurrent = active_run.concurrent
+            active_run.settled = True
+        return RunCost(
+            tokens=outcome.tokens,
+            # A worker Dobby stopped never reports its last request.
+            tokens_complete=outcome.tokens_complete and not run_exit.interrupted,
+            usage_windows=windows,
+            usage_note=usage_note,
+            concurrent_runs=concurrent,
         )
 
     async def _launch(
@@ -533,6 +634,10 @@ class DobbyRunner:
             # lead an unrelated group.
             if process is not None:
                 _backstop_kill_process_group(process)
+            if self._usage is not None:
+                # The cached reading counts none of what this worker used, so
+                # a later run must not measure from it.
+                self._usage.forget(spec.provider)
             # The streaming helper closes them; a worker that never started never got that far.
             for log in (stdout_log, stderr_log, events_log):
                 _close_log(log)

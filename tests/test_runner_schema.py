@@ -632,6 +632,19 @@ def test_review_details_remain_compatible_with_pre_v2_result_artifacts() -> None
     assert details.completed_agents is None
 
 
+def test_a_result_written_before_costs_were_reported_reads_back_without_one() -> None:
+    old = {
+        "task_id": "t", "tool": "plan", "status": "success", "summary": "s", "completeness": "full",
+        "artifact_paths": {}, "repo_root": "/r", "provider": "codex", "model": "m", "reasoning_effort": "medium",
+        "result_state": "final", "stop_reason": "end_turn",
+    }
+
+    result = ToolResponse.model_validate(old)
+
+    assert result.cost is None
+    assert ToolResponse.model_validate_json(result.model_dump_json()).cost is None
+
+
 def test_ghidra_usage_mode_distinguishes_direct_helper_and_startup_only() -> None:
     assert _ghidra_usage_mode(["list_instances", "connect_instance", "list_open_programs"], []) == GhidraUsageMode.DIRECT_MCP
     assert _ghidra_usage_mode(["list_instances", "connect_instance"], ["list_open_programs", "search_strings"]) == GhidraUsageMode.HELPER_FALLBACK

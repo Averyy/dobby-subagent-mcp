@@ -336,7 +336,8 @@ def create_usage() -> UsageService:
     )
 
 
-def create_runner() -> DobbyRunner:
+def create_runner(usage: UsageService | None = None) -> DobbyRunner:
+    """The runner; with ``usage``, each run's cost also measures its share of the provider's limits."""
     assets_root = _assets_root()
     return DobbyRunner(
         prompts_root=assets_root / "prompts",
@@ -344,6 +345,7 @@ def create_runner() -> DobbyRunner:
         review_agents_root=review_agent_assets_root(assets_root),
         codex_binary=worker_binary(Provider.CODEX),
         agy_binary=worker_binary(Provider.GEMINI),
+        usage=usage,
     )
 
 
@@ -512,9 +514,10 @@ def _build_server(
     advertise_catalog: bool,
 ) -> tuple[MCPServer, DobbyRunner, BackgroundRunManager]:
     """The server, with the runner and background-run manager that shutdown needs to stop its runs."""
-    runner = create_runner()
     catalogs = catalogs or create_catalogs()
+    # Before the runner, which reads it to measure each run's cost.
     usage = usage or create_usage()
+    runner = create_runner(usage)
     options = (
         " Model options when this server started (list_models is current):\n"
         + catalogs.describe_at_startup(STARTUP_CATALOG_TIMEOUT_SECONDS)
@@ -546,7 +549,9 @@ def _build_server(
             "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
             "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
             "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
-            f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning."
+            f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
+            "Every worker response's cost reports the tokens the run used and the share of each usage window it "
+            "took, in whole percents."
         )
         + options,
     )
@@ -882,7 +887,8 @@ def _build_server(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
             "`codex debug models` and `agy models` and cached for 10 minutes. Only the newest models are offered; "
             "each model's description says what it is for. usage gives each provider's remaining 5-hour and "
-            "weekly limits, read within the last minute; Dobby refuses a run on a provider whose limit is used "
+            "weekly limits, read within the last minute and again right after each run; Dobby refuses a run on a "
+            "provider whose limit is used "
             "up, so choose one with room. Use it to choose provider and model for a worker tool or start_run. A "
             "provider whose catalog cannot be read reports why in error."
         ),

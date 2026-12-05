@@ -98,7 +98,7 @@ def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     runner = _RecordingRunner()
     background: dict[str, _RecordingBackground] = {}
 
-    monkeypatch.setattr(server_module, "create_runner", lambda: runner)
+    monkeypatch.setattr(server_module, "create_runner", lambda usage=None: runner)
 
     def fake_bg(r):
         background["obj"] = _RecordingBackground(r)

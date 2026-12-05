@@ -1223,3 +1223,60 @@ def test_a_symlinked_or_non_directory_home_is_never_read(tmp_path: Path) -> None
         "private brain directory is unreadable (NotADirectoryError)" in _collect(stdout, file_home).global_issues
     )
     assert _collect(stdout, real_home).manifest_validated is True
+
+
+def _counted_transcript(home: Path, child: str, *calls: dict) -> None:
+    """A child transcript whose model calls carry token counts, as agy writes them."""
+    path = _transcript_path(home, child)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [
+        {"source": "USER_EXPLICIT", "content": "Run your assignment."},
+        *({"source": "MODEL", "input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 7, "tool_calls": [call]}
+          for call in calls),
+    ]
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("calls", "failure"),
+    [
+        ([_send(_message(NAMES[1]))], None),
+        ([{"name": "define_subagent", "args": {}}], "integrity"),
+        ([_send(_message(NAMES[1], files_changed=["x"]))], "integrity"),
+        ([_send("not json")], "coverage"),
+        ([], "coverage"),
+    ],
+)
+def test_a_reviewers_tokens_are_recorded_whatever_its_verdict(
+    tmp_path: Path, calls: list[dict], failure: str | None
+) -> None:
+    stdout = _healthy(tmp_path)
+    _counted_transcript(tmp_path, CHILDREN[1], {"name": "read_file", "args": {}}, *calls)
+
+    lens = _collect(stdout, tmp_path).lenses[1]
+
+    count = 1 + len(calls)
+    assert lens.tokens is not None
+    assert (lens.tokens.input_tokens, lens.tokens.cached_input_tokens, lens.tokens.output_tokens) == (
+        140 * count, 40 * count, 7 * count,
+    )
+    assert lens.tokens.reasoning_tokens is None
+    assert (lens.integrity_issue is not None, lens.coverage_issue is not None) == (
+        failure == "integrity", failure == "coverage",
+    )
+
+
+def test_a_reviewer_whose_transcript_cannot_be_read_has_no_tokens(tmp_path: Path) -> None:
+    stdout = _healthy(tmp_path)
+    child_path = _transcript_path(tmp_path, CHILDREN[1])
+    target = tmp_path / "elsewhere.jsonl"
+    _counted_transcript(tmp_path, CHILDREN[1], _send(_message(NAMES[1])))
+    child_path.rename(target)
+    child_path.symlink_to(target)
+
+    evidence = _collect(stdout, tmp_path)
+
+    assert evidence.lenses[1].integrity_issue == "child transcript path traverses a symlink"
+    assert evidence.lenses[1].tokens is None
+    # A transcript without counts records none either.
+    assert evidence.lenses[0].tokens is None

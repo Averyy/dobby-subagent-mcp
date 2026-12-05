@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- Every worker response reports `cost`: the tokens the run used, reviewers included, and how many percentage points of each 5-hour and weekly usage window it took, read before and right after the run (whole percents, so small runs often show 0); `concurrent_runs` flags overlap with other runs on the same provider.
+
 ## 0.2.2 - 2026-12-05
 
 - Dobby reads each provider's remaining usage, the 5-hour and weekly limits, from `codex app-server` (ChatGPT sign-in) and `agy usage --json`, and `list_models` reports it as `usage`. A worker call or `start_run` on a provider whose limit is used up is refused before any worker starts, saying when the limit resets; one with under 10% left runs with a warning. A reading that fails never blocks a run.

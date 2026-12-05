@@ -38,6 +38,7 @@ from dobby_subagent_mcp.backends.codex.runtime import (
     ensure_codex_ready,
     list_codex_mcp_servers,
 )
+from dobby_subagent_mcp.backends.codex.tokens import rollout_paths, run_tokens
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.logging_utils import get_logger
@@ -149,6 +150,9 @@ class CodexWorker:
         self.review_agents_root = review_agents_root
         self.worker_schema_path = worker_schema_path
         self.logger = get_logger("runner")
+        # The rollouts already in the runtime when the worker launched, which
+        # its token count leaves out. A worker object serves one run.
+        self._preexisting_rollouts: frozenset[Path] = frozenset()
 
     def check_platform(self) -> None:
         return None
@@ -215,6 +219,9 @@ class CodexWorker:
             scratch_root=runtime.scratch_root,
             listed_mcp_servers=runtime.listed_mcp_servers,
         )
+        # Sessions this worker did not start, such as ones copied in for it to
+        # continue, never count toward its tokens.
+        self._preexisting_rollouts = frozenset(rollout_paths(runtime.codex_home))
         return LaunchPlan(
             argv=command.argv,
             # Codex runs in the repository; ``-C`` says so too.
@@ -270,6 +277,13 @@ class CodexWorker:
             worker, review = self._review_verdict(spec, worker, evidence, recovered=recovered)
         lead, fallback = summary_hints(stdout, stderr, run)
         trust_warning = _codex_project_trust_warning(stderr)
+        tokens, tokens_complete = await asyncio.to_thread(
+            run_tokens,
+            runtime.codex_home,
+            stdout,
+            skip=self._preexisting_rollouts,
+            orchestrated=is_orchestrated_review(spec),
+        )
         return WorkerOutcome(
             worker_result=worker,
             error=error,
@@ -285,6 +299,8 @@ class CodexWorker:
             lead_summary=lead,
             fallback_summary=fallback,
             events=tuple(events),
+            tokens=tokens,
+            tokens_complete=tokens_complete,
         )
 
     def _review_verdict(

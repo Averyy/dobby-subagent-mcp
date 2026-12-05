@@ -350,6 +350,76 @@ class ReverseEngineerDetails(BaseModel):
     ghidra: GhidraDetails | None = None
 
 
+class TokenUsage(BaseModel):
+    input_tokens: int = Field(
+        ge=0, description="Every input token the run's model calls sent, those read from the prompt cache included."
+    )
+    cached_input_tokens: int = Field(ge=0, description="The part of input_tokens read from the provider's prompt cache.")
+    output_tokens: int = Field(ge=0, description="Every output token, reasoning included.")
+    reasoning_tokens: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "The part of output_tokens spent reasoning. Null unless reported for every session counted; agy reports "
+            "none for a multi-agent review's reviewers."
+        ),
+    )
+
+
+class UsageWindowCost(BaseModel):
+    window: str = Field(description="The limit's window: `5h`, `weekly`, or its length.")
+    used_percent: int | None = Field(
+        default=None,
+        description=(
+            "Percentage points of this window the run used: what was left before it minus what was left after. "
+            "Both providers report whole percents, so a short run often shows 0. Null when the window reset during "
+            "the run, or when the earlier reading did not include this window."
+        ),
+    )
+    remaining_percent: int = Field(ge=0, le=100, description="How much of the window was left after the run.")
+    resets_at: str | None = Field(
+        default=None, description="When the window resets, ISO 8601 UTC; null when the provider gives no time."
+    )
+
+
+class RunCost(BaseModel):
+    tokens: TokenUsage | None = Field(
+        default=None,
+        description="Tokens the run used, a multi-agent review's reviewers included; null when the provider reported none.",
+    )
+    tokens_complete: bool = Field(
+        default=False,
+        description=(
+            "False when part of the run could not be counted, so tokens is a lower bound: a run stopped on timeout "
+            "or stall, whose last request is never reported; a session or reviewer whose usage could not be read; "
+            "or a Gemini run stopped before agy's final result."
+        ),
+    )
+    usage_windows: list[UsageWindowCost] | None = Field(
+        default=None,
+        description=(
+            "How much of each of the provider's usage windows the run used. It compares Dobby's reading before the "
+            "run, at most a minute old, with a fresh one taken right after it. Null when not measured; usage_note "
+            "says why. The readings are account-wide, so other use of the same account in that time counts too."
+        ),
+    )
+    usage_note: str | None = Field(
+        default=None,
+        description=(
+            "Why usage_windows is null: the provider reports no limits for this sign-in (a Codex API key), a reading "
+            "failed or took too long, or Dobby had no reading from just before the run."
+        ),
+    )
+    concurrent_runs: bool = Field(
+        default=False,
+        description=(
+            "True when another run on the same provider in this Dobby server overlapped this one's measurement, so "
+            "used_percent includes its use. Use of the account elsewhere, such as another Dobby server or your own "
+            "Codex or agy sessions, is not detected."
+        ),
+    )
+
+
 class ToolResponse(BaseModel):
     task_id: str = Field(description="Run id, also the name of the run's directory under .dobby/runs.")
     tool: ToolName
@@ -394,6 +464,14 @@ class ToolResponse(BaseModel):
     )
     reverse_engineer_details: ReverseEngineerDetails | None = Field(
         default=None, description="reverse_engineer only: whether and how Ghidra was used."
+    )
+    cost: RunCost | None = Field(
+        default=None,
+        description=(
+            "What the run cost: the tokens its model calls used and how much of each of the provider's usage "
+            "windows it took. Null when Dobby did not finish reading a launched worker: the run failed before "
+            "launch, was cancelled, or failed inside Dobby."
+        ),
     )
 
 

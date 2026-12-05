@@ -17,6 +17,7 @@ from dobby_subagent_mcp.backends.gemini.command import (
 from dobby_subagent_mcp.backends.gemini.events import map_gemini_chunk
 from dobby_subagent_mcp.backends.gemini.results import read_outcome
 from dobby_subagent_mcp.backends.gemini.review import (
+    ReviewEvidence,
     collect_review_evidence,
     parent_prompt,
     review_verdict,
@@ -31,12 +32,24 @@ from dobby_subagent_mcp.backends.gemini.runtime import (
     prepare_gemini_runtime,
     user_mcp_servers,
 )
-from dobby_subagent_mcp.models import ResolvedInvocation
+from dobby_subagent_mcp.models import ResolvedInvocation, TokenUsage
 from dobby_subagent_mcp.prompts import RenderedPrompt
 from dobby_subagent_mcp.result_contract import write_salvage_last_message
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 from dobby_subagent_mcp.review_common import is_orchestrated_review
+from dobby_subagent_mcp.run_cost import add_tokens
 from dobby_subagent_mcp.safeguards import child_environment, without_secret_variables
+
+
+def review_tokens(parent: TokenUsage | None, evidence: ReviewEvidence) -> tuple[TokenUsage | None, bool]:
+    """(the parent's tokens plus each started reviewer's, whether all of them were counted).
+
+    agy's result reports only the parent's own calls; each reviewer's come
+    from its transcript. A lens that never started used nothing.
+    """
+    started = [lens.tokens for lens in evidence.lenses if lens.conversation_ids]
+    counted = [tokens for tokens in (parent, *started) if tokens is not None]
+    return add_tokens(counted), parent is not None and None not in started
 
 
 class GeminiWorker:
@@ -130,6 +143,8 @@ class GeminiWorker:
         events = map_stream(map_gemini_chunk, stdout)
         worker = outcome.worker_result
         review = None
+        # Without a result event (a run stopped before it) nothing is counted.
+        tokens, tokens_complete = outcome.tokens, outcome.tokens is not None
         if worker is None and run.interrupted:
             # Dobby stopped the run before its result: what the stream shows.
             worker = salvage_worker_result(events, "Gemini")
@@ -149,6 +164,7 @@ class GeminiWorker:
             # The parent's own answer is not evidence; only verified children are.
             worker = review_worker_result(evidence)
             review = review_verdict(evidence, spec.requested_review_agents)
+            tokens, tokens_complete = review_tokens(outcome.tokens, evidence)
         if worker is not None:
             # agy writes no last_message.txt of its own.
             write_salvage_last_message(spec.artifacts, worker)
@@ -161,4 +177,6 @@ class GeminiWorker:
             warnings=("agy denied permission for: " + ", ".join(denied),) if denied else (),
             review=review,
             events=tuple(events),
+            tokens=tokens,
+            tokens_complete=tokens_complete,
         )

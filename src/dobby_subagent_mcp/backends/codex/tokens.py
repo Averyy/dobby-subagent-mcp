@@ -1,0 +1,128 @@
+"""Tokens a Codex run's model calls used.
+
+Each session's rollout in the run's private ``CODEX_HOME`` logs ``token_count``
+events whose ``info.total_token_usage`` is that thread's running total, so the
+last one in each file, summed over the files, counts the root and every
+reviewer once. ``codex exec``'s own ``turn.completed`` event carries the same
+total for the root thread alone, and stands in when no rollout could be read.
+
+A ``danger`` worker can write the private runtime, so the rollouts are read
+like any artifact a worker could have replaced: only as regular files, never
+through a link, never a FIFO, and only their tail past a size cap.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterator
+import json
+import os
+from pathlib import Path
+
+from dobby_subagent_mcp.fsutil import read_regular_file
+from dobby_subagent_mcp.jsonl import parse_jsonl_text
+from dobby_subagent_mcp.models import TokenUsage
+from dobby_subagent_mcp.run_cost import add_tokens, token_count
+
+
+# The end of a rollout read for its last total. A long multi-lens review with
+# history.persistence=save-all writes hundreds of MB; the totals are cumulative,
+# so the tail holds the last one.
+ROLLOUT_TAIL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def codex_usage_tokens(usage: object) -> TokenUsage | None:
+    """A Codex usage object as ``TokenUsage``; None without whole input and output counts.
+
+    Codex's ``input_tokens`` already includes the cached part.
+    """
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = token_count(usage.get("input_tokens"))
+    output_tokens = token_count(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        return None
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_input_tokens=token_count(usage.get("cached_input_tokens")) or 0,
+        output_tokens=output_tokens,
+        reasoning_tokens=token_count(usage.get("reasoning_output_tokens")),
+    )
+
+
+def turn_completed_tokens(stdout: str) -> TokenUsage | None:
+    """The usage of the last ``turn.completed`` event on ``codex exec --json``'s stdout."""
+    usage = None
+    for payload in parse_jsonl_text(stdout):
+        if payload.get("type") == "turn.completed":
+            usage = payload.get("usage")
+    return codex_usage_tokens(usage)
+
+
+def rollout_paths(codex_home: Path) -> Iterator[Path]:
+    """Every ``*.jsonl`` file under ``codex_home/sessions``, without following a link."""
+    for directory, _dirs, files in os.walk(codex_home / "sessions", followlinks=False):
+        for name in files:
+            if name.endswith(".jsonl"):
+                yield Path(directory) / name
+
+
+def _last_total(text: str) -> TokenUsage | None:
+    """The running total in the last ``token_count`` event that has one."""
+    for line in reversed(text.split("\n")):
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        payload = record.get("payload") if isinstance(record, dict) and record.get("type") == "event_msg" else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        total = info.get("total_token_usage") if isinstance(info, dict) else None
+        if isinstance(total, dict):
+            return codex_usage_tokens(total)
+    return None
+
+
+def session_tokens(codex_home: Path, *, skip: Collection[Path] = ()) -> tuple[TokenUsage | None, bool]:
+    """(the tokens every rollout under ``codex_home`` reports, whether every one was counted).
+
+    Rollouts in ``skip`` are left out: ones already there when the worker
+    started belong to an earlier run. A blank rollout is one Codex created
+    and had not written yet. One that could not be read, or holds no total,
+    is uncounted, which leaves the sum a lower bound.
+    """
+    if os.path.islink(codex_home / "sessions"):
+        return None, False
+    counted: list[TokenUsage] = []
+    uncounted = 0
+    for path in rollout_paths(codex_home):
+        if path in skip:
+            continue
+        read = read_regular_file(path, max_bytes=ROLLOUT_TAIL_MAX_BYTES, keep_tail=True)
+        if read.data is None:
+            uncounted += 1
+            continue
+        text = read.data.decode("utf-8", errors="replace")
+        if not text.strip():
+            continue
+        total = _last_total(text)
+        if total is None:
+            uncounted += 1
+        else:
+            counted.append(total)
+    return add_tokens(counted), bool(counted) and uncounted == 0
+
+
+def run_tokens(
+    codex_home: Path, stdout: str, *, skip: Collection[Path] = (), orchestrated: bool
+) -> tuple[TokenUsage | None, bool]:
+    """(a run's tokens, whether all of them were counted): its rollouts, else its stream.
+
+    The stream's ``turn.completed`` is the root's own total, so it is
+    complete only for a run with no reviewers.
+    """
+    tokens, complete = session_tokens(codex_home, skip=skip)
+    if tokens is None:
+        tokens = turn_completed_tokens(stdout)
+        complete = tokens is not None and not orchestrated
+    return tokens, complete
