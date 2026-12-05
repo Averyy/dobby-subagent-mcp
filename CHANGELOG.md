@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.2 - 2026-12-05
 
 - Dobby reads each provider's remaining usage, the 5-hour and weekly limits, from `codex app-server` (ChatGPT sign-in) and `agy usage --json`, and `list_models` reports it as `usage`. A worker call or `start_run` on a provider whose limit is used up is refused before any worker starts, saying when the limit resets; one with under 10% left runs with a warning. A reading that fails never blocks a run.
 
