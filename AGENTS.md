@@ -113,7 +113,7 @@ known-weak lines do not fail the lane, while edits that rewrite one do.
 
 ## Release verification
 
-- Dobby targets the MCP Python SDK 2.x line (`mcp[cli]>=2.0.0,<3`), built on the public `MCPServer` API from `mcp.server.mcpserver`. Keep the locked MCP SDK at the supported minimum baseline and run the separate latest-dependency test lane before release.
+- Dobby targets the MCP Python SDK 2.x line (`mcp[cli]>=2.3.0,<3`), built on the public `MCPServer` API from `mcp.server.mcpserver`. Every dependency floor is the release `uv.lock` pins, and the lock follows current releases (`uv lock --upgrade`), so each CI lane tests what `uvx dobby-subagent-mcp` installs. The separate latest-dependency lane catches releases newer than the lock; run it before release. Supported Python is 3.12 through 3.15, all in the CI matrix. The `uv_build` range in `[build-system]` must include the uv that builds: `tests/test_packaging.py` runs `uv build --offline --no-build-isolation`, which works only through uv's own build backend. It spans the maintainer's local uv (0.12.24) and CI's latest (0.13).
 - Dobby's advertised initialize version comes from the public `MCPServer(..., version=__version__)` argument. Do not reach into `_lowlevel_server` or any other private SDK attribute to set it.
 - MCP SDK 2.3 hides unexpected handler exceptions. Preserve anticipated invocation, path, and request-model validation detail through the public `ToolError` type at tool boundaries; leave unexpected programming errors to SDK handling.
 - SDK 2.x never answers a request the client cancelled via `notifications/cancelled`, so Dobby carries no cancellation monkey-patch. If that upstream behaviour ever regresses, fix it upstream rather than re-adding a patch module.
