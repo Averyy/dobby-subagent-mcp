@@ -32,7 +32,7 @@ the real checkout.
 - One-time setup: `uv sync --group mutation` (adds `coverage`).
 - Changed lines only, what CI runs on every pull request:
   `uv run python scripts/mutation_test.py sweep --since origin/main --check`
-- Full sweep (about 1,500 mutants and two to two and a half hours with eight
+- Full sweep (about 1,700 mutants and a little over two hours with eight
   workers; CI repeats it weekly via `mutation-sweep.yml`, split into six
   `--shard K/6` jobs): `uv run python scripts/mutation_test.py sweep --check`
 - Refresh the recorded baseline after a full sweep — never from a `--since`
@@ -46,7 +46,11 @@ Tests must hold under load: a sweep runs eight suites at once, and a test that
 fails only because the machine is slow scores as a kill for whatever mutant was
 applied, hiding real survivors. A timing-dependent test should treat a missed
 window as inconclusive and retry with a longer one, as
-`tests/test_subprocess_cancellation.py` does.
+`tests/test_subprocess_cancellation.py` does. A grandchild killed with its
+group can still answer `kill(pid, 0)` for a moment after a run returns, until
+launchd or init reaps it (macOS's `killpg(pgid, 0)` already fails with EPERM
+for a group whose last member is exiting): poll for it to go, as both files'
+`_assert_gone` do, rather than check once.
 
 A new survivor on lines you changed fails the CI lane: add a test that kills
 it, or — only if the mutant is provably equivalent — add the proof to TODO.md

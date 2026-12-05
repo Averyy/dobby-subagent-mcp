@@ -1,12 +1,12 @@
 {
  "recorded": "2026-12-05",
- "commit": "68468e85b1072f4178ed5e662a5df87472ce70f7",
+ "commit": "cb2ee370f29da378ab482695e2f608aca6ff6057",
  "tool": "scripts/mutation_test.py",
  "note": "Full-sweep baseline. Survivors listed here are expected and do not fail the CI mutation lane; the subset proven semantically unkillable is documented in TODO.md under 'Known-equivalent mutants'. Refresh with: uv run python scripts/mutation_test.py sweep --update-baseline",
  "mutants": 1665,
- "killed": 1640,
- "survived": 25,
- "score_percent": 98.5,
+ "killed": 1644,
+ "survived": 21,
+ "score_percent": 98.7,
  "per_file": {
   "acp_events.py": {
    "killed": 14,
@@ -33,8 +33,8 @@
    "survived": 5
   },
   "backends/codex/runtime.py": {
-   "killed": 62,
-   "survived": 1
+   "killed": 63,
+   "survived": 0
   },
   "backends/codex/worker.py": {
    "killed": 30,
@@ -73,8 +73,8 @@
    "survived": 0
   },
   "catalog.py": {
-   "killed": 40,
-   "survived": 1
+   "killed": 39,
+   "survived": 2
   },
   "collections_util.py": {
    "killed": 1,
@@ -89,8 +89,8 @@
    "survived": 1
   },
   "git_commands.py": {
-   "killed": 54,
-   "survived": 1
+   "killed": 55,
+   "survived": 0
   },
   "gitignore.py": {
    "killed": 16,
@@ -113,8 +113,8 @@
    "survived": 0
   },
   "paths.py": {
-   "killed": 72,
-   "survived": 1
+   "killed": 73,
+   "survived": 0
   },
   "process.py": {
    "killed": 47,
@@ -129,8 +129,8 @@
    "survived": 0
   },
   "repo_state.py": {
-   "killed": 112,
-   "survived": 3
+   "killed": 114,
+   "survived": 1
   },
   "result_contract.py": {
    "killed": 16,
@@ -237,12 +237,6 @@
    "text": "if item.get(\"type\") == \"response_item\" and payload.get(\"type\") == \"agent_message\":"
   },
   {
-   "file": "backends/codex/runtime.py",
-   "line": 44,
-   "op": "True->False",
-   "text": "@dataclass(frozen=True)"
-  },
-  {
    "file": "backends/gemini/command.py",
    "line": 88,
    "op": "True->False",
@@ -267,22 +261,16 @@
    "text": "@dataclass(frozen=True)"
   },
   {
-   "file": "fsutil.py",
-   "line": 37,
+   "file": "catalog.py",
+   "line": 50,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
   },
   {
-   "file": "git_commands.py",
-   "line": 188,
-   "op": "False->True",
-   "text": "check=False,"
-  },
-  {
-   "file": "paths.py",
-   "line": 423,
-   "op": "Or->And",
-   "text": "f\"Run directory {run_dir} is no longer a real directory ({exc.strerror or exc}); \""
+   "file": "fsutil.py",
+   "line": 37,
+   "op": "True->False",
+   "text": "@dataclass(frozen=True)"
   },
   {
    "file": "prompts.py",
@@ -292,21 +280,9 @@
   },
   {
    "file": "repo_state.py",
-   "line": 283,
-   "op": "False->True",
-   "text": "entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))"
-  },
-  {
-   "file": "repo_state.py",
    "line": 358,
    "op": "True->False",
    "text": "@dataclass(frozen=True)"
-  },
-  {
-   "file": "repo_state.py",
-   "line": 524,
-   "op": "In->NotIn",
-   "text": "path: _tree_metadata_fingerprint(repo_root / path) if path in submodule_labels else fingerprint_fn(repo_root, path)"
   },
   {
    "file": "review_agents.py",

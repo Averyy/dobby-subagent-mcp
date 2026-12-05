@@ -1262,6 +1262,25 @@ async def test_external_change_during_read_only_run_is_no_sandbox_violation(
 # ------------------------------------------------------------------ Item 1: process cleanup
 
 
+async def _assert_gone(pid: int) -> None:
+    """Wait, briefly, for a killed grandchild to be reaped.
+
+    When its parent dies first the grandchild is reparented to launchd (or
+    init), and ``kill(pid, 0)`` finds it until that reaps it. On macOS
+    ``killpg(pgid, 0)`` already fails with EPERM for a group whose only member
+    is exiting, which Dobby rightly takes as empty, so under load the
+    grandchild can still be found for tens of milliseconds after a run
+    returns. One that was never killed sleeps for 60 s and is still there.
+    """
+    for _ in range(200):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"grandchild {pid} is still running")
+
+
 @pytest.mark.asyncio
 async def test_session_worker_exiting_with_grandchild_holding_stdout_reports_real_exit_code(
     tmp_path: Path,
@@ -1300,8 +1319,7 @@ async def test_session_worker_exiting_with_grandchild_holding_stdout_reports_rea
     assert timeout_hit is False
     assert stall_hit is False
     assert elapsed < 4.0
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    await _assert_gone(grandchild_pid)
 
 
 @pytest.mark.asyncio
@@ -1312,35 +1330,45 @@ async def test_session_worker_timeout_kills_process_group_before_draining(tmp_pa
         "print(p.pid, flush=True); "
         "time.sleep(60)"
     )
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        script,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    stdout_log = tmp_path / "stdout.log"
-    stderr_log = tmp_path / "stderr.log"
-    started = time.monotonic()
+    # A timeout that fires before the worker has started its grandchild proves
+    # nothing (a loaded machine can take that long to start Python), so it is
+    # retried with a longer one.
+    for attempt, timeout in enumerate((0.3, 1.0, 3.0)):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        stdout_log = tmp_path / f"stdout-{attempt}.log"
+        stderr_log = tmp_path / f"stderr-{attempt}.log"
+        started = time.monotonic()
 
-    exit_code, timeout_hit, _stall_hit = await runner_module._execute_process_with_streaming_logs(
-        process,
-        b"",
-        stdout_log,
-        stderr_log,
-        timeout=0.3,
-        kill_process_group=True,
-    )
-    elapsed = time.monotonic() - started
-    grandchild_pid = int(stdout_log.read_text(encoding="utf-8").strip())
+        exit_code, timeout_hit, _stall_hit = await runner_module._execute_process_with_streaming_logs(
+            process,
+            b"",
+            stdout_log,
+            stderr_log,
+            timeout=timeout,
+            kill_process_group=True,
+        )
+        elapsed = time.monotonic() - started
+        printed = stdout_log.read_text(encoding="utf-8").strip()
+        if printed:
+            break
+    else:
+        pytest.fail("the worker never started its grandchild before the timeout")
+    grandchild_pid = int(printed)
 
     assert timeout_hit is True
     assert exit_code is not None
-    assert elapsed < 4.0
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    # Not the grandchild's 60 s: it holds the stdout pipe, so only killing the
+    # whole group before draining ends the run this soon.
+    assert elapsed < timeout + 3.0
+    await _assert_gone(grandchild_pid)
 
 
 @pytest.mark.asyncio
@@ -1385,8 +1413,7 @@ async def test_cancellation_after_direct_child_exit_kills_group_and_bounds_drain
     elapsed = time.monotonic() - started
 
     assert elapsed < 3.0
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    await _assert_gone(grandchild_pid)
 
 
 @pytest.mark.asyncio
