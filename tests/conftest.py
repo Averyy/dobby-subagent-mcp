@@ -13,6 +13,7 @@ import pytest
 
 from dobby_subagent_mcp import server as server_module
 from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp.backends.codex import command as codex_command_module
 from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
 from dobby_subagent_mcp.catalog import Catalog, CatalogService, ModelOption
 from dobby_subagent_mcp.models import RECURSION_GUARD_ENV, Provider
@@ -227,12 +228,13 @@ def _static_model_catalogs(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def _accepted_codex_version(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    """Skip the ``codex --version`` gate the Codex worker runs before every run.
+    """Skip the ``codex --version`` gate and the ``codex mcp list`` probe the Codex worker runs before every run.
 
     Runner tests launch fake processes (or patch subprocess creation globally),
-    which would otherwise answer the version probe. Only the worker's reference
-    is replaced: tests of the gate itself call it from its own module, or put
-    it back on the worker.
+    which would otherwise answer the probes. Only the worker's references are
+    replaced: tests of the probes themselves call them from their own module,
+    or put them back on the worker. The listing reports no server, so a run
+    turns off exactly the servers its config files name.
     """
     if request.node.get_closest_marker("live") is not None:
         return
@@ -240,7 +242,11 @@ def _accepted_codex_version(request: pytest.FixtureRequest, monkeypatch: pytest.
     async def accepted(*_args, **_kwargs) -> None:
         return None
 
+    async def no_servers(*_args, **_kwargs) -> dict:
+        return {}
+
     monkeypatch.setattr(codex_worker_module, "ensure_codex_ready", accepted)
+    monkeypatch.setattr(codex_worker_module, "list_codex_mcp_servers", no_servers)
 
 
 @pytest.fixture(autouse=True)
@@ -256,3 +262,19 @@ def _isolated_codex_home(
     if request.node.get_closest_marker("live") is not None:
         return
     monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))
+
+
+@pytest.fixture(autouse=True)
+def _contained_slash_tmp(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+):
+    """Stand a test-owned directory in for the /tmp a Codex profile makes writable.
+
+    A Codex build protects git's hooks and config files under /tmp, and on
+    Linux pytest's own temp tree, every test's repository and HOME, is under
+    /tmp: the profiles and snapshots would differ by platform. A test of /tmp
+    itself sets ``SLASH_TMP`` again; live tests keep the real one.
+    """
+    if request.node.get_closest_marker("live") is not None:
+        return
+    monkeypatch.setattr(codex_command_module, "SLASH_TMP", tmp_path_factory.mktemp("slash-tmp"))

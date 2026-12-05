@@ -9,10 +9,12 @@ import tomllib
 
 from conftest import call_unless_blocked
 from dobby_subagent_mcp import runner as runner_module
+from dobby_subagent_mcp.backends.codex import command as command_module
 from dobby_subagent_mcp.backends.codex.command import (
     _mcp_disable_overrides,
     _toml_string,
     build_codex_command,
+    permission_profile_name,
 )
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES
@@ -56,6 +58,49 @@ def make_review_assignments(spec) -> dict:
             selected_review_agent_definitions(spec.request.agents)
         )
     }
+
+
+def config_values(command) -> list[str]:
+    return [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
+
+
+def codex_overrides(command) -> dict:
+    """The ``-c`` overrides as Codex applies them (codex-rs/config/src/overrides.rs).
+
+    Keys split on every dot, with no TOML quoting; values parse as TOML, or
+    stay the raw string; a structured feature set to a bool becomes
+    ``{enabled = <bool>}`` before a later key nests under it.
+    """
+    root: dict = {}
+    for override in config_values(command):
+        key, _, raw = override.partition("=")
+        try:
+            value = tomllib.loads(f"v = {raw}")["v"]
+        except tomllib.TOMLDecodeError:
+            value = raw
+        node = root
+        *parents, leaf = key.split(".")
+        for segment in parents:
+            child = node.get(segment)
+            if isinstance(child, bool):
+                child = node[segment] = {"enabled": child}
+            node = node.setdefault(segment, {}) if child is None else child
+        node[leaf] = value
+    return root
+
+
+def disabled_mcp_servers(overrides: list[str]) -> dict:
+    """The one ``mcp_servers`` inline table among ``overrides``, parsed."""
+    tables = [override for override in overrides if override.startswith("mcp_servers")]
+    if not tables:
+        return {}
+    (table,) = tables
+    return tomllib.loads(table)["mcp_servers"]
+
+
+PROTECTED_WORKSPACE_ENTRIES = {
+    name: "read" for name in (".dobby", ".claude", ".gemini", ".mcp.json", ".codex", ".git", ".agents", ".aws")
+}
 
 
 def make_artifacts(tmp_path: Path) -> RunArtifacts:
@@ -109,23 +154,345 @@ def test_read_only_tool_maps_to_read_only_sandbox(tmp_path: Path) -> None:
     assert ["-s", "read-only"] == command.argv[command.argv.index("-s") : command.argv.index("-s") + 2]
     # --add-dir grants only extra writable roots, so a read-only run passes none.
     assert "--add-dir" not in command.argv
+    assert not any(value.startswith(("default_permissions=", "permissions.")) for value in config_values(command))
     assert command.argv[-1] == "-"
 
 
-def test_validate_tool_maps_to_workspace_write_sandbox(tmp_path: Path) -> None:
-    spec = make_spec(tmp_path, ToolName.VALIDATE)
+@pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.VALIDATE, ToolName.REVERSE_ENGINEER])
+def test_mutating_tools_run_under_their_own_permission_profile(tmp_path: Path, tool: ToolName) -> None:
+    """Any `-s` selects Codex's legacy sandbox and ignores profiles, and the
+    legacy workspace-write leaves .dobby, .claude, .gemini and .mcp.json writable."""
+    spec = make_spec(tmp_path, tool)
+
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+
+    assert "-s" not in command.argv
+    assert "--sandbox" not in command.argv
+    assert "--full-auto" not in command.argv  # removed from codex-cli
+    overrides = codex_overrides(command)
+    assert overrides["default_permissions"] == "dobby_task-1"
+    assert overrides["permissions"] == {
+        "dobby_task-1": {
+            "extends": ":workspace",
+            "filesystem": {":workspace_roots": PROTECTED_WORKSPACE_ENTRIES},
+        }
+    }
+    assert not any(value.startswith("sandbox_workspace_write.") for value in config_values(command))
+    assert command.argv[-1] == "-"
+
+
+def test_the_profile_name_comes_from_the_task_id(tmp_path: Path) -> None:
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    renamed = spec.artifacts.run_dir.with_name("0123abcd")
+    spec.artifacts.run_dir.rename(renamed)
+    spec.artifacts.run_dir = renamed
+
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+
+    assert set(codex_overrides(command)["permissions"]) == {"dobby_0123abcd"}
+    assert 'default_permissions="dobby_0123abcd"' in config_values(command)
+
+
+@pytest.mark.parametrize("task_id", ["a.b", "a b", "", "a/b", "é"])
+def test_a_task_id_that_is_not_a_bare_key_cannot_name_a_profile(task_id: str) -> None:
+    """`-c` splits keys on every dot and ignores quoting, so such a name would
+    change where the profile's entries land."""
+    with pytest.raises(RunnerError, match="cannot name a Codex permission profile"):
+        permission_profile_name(task_id)
+
+
+@pytest.mark.parametrize(
+    "table, network, slash_tmp",
+    [
+        ("network_access = true\n", True, None),
+        ("network_access = false\n", None, None),
+        ('network_access = "yes"\n', None, None),
+        ("exclude_slash_tmp = true\n", None, "read"),
+        ("exclude_slash_tmp = 1\n", None, None),
+        ("exclude_tmpdir_env_var = true\n", None, None),
+    ],
+)
+def test_the_users_own_workspace_write_grants_carry_into_the_profile(
+    tmp_path: Path, table: str, network: bool | None, slash_tmp: str | None
+) -> None:
+    """A named profile ignores [sandbox_workspace_write], so Dobby restates the
+    user's own settings. TMPDIR is in the scratch root, writable either way."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("[sandbox_workspace_write]\n" + table, encoding="utf-8")
+    spec = make_spec(tmp_path, ToolName.BUILD)
+
+    command = build_codex_command(
+        spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config
+    )
+
+    profile = codex_overrides(command)["permissions"]["dobby_task-1"]
+    assert profile.get("network", {}).get("enabled") == network
+    assert profile["filesystem"].get(":slash_tmp") == slash_tmp
+    assert profile["filesystem"][":workspace_roots"] == PROTECTED_WORKSPACE_ENTRIES
+
+
+def test_the_users_own_writable_roots_are_added_as_workspace_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    home_config = tmp_path / "codex" / "config.toml"
+    home_config.parent.mkdir()
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    home_config.write_text(
+        "[sandbox_workspace_write]\n"
+        f'writable_roots = ["/abs/root", "~/cache", "relative/dir", "", 3, "{spec.repo_root}", "{spec.writable_roots[1]}", '
+        '"~", "~//double", "~no-such-user-dobby/x", "~root/y"]\n',
+        encoding="utf-8",
+    )
+    scratch = tmp_path / "private" / "scratch"
 
     command = build_codex_command(
         spec,
         "/opt/homebrew/bin/codex",
         spec.artifacts.output_schema_json,
         REVIEW_AGENTS_ROOT,
+        home_config,
+        scratch_root=scratch,
     )
 
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
-    assert "sandbox_workspace_write.network_access=true" not in config_values
+    add_dirs = [Path(command.argv[index + 1]) for index, value in enumerate(command.argv) if value == "--add-dir"]
+    # Codex expands only `~` and `~/` and resolves a relative entry against
+    # the config's directory, a `~user` prefix included, which it never looks
+    # up (Path.expanduser raised RuntimeError for an unknown user); the
+    # repository and an already-added root are not repeated.
+    assert add_dirs == [
+        spec.writable_roots[1],
+        Path("/abs/root"),
+        home / "cache",
+        home_config.parent / "relative" / "dir",
+        home,
+        home / "double",
+        home_config.parent / "~no-such-user-dobby" / "x",
+        home_config.parent / "~root" / "y",
+        scratch,
+    ]
+
+
+@pytest.mark.parametrize(
+    "table", [None, "", "sandbox_workspace_write = 3\n", "[sandbox_workspace_write]\nwritable_roots = \"/x\"\n"]
+)
+def test_no_usable_workspace_write_table_grants_nothing(tmp_path: Path, table: str | None) -> None:
+    home_config = tmp_path / "config.toml"
+    if table is not None:
+        home_config.write_text(table, encoding="utf-8")
+    spec = make_spec(tmp_path, ToolName.BUILD)
+
+    command = build_codex_command(
+        spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config
+    )
+
+    add_dirs = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "--add-dir"]
+    assert add_dirs == [str(spec.writable_roots[1])]
+    assert codex_overrides(command)["permissions"]["dobby_task-1"] == {
+        "extends": ":workspace",
+        "filesystem": {":workspace_roots": PROTECTED_WORKSPACE_ENTRIES},
+    }
+
+
+def test_an_unreadable_user_config_stops_the_profile_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("[sandbox_workspace_write\n", encoding="utf-8")
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    monkeypatch.setattr(command_module, "_mcp_disable_overrides", lambda *args, **kwargs: [])
+
+    with pytest.raises(RunnerError) as raised:
+        build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config)
+
+    assert str(raised.value).startswith(f"{home_config} is not valid TOML: ")
+    assert str(raised.value).endswith("Dobby cannot tell which sandbox grants it holds, so it did not start Codex.")
+
+
+def test_the_profile_reads_the_users_config_when_no_private_copy_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "alt-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text("[sandbox_workspace_write]\nnetwork_access = true\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    spec = make_spec(tmp_path, ToolName.BUILD)
+
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+
+    assert codex_overrides(command)["permissions"]["dobby_task-1"]["network"] == {"enabled": True}
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _profile_filesystem(spec, **kwargs) -> dict:
+    command = build_codex_command(
+        spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, **kwargs
+    )
+    return codex_overrides(command)["permissions"]["dobby_task-1"]["filesystem"]
+
+
+def test_git_hooks_and_included_config_inside_a_writable_root_stay_read_only(tmp_path: Path) -> None:
+    """husky v9 sets core.hooksPath = .husky/_, which git ignores: a worker
+    wrote .husky/_/pre-commit under the profile, detection saw nothing, and the
+    next `git commit` ran it outside any sandbox. An included config file could
+    set core.fsmonitor the same way."""
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    repo, extra = spec.writable_roots
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    _git(repo, "config", "include.path", "../team.inc")
+    # A root that is a repository of its own, with an absolute hooks path into itself.
+    _git(extra, "init", "-q")
+    _git(extra, "config", "core.hooksPath", str(extra / "tools" / "hooks"))
+
+    filesystem = _profile_filesystem(spec)
+
+    assert filesystem == {
+        ":workspace_roots": PROTECTED_WORKSPACE_ENTRIES,
+        str(repo / ".husky" / "_"): "read",
+        str(repo / "team.inc"): "read",
+        str(extra / "tools" / "hooks"): "read",
+    }
+
+
+@pytest.mark.parametrize("hooks_path", ["{tmp}/elsewhere/hooks", ".git/hooks", ".GIT/hooks", ".claude/hooks"])
+def test_a_hooks_directory_outside_every_root_or_already_read_only_adds_no_entry(
+    tmp_path: Path, hooks_path: str
+) -> None:
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    _git(spec.repo_root, "init", "-q")
+    _git(spec.repo_root, "config", "core.hooksPath", hooks_path.format(tmp=tmp_path))
+
+    assert _profile_filesystem(spec) == {":workspace_roots": PROTECTED_WORKSPACE_ENTRIES}
+
+
+def test_a_users_own_writable_root_is_searched_for_git_hooks_too(tmp_path: Path) -> None:
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    users_root = (tmp_path / "users-root").resolve()
+    users_root.mkdir()
+    _git(users_root, "init", "-q")
+    _git(users_root, "config", "core.hooksPath", "githooks")
+    home_config = tmp_path / "config.toml"
+    home_config.write_text(f'[sandbox_workspace_write]\nwritable_roots = ["{users_root}"]\n', encoding="utf-8")
+
+    filesystem = _profile_filesystem(spec, home_config_path=home_config)
+
+    assert filesystem[str(users_root / "githooks")] == "read"
+
+
+def test_another_worktree_its_hooks_any_include_s_hooks_and_templates_stay_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's repros: a relative core.hooksPath applies in a linked worktree
+    nested in the repository, whose `.git` file names its git directory; an
+    include for another branch sets a hooks path; a clone runs a template's
+    post-checkout hook at once."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    repo = spec.repo_root.resolve()
+    spec.repo_root, spec.writable_roots = repo, [repo, spec.writable_roots[1]]
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    _git(repo, "worktree", "add", "-q", ".worktrees/feat")
+    (repo / "rel.cfg").write_text("[core]\n\thooksPath = tools/release-hooks\n", encoding="utf-8")
+    _git(repo, "config", "includeIf.onbranch:release.path", "../rel.cfg")
+    _git(repo, "config", "init.templateDir", "tpl")
+    feat = repo / ".worktrees" / "feat"
+
+    filesystem = _profile_filesystem(spec)
+
+    assert filesystem == {
+        ":workspace_roots": PROTECTED_WORKSPACE_ENTRIES,
+        str(feat / ".git"): "read",
+        str(repo / ".husky" / "_"): "read",
+        str(repo / "tools" / "release-hooks"): "read",
+        str(repo / "rel.cfg"): "read",
+        str(repo / "tpl"): "read",
+        str(feat / ".husky" / "_"): "read",
+        str(feat / "tools" / "release-hooks"): "read",
+        str(feat / "tpl"): "read",
+    }
+
+
+@pytest.mark.parametrize("excluded", [False, True])
+def test_git_code_paths_under_the_tmp_the_profile_grants_stay_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded: bool
+) -> None:
+    """:workspace makes /tmp writable unless the user's config sets exclude_slash_tmp."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    slash_tmp = (tmp_path / "slash-tmp").resolve()
+    slash_tmp.mkdir()
+    monkeypatch.setattr(command_module, "SLASH_TMP", slash_tmp)
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    _git(spec.repo_root, "init", "-q")
+    _git(spec.repo_root, "config", "core.hooksPath", str(slash_tmp / "hooks"))
+    _git(spec.repo_root, "config", "include.path", str(slash_tmp / "team.inc"))
+    home_config = tmp_path / "config.toml"
+    home_config.write_text(f"[sandbox_workspace_write]\nexclude_slash_tmp = {str(excluded).lower()}\n", encoding="utf-8")
+
+    filesystem = _profile_filesystem(spec, home_config_path=home_config)
+
+    under_tmp = {path: access for path, access in filesystem.items() if path.startswith(str(slash_tmp))}
+    assert under_tmp == ({} if excluded else {str(slash_tmp / "hooks"): "read", str(slash_tmp / "team.inc"): "read"})
+
+
+@pytest.mark.parametrize(
+    ("tool", "danger", "excluded", "expected_temp"),
+    [
+        (ToolName.PLAN, False, False, False),
+        (ToolName.BUILD, False, False, True),
+        (ToolName.BUILD, False, True, False),
+        (ToolName.BUILD, True, False, True),
+    ],
+)
+def test_codex_write_roots_are_the_profile_s_roots_and_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName, danger: bool, excluded: bool, expected_temp: bool
+) -> None:
+    """What detection compares: the user's own writable roots and /tmp too, which `--add-dir` and `:workspace` grant."""
+    monkeypatch.setattr(command_module, "SLASH_TMP", Path("/tmp"))
+    spec = make_spec(tmp_path, tool, danger=danger)
+    users_root = (tmp_path / "users-root").resolve()
+    home_config = tmp_path / "config.toml"
+    home_config.write_text(
+        f'[sandbox_workspace_write]\nwritable_roots = ["{users_root}"]\nexclude_slash_tmp = {str(excluded).lower()}\n',
+        encoding="utf-8",
+    )
+
+    roots = command_module.codex_write_roots(spec, home_config)
+
+    read_only = tool == ToolName.PLAN
+    assert roots.roots == (*spec.writable_roots, *([] if read_only else [users_root]))
+    slash_tmp = tuple(dict.fromkeys([Path("/tmp"), Path(os.path.realpath("/tmp"))]))
+    assert roots.temp_roots == (slash_tmp if expected_temp else ())
+
+
+@pytest.mark.parametrize(
+    ("hooks_path", "message"),
+    [(".", "holds the writable root"), ("hooks[1]", "glob character"), ("hooks*", "glob character")],
+)
+def test_a_hooks_directory_no_profile_entry_can_protect_refuses_the_run(
+    tmp_path: Path, hooks_path: str, message: str
+) -> None:
+    spec = make_spec(tmp_path, ToolName.BUILD)
+    _git(spec.repo_root, "init", "-q")
+    _git(spec.repo_root, "config", "core.hooksPath", hooks_path)
+
+    with pytest.raises(RunnerError, match=message.replace("[", r"\[")):
+        _profile_filesystem(spec)
+
+
+@pytest.mark.parametrize(("tool", "danger"), [(ToolName.REVIEW, False), (ToolName.PLAN, False), (ToolName.BUILD, True)])
+def test_only_a_profile_looks_up_git_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName, danger: bool
+) -> None:
+    """A read-only sandbox writes nowhere, and danger-full-access protects nothing."""
+    spec = make_spec(tmp_path, tool, danger=danger)
+    monkeypatch.setattr(command_module, "git_paths", lambda *args: pytest.fail("looked up"))
+
+    build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
 
 
 def test_read_only_tool_never_passes_advisory_roots_as_writable_roots(tmp_path: Path) -> None:
@@ -147,7 +514,7 @@ def test_read_only_tool_never_passes_advisory_roots_as_writable_roots(tmp_path: 
     assert str(advisory_root) not in command.argv
 
 
-def test_build_tool_maps_to_full_auto_and_extra_roots(tmp_path: Path) -> None:
+def test_build_tool_adds_extra_roots_and_never_asks_for_approval(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.BUILD)
 
     command = build_codex_command(
@@ -157,10 +524,8 @@ def test_build_tool_maps_to_full_auto_and_extra_roots(tmp_path: Path) -> None:
         REVIEW_AGENTS_ROOT,
     )
 
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     assert "--json" in command.argv
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    assert "--add-dir" in command.argv
+    assert command.argv[command.argv.index("--add-dir") + 1] == str(spec.writable_roots[1])
     assert "approval_policy=\"never\"" in command.argv
 
 
@@ -190,6 +555,8 @@ def test_per_run_scratch_is_writable_only_in_workspace_write(
 
 
 def test_danger_mode_maps_to_danger_full_access(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[sandbox_workspace_write]\nwritable_roots = ["/abs/root"]\n', encoding="utf-8")
     spec = make_spec(tmp_path, ToolName.REVERSE_ENGINEER, danger=True)
 
     command = build_codex_command(
@@ -197,12 +564,18 @@ def test_danger_mode_maps_to_danger_full_access(tmp_path: Path) -> None:
         "/opt/homebrew/bin/codex",
         spec.artifacts.output_schema_json,
         REVIEW_AGENTS_ROOT,
+        home_config,
     )
 
     assert command.argv[command.argv.index("-s") + 1] == "danger-full-access"
     assert "--json" in command.argv
     assert "--full-auto" not in command.argv  # removed from codex-cli
     assert ["-s", "danger-full-access"] == command.argv[command.argv.index("-s") : command.argv.index("-s") + 2]
+    assert "default_permissions" not in codex_overrides(command)
+    assert "permissions" not in codex_overrides(command)
+    # Nothing is sandboxed, so neither the user's roots nor the scratch are added.
+    add_dirs = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "--add-dir"]
+    assert add_dirs == [str(spec.writable_roots[1])]
 
 
 def test_reverse_engineer_tool_without_live_socket_root_does_not_enable_network_access(tmp_path: Path) -> None:
@@ -215,18 +588,15 @@ def test_reverse_engineer_tool_without_live_socket_root_does_not_enable_network_
         REVIEW_AGENTS_ROOT,
     )
 
-    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
-
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    assert "sandbox_workspace_write.network_access=true" not in config_values
-    assert not any(value.startswith("network.allow_unix_sockets=") for value in config_values)
+    assert "network" not in codex_overrides(command)["permissions"]["dobby_task-1"]
+    assert not any(value.startswith(("network.", "sandbox_workspace_write.")) for value in config_values(command))
 
 
+@pytest.mark.parametrize("tool, enabled", [(ToolName.REVERSE_ENGINEER, True), (ToolName.BUILD, None)])
 def test_reverse_engineer_tool_enables_unix_socket_network_access_when_live_socket_root_present(
-    tmp_path: Path,
+    tmp_path: Path, tool: ToolName, enabled: bool | None
 ) -> None:
-    spec = make_spec(tmp_path, ToolName.REVERSE_ENGINEER)
+    spec = make_spec(tmp_path, tool)
     socket_root = tmp_path / "ghidra-mcp-avery"
     socket_root.mkdir()
     (socket_root / "ghidra-123.sock").write_text("", encoding="utf-8")
@@ -240,15 +610,24 @@ def test_reverse_engineer_tool_enables_unix_socket_network_access_when_live_sock
         REVIEW_AGENTS_ROOT,
     )
 
-    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
-
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
     # Only network access lets a seatbelt-sandboxed command connect to the
-    # bridge socket (verified with `codex sandbox` on 0.171). The former
-    # network.allow_unix_sockets key does not exist and had no effect.
-    assert "sandbox_workspace_write.network_access=true" in config_values
-    assert not any(value.startswith("network.") for value in config_values)
+    # bridge socket (verified with `codex sandbox` on 0.171 and 0.174). A
+    # named profile ignores sandbox_workspace_write.network_access, so the
+    # grant is the profile's own; the former network.allow_unix_sockets key
+    # does not exist and had no effect.
+    profile = codex_overrides(command)["permissions"]["dobby_task-1"]
+    assert profile.get("network", {}).get("enabled") == enabled
+    assert not any(value.startswith(("network.", "sandbox_workspace_write.")) for value in config_values(command))
+
+
+def test_a_socket_directory_that_is_the_repository_enables_no_network(tmp_path: Path) -> None:
+    spec = make_spec(tmp_path, ToolName.REVERSE_ENGINEER)
+    (spec.repo_root / "ghidra-123.sock").write_text("", encoding="utf-8")
+    spec.writable_roots = [spec.repo_root]
+
+    command = build_codex_command(spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT)
+
+    assert "network" not in codex_overrides(command)["permissions"]["dobby_task-1"]
 
 
 def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
@@ -272,13 +651,29 @@ def test_review_tool_injects_selected_custom_agents(tmp_path: Path) -> None:
     assert "--json" in command.argv
     assert "features.multi_agent_v2=true" in config_values
     assert "agents.enabled=true" in config_values
-    # The v2 cap counts the root thread, but Codex derives it from
-    # agents.max_concurrent_threads_per_session + 1 (core/src/config/mod.rs,
-    # resolve_multi_agent_v2_config), so this key names the children alone.
+    # agents.max_concurrent_threads_per_session names the children alone; the
+    # v2 table's session-wide cap counts the root too. Both are pinned,
+    # because a user's [features.multi_agent_v2] table would otherwise take
+    # precedence (resolve_multi_agent_v2_config in core/src/config/mod.rs).
     # There is no top-level multi_agent_v2 table in ConfigToml.
     assert "agents.max_concurrent_threads_per_session=2" in config_values
     assert not any(value.startswith("multi_agent_v2.") for value in config_values)
-    assert not any(value.startswith("features.multi_agent_v2.") for value in config_values)
+    # Every key exists in codex-cli 0.169's MultiAgentV2ConfigToml, which
+    # denies unknown fields; nothing added only later.
+    assert codex_overrides(command)["features"]["multi_agent_v2"] == {
+        "enabled": True,
+        "tool_namespace": "collaboration",
+        "max_concurrent_threads_per_session": 3,
+        "disable_native_tools": False,
+        "wait_agent_enabled": True,
+        "disable_direct_message": True,
+        "expose_spawn_agent_model_overrides": False,
+        "non_code_mode_only": True,
+    }
+    # The pins follow the bool, so Codex turns it into a table first.
+    assert config_values.index("features.multi_agent_v2=true") < min(
+        index for index, value in enumerate(config_values) if value.startswith("features.multi_agent_v2.")
+    )
     assert 'history.persistence="save-all"' in config_values
     assert "features.multi_agent=true" not in config_values
     assert not any(value.startswith("agents.max_depth=") for value in config_values)
@@ -317,8 +712,8 @@ def test_single_agent_review_runs_without_multi_agent_overrides(tmp_path: Path) 
 
     assert command.argv[command.argv.index("-s") + 1] == "read-only"
     assert "--json" in command.argv
-    assert "--json" in command.argv
     assert "features.multi_agent_v2=true" not in config_values
+    assert not any(value.startswith("features.multi_agent_v2") for value in config_values)
     assert not any("agents.dobby_review_correctness.config_file=" in value for value in config_values)
 
 
@@ -393,8 +788,10 @@ args = ["-m", "dobby_subagent_mcp.server"]
 
     overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=("fetchaller",))
 
-    assert "mcp_servers.dobby.enabled=false" in overrides
-    assert "mcp_servers.local_dobby.enabled=false" in overrides
+    assert disabled_mcp_servers(overrides) == {
+        "dobby": {"enabled": False, "command": "uvx"},
+        "local_dobby": {"enabled": False, "command": "python"},
+    }
     assert not any("fetchaller" in override for override in overrides)
 
 
@@ -428,11 +825,61 @@ url = "https://example.invalid/mcp"
 
     overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=())
 
+    # One inline table: `-c` would split a dotted key inside "repo.helper".
     assert overrides == [
-        "mcp_servers.fetchaller.enabled=false",
-        "mcp_servers.helper.enabled=false",
-        'mcp_servers."repo.helper".enabled=false',
+        'mcp_servers={"fetchaller"={enabled=false,command="python"},'
+        '"helper"={enabled=false,command="/usr/local/bin/company-agent-wrapper"},'
+        '"repo.helper"={enabled=false,url="https://example.invalid/mcp"}}'
     ]
+    assert disabled_mcp_servers(overrides) == {
+        "fetchaller": {"enabled": False, "command": "python"},
+        "helper": {"enabled": False, "command": "/usr/local/bin/company-agent-wrapper"},
+        "repo.helper": {"enabled": False, "url": "https://example.invalid/mcp"},
+    }
+
+
+@pytest.mark.parametrize(
+    "server, fields",
+    [
+        ('command = "a"\nurl = "b"\n', {"command": "a"}),
+        ('url = "b"\n', {"url": "b"}),
+        ('command = ["a"]\nurl = "b"\n', {"url": "b"}),
+        ("command = 3\n", {}),
+        ("enabled = true\n", {}),
+    ],
+)
+def test_a_disabled_server_keeps_its_own_transport(tmp_path: Path, server: str, fields: dict) -> None:
+    """Codex loads a project's .codex/config.toml only when the project is
+    trusted, and refuses to start on an entry with no transport for a server
+    no loaded layer defines ("invalid transport", verified on 0.171). The
+    repeated value is the one a loaded layer already holds."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+    repo_root = _repo_with_codex_dir(tmp_path)
+    (repo_root / ".codex" / "config.toml").write_text("[mcp_servers.helper]\n" + server, encoding="utf-8")
+
+    overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=())
+
+    assert disabled_mcp_servers(overrides) == {"helper": {"enabled": False, **fields}}
+
+
+@pytest.mark.parametrize("config", ["", "mcp_servers = 3\n", "[mcp_servers]\n"])
+def test_no_configured_server_means_no_mcp_override(tmp_path: Path, config: str) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text(config, encoding="utf-8")
+
+    assert _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=()) == []
+
+
+def test_a_server_named_in_both_configs_is_disabled_once_from_the_users(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[mcp_servers.helper]\ncommand = "user-helper"\n', encoding="utf-8")
+    repo_root = _repo_with_codex_dir(tmp_path)
+    (repo_root / ".codex" / "config.toml").write_text('[mcp_servers.helper]\ncommand = "repo-helper"\n', encoding="utf-8")
+
+    overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=())
+
+    assert overrides == ['mcp_servers={"helper"={enabled=false,command="user-helper"}}']
 
 
 _ROLE_TEST_CONFIG = """
@@ -473,14 +920,9 @@ def test_each_role_keeps_only_its_mcp_allowlist(tmp_path: Path, tool: ToolName, 
     command = build_codex_command(
         spec, "/opt/homebrew/bin/codex", spec.artifacts.output_schema_json, REVIEW_AGENTS_ROOT, home_config
     )
-    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
-
-    disabled = {
-        value.removeprefix("mcp_servers.").removesuffix(".enabled=false")
-        for value in config_values
-        if value.startswith("mcp_servers.")
-    }
-    assert disabled == {"fetchaller", "ghidra", "github", "dobby_named_fetchaller"} - kept
+    disabled = disabled_mcp_servers(config_values(command))
+    assert set(disabled) == {"fetchaller", "ghidra", "github", "dobby_named_fetchaller"} - kept
+    assert all(server["enabled"] is False for server in disabled.values())
 
 
 def test_an_allowlisted_name_that_launches_dobby_is_still_disabled(tmp_path: Path) -> None:
@@ -489,7 +931,75 @@ def test_an_allowlisted_name_that_launches_dobby_is_still_disabled(tmp_path: Pat
 
     overrides = _mcp_disable_overrides(tmp_path, home_config_path=home_config, allowed=("fetchaller",))
 
-    assert overrides == ["mcp_servers.fetchaller.enabled=false"]
+    assert overrides == ['mcp_servers={"fetchaller"={enabled=false,command="uvx"}}']
+
+
+# What `codex mcp list` reports, by name: each server's transport, as
+# `runtime.list_codex_mcp_servers` returns it.
+_LISTED = {
+    "system.one": {"type": "stdio", "command": "sys-bin", "args": ["--x"], "env": None},
+    "remote": {"type": "streamable_http", "url": "https://mcp.example.invalid/mcp", "bearer_token_env_var": None},
+    "unreadable": {},
+    "fetchaller": {"type": "stdio", "command": "fetchaller-bin", "args": []},
+}
+
+
+def test_servers_only_codex_lists_are_disabled_with_their_effective_transport(tmp_path: Path) -> None:
+    """/etc/codex/config.toml, a managed profile and a cloud bundle are in no
+    file Dobby reads. Codex loads the same layers for the run, so the listed
+    transport is the one already in effect."""
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+
+    overrides = _mcp_disable_overrides(
+        tmp_path / "repo", home_config_path=home_config, allowed=("fetchaller",), listed=_LISTED
+    )
+
+    assert disabled_mcp_servers(overrides) == {
+        "system.one": {"enabled": False, "command": "sys-bin"},
+        "remote": {"enabled": False, "url": "https://mcp.example.invalid/mcp"},
+        "unreadable": {"enabled": False},
+    }
+
+
+def test_a_listed_allowlisted_server_that_launches_dobby_is_disabled(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+    listed = {"fetchaller": {"type": "stdio", "command": "uvx", "args": ["dobby-subagent-mcp"]}}
+
+    overrides = _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=("fetchaller",), listed=listed)
+
+    assert overrides == ['mcp_servers={"fetchaller"={enabled=false,command="uvx"}}']
+
+
+def test_a_server_in_a_config_file_and_the_listing_is_disabled_once_with_the_files_transport(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[mcp_servers.helper]\ncommand = "user-helper"\n', encoding="utf-8")
+    listed = {"helper": {"type": "stdio", "command": "effective-helper"}, "other": {"command": "other-bin"}}
+
+    overrides = _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=(), listed=listed)
+
+    assert overrides == [
+        'mcp_servers={"helper"={enabled=false,command="user-helper"},"other"={enabled=false,command="other-bin"}}'
+    ]
+
+
+def test_the_command_disables_what_the_listing_reports(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text("", encoding="utf-8")
+    spec = make_spec(tmp_path, ToolName.REVIEW)
+
+    command = build_codex_command(
+        spec,
+        "/opt/homebrew/bin/codex",
+        spec.artifacts.output_schema_json,
+        REVIEW_AGENTS_ROOT,
+        home_config,
+        listed_mcp_servers=_LISTED,
+    )
+
+    # Review keeps no server at all.
+    assert set(disabled_mcp_servers(config_values(command))) == set(_LISTED)
 
 
 @pytest.mark.parametrize("tool", list(ToolName))
@@ -527,12 +1037,9 @@ args = ["--profile", "review"]
         home_config,
     )
 
-    config_values = [
-        command.argv[index + 1]
-        for index, value in enumerate(command.argv)
-        if value == "-c"
-    ]
-    assert "mcp_servers.helper.enabled=false" in config_values
+    assert disabled_mcp_servers(config_values(command)) == {
+        "helper": {"enabled": False, "command": "/usr/local/bin/company-agent-wrapper"}
+    }
 
 
 def test_dobby_mcp_disable_overrides_quote_dynamic_toml_key_segments(
@@ -559,9 +1066,13 @@ args = ["dobby-subagent-mcp"]
 
     overrides = _mcp_disable_overrides(tmp_path, home_config_path=home_config, allowed=("fetchaller",))
 
-    assert 'mcp_servers."codex.dobby".enabled=false' in overrides
-    assert 'mcp_servers."local dobby".enabled=false' in overrides
-    assert 'mcp_servers."quoted\\\"dobby".enabled=false' in overrides
+    assert len(overrides) == 1
+    assert '"quoted\\"dobby"={enabled=false,command="uvx"}' in overrides[0]
+    assert disabled_mcp_servers(overrides) == {
+        "codex.dobby": {"enabled": False, "command": "uvx"},
+        "local dobby": {"enabled": False, "command": "python"},
+        'quoted"dobby': {"enabled": False, "command": "uvx"},
+    }
 
 
 def test_dobby_mcp_disable_overrides_respects_codex_home_env(
@@ -586,7 +1097,7 @@ args = ["dobby-subagent-mcp"]
 
     overrides = _mcp_disable_overrides(repo_root, home_config_path=None, allowed=("fetchaller",))
 
-    assert overrides == ["mcp_servers.dobby.enabled=false"]
+    assert overrides == ['mcp_servers={"dobby"={enabled=false,command="uvx"}}']
 
 
 def _repo_with_codex_dir(tmp_path: Path) -> Path:
@@ -673,7 +1184,7 @@ def test_a_symlinked_user_codex_config_is_followed_for_its_servers(tmp_path: Pat
 
     overrides = _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=())
 
-    assert overrides == ["mcp_servers.helper.enabled=false"]
+    assert overrides == ['mcp_servers={"helper"={enabled=false,command="helper"}}']
 
 
 @pytest.mark.asyncio
@@ -775,9 +1286,7 @@ args = ["dobby-subagent-mcp"]
         seeded_config,
     )
 
-    config_values = [command.argv[index + 1] for index, value in enumerate(command.argv) if value == "-c"]
-
-    assert "mcp_servers.dobby.enabled=false" in config_values
+    assert disabled_mcp_servers(config_values(command)) == {"dobby": {"enabled": False, "command": "uvx"}}
 
 
 def test_review_tool_requires_explicit_agent_assets_root_for_orchestrated(tmp_path: Path) -> None:
@@ -1266,15 +1775,14 @@ def test_assigned_agent_config_rejects_non_table_nested_values(tmp_path: Path) -
 def test_dynamic_toml_key_segments_survive_astral_characters(tmp_path: Path) -> None:
     """An emoji in an MCP server name must not produce invalid TOML.
 
-    _toml_key_segment used json.dumps, which escapes astral characters as
-    surrogate pairs. TOML rejects those, so a repo-local config with such a
-    server name made the review disable-overrides unparseable.
+    json.dumps escapes astral characters as surrogate pairs, which TOML
+    rejects, so a repo-local config with such a server name would make the
+    disable override unparseable.
     """
-    from dobby_subagent_mcp.backends.codex.command import _toml_key_segment
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[mcp_servers."server-\U0001f600"]\ncommand = "x"\n', encoding="utf-8")
 
-    segment = _toml_key_segment("server-\U0001f600")
-    parsed = tomllib.loads(f"mcp_servers.{segment}.enabled = false\n")
-    assert parsed["mcp_servers"]["server-\U0001f600"]["enabled"] is False
+    overrides = _mcp_disable_overrides(tmp_path / "repo", home_config_path=home_config, allowed=())
 
-    # Plain names stay bare, so existing overrides are unchanged.
-    assert _toml_key_segment("ghidra") == "ghidra"
+    assert "\U0001f600" in overrides[0]
+    assert disabled_mcp_servers(overrides) == {"server-\U0001f600": {"enabled": False, "command": "x"}}

@@ -49,6 +49,8 @@ class GeminiRuntime:
     home: Path
     workspace: Path
     settings_path: Path
+    # The output schema agy reads, a private copy of the run record's.
+    output_schema_path: Path
     scratch_root: Path
     user_home: Path
     # TMPDIR/TMP/TEMP and the per-run caches, every one inside scratch_root.
@@ -164,6 +166,7 @@ def prepare_gemini_runtime(
         home=home,
         workspace=workspace,
         settings_path=root / "settings.json",
+        output_schema_path=root / "output-schema.json",
         scratch_root=scratch,
         user_home=user_home,
         scratch_env=scratch_env,

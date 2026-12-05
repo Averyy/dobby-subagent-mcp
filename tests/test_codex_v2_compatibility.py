@@ -752,6 +752,25 @@ def _root_leaves_v2(codex_home: Path) -> None:
     _edit_session(codex_home, None, edit)
 
 
+def _root_chooses_v3(codex_home: Path) -> None:
+    """codex-cli 0.174 honours a model catalog entry's multi-agent v3 over
+    features.multi_agent_v2, recording "v3" in the root's turn context. One v3
+    turn after a v2 one is enough, and only the v3 cause is reported."""
+    def edit(items: list[dict]) -> None:
+        (turn_context,) = [item for item in items if item["type"] == "turn_context"]
+        later = json.loads(json.dumps(turn_context))
+        later["payload"]["multi_agent_version"] = "v3"
+        items.insert(items.index(turn_context) + 1, later)
+
+    _edit_session(codex_home, None, edit)
+
+
+_V3_ISSUE = (
+    "Codex chose multi-agent v3 for this model, which Dobby does not verify yet; "
+    "rerun the review with a model whose Codex catalog entry uses multi-agent v2"
+)
+
+
 @pytest.mark.parametrize(
     ("tamper", "issue"),
     [
@@ -762,8 +781,9 @@ def _root_leaves_v2(codex_home: Path) -> None:
             _root_leaves_v2,
             "Codex root rollout did not prove multi-agent v2 execution; observed turn-context versions: v1",
         ),
+        (_root_chooses_v3, _V3_ISSUE),
     ],
-    ids=["unexpected-child-session", "unselected-spawn", "unselected-start", "root-not-v2"],
+    ids=["unexpected-child-session", "unselected-spawn", "unselected-start", "root-not-v2", "root-chose-v3"],
 )
 def test_captured_global_evidence_failure_quarantines_every_lens(
     tmp_path: Path,
@@ -782,6 +802,16 @@ def test_captured_global_evidence_failure_quarantines_every_lens(
     result = _verified_review_worker_result_from_rollouts(evidence)
     assert result.summary == "Multi-agent review evidence failed validation; no findings were returned."
     assert result.completeness == Completeness.BLOCKED
+
+
+def test_a_v3_root_names_its_cause_in_the_review_failure(tmp_path: Path) -> None:
+    codex_home = _captured_home(tmp_path)
+    _root_chooses_v3(codex_home)
+
+    _evidence, diagnostics = _captured_evidence(codex_home)
+
+    assert diagnostics.failure_summary() == "Review multi-agent v2 execution manifest is invalid: " + _V3_ISSUE
+    assert diagnostics.warnings == [_V3_ISSUE]
 
 
 _PARSER_READS = {

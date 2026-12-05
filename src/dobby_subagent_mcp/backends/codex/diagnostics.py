@@ -14,9 +14,11 @@ _STALL_LINE_MAX_CHARS = 240
 def _collect_sandbox_violations(stdout: str) -> list[str]:
     """Sandbox violations the ``--json`` stream reports, first seen first.
 
-    Structural where the stream allows (codex-rs/exec/src/exec_events.rs): a
-    command item that ends ``declined`` was rejected rather than run. A
-    sandbox denial is reported as an ordinary ``failed`` command
+    Structural where the stream allows (codex-rs/exec/src/exec_events.rs,
+    the same in 0.169, 0.171 and 0.174): a command item that ends
+    ``declined`` was rejected rather than run, and a ``file_change`` item
+    that ends ``failed`` is a patch that did not apply. A command the sandbox
+    stops is reported as an ordinary ``failed`` command
     (codex-rs/core/src/tools/events.rs maps ``SandboxErr::Denied`` to its
     output), so only a failed command's own output is read for the denial.
     Nothing else in the stream, and nothing on stderr, is: under ``--json``
@@ -27,25 +29,52 @@ def _collect_sandbox_violations(stdout: str) -> list[str]:
         item = payload.get("item")
         if payload.get("type") != "item.completed" or not isinstance(item, dict):
             continue
-        if item.get("type") != "command_execution":
-            continue
-        output = item.get("aggregated_output")
-        output_text = output if isinstance(output, str) else ""
         found: list[str] = []
-        if item.get("status") == "declined":
-            command = item.get("command")
-            reason = output_text.strip().splitlines()[0] if output_text.strip() else "no reason given"
-            found.append(f"Codex declined to run {command!r}: {reason}")
-        elif item.get("status") == "failed":
-            found.extend(
-                violation
-                for violation in (_sandbox_violation_from_text(line) for line in output_text.splitlines())
-                if violation is not None
-            )
+        if item.get("type") == "file_change":
+            if item.get("status") == "failed":
+                found.append(_failed_patch_violation(item))
+        elif item.get("type") == "command_execution":
+            output = item.get("aggregated_output")
+            output_text = output if isinstance(output, str) else ""
+            if item.get("status") == "declined":
+                command = item.get("command")
+                reason = output_text.strip().splitlines()[0] if output_text.strip() else "no reason given"
+                found.append(f"Codex declined to run {command!r}: {reason}")
+            elif item.get("status") == "failed":
+                found.extend(
+                    violation
+                    for violation in (_sandbox_violation_from_text(line) for line in output_text.splitlines())
+                    if violation is not None
+                )
         for violation in found:
             if violation not in violations:
                 violations.append(violation)
     return violations
+
+
+def _failed_patch_violation(item: dict) -> str:
+    """A ``failed`` patch, named by the paths it changes.
+
+    The item carries only ``changes[{path, kind}]`` and its status, never the
+    reason, and exec reports a ``declined`` patch as ``failed`` too
+    (event_processor_with_jsonl_output.rs). A patch gets an item only once
+    Codex's own path check has let it through (codex-rs/core/src/tools/
+    handlers/apply_patch.rs), so in a sandboxed run the usual cause is the
+    sandbox refusing the write: "Failed to create parent directories" or
+    "Failed to write file" from the sandboxed writer. A patch the path check
+    itself rejects ("patch rejected: writing outside of the project") emits
+    no item at all.
+    """
+    changes = item.get("changes")
+    paths = [
+        change["path"]
+        for change in (changes if isinstance(changes, list) else [])
+        if isinstance(change, dict) and isinstance(change.get("path"), str)
+    ]
+    return (
+        f"Codex could not apply a patch to {', '.join(paths) or 'unnamed files'}: the sandbox denied the write, "
+        "or it failed another way the --json stream does not tell apart"
+    )
 
 
 def _sandbox_violation_from_text(line: str) -> str | None:

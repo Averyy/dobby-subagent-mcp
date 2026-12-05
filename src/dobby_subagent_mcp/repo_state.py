@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -17,12 +18,37 @@ from pydantic import ValidationError
 from dobby_subagent_mcp.backends.codex.diagnostics import _first_meaningful_output_line
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import read_regular_file
-from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv
+from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv, git_directories
 from dobby_subagent_mcp.models import MUTATING_TOOLS, READ_ONLY_TOOLS, FileDiff, RepoSnapshot, ToolName, WorkerResult
 from dobby_subagent_mcp.paths import public_file_label
 from dobby_subagent_mcp.process import _communicate_with_deadline, _create_process_with_deadline
+from dobby_subagent_mcp.protected_paths import git_paths, is_within, resolved_target, within_any
 
 
+# What a worker could edit to make git, Codex, Claude Code or Gemini CLI run
+# code outside any sandbox, compared before and after every run: these in the
+# repository and each writable root, PROTECTED_GIT_ENTRIES in each of their
+# git directories, and other worktrees' `.git`, git's hooks directories,
+# config files and template directories, and symlink targets where a root
+# holds them (see _protected_paths). Not `.dobby`: Dobby
+# writes the run's own records there while it runs, so keeping workers out of
+# it is left to the sandbox.
+PROTECTED_ROOT_ENTRIES = (".codex", ".agents", ".claude", ".gemini", ".mcp.json")
+PROTECTED_GIT_ENTRIES = ("hooks", "config", "config.worktree", "info")
+# Entries recorded per protected path. A walk stops there and is reported
+# incomplete, so a planted tree of millions of entries cannot stall a snapshot.
+PROTECTED_TREE_MAX_ENTRIES = 10_000
+# Written in normal use, never read as configuration, so never compared.
+# Claude Code keeps its own worktrees (each a whole checkout another session
+# may be editing), subagent memory and its scheduler lock in `.claude`; git
+# rewrites `info/refs` on every repack, `git gc --auto` included.
+_UNCOMPARED_CHILDREN = {".claude": frozenset({"worktrees", "agent-memory", "scheduled_tasks.lock"})}
+_UNCOMPARED_GIT_CHILDREN = {"info": frozenset({"refs"})}
+# Finder writes one into any folder it shows.
+_FINDER_METADATA = ".DS_Store"
+# A directory is listed through a descriptor that followed no link and
+# waited on no FIFO, and leaks into no process started meanwhile.
+_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _MISSING_PATH_FINGERPRINT = "<missing>"
 _FILE_DIFF_MAX_BYTES = 2 * 1024 * 1024  # per-file content cap for diff capture
 # One budget for all of a run's ``git show`` calls together; each is also
@@ -210,34 +236,207 @@ def _git_submodule_paths(repo_root: Path) -> list[str]:
     return paths
 
 
-def _tree_metadata_fingerprint(path: Path) -> str:
-    """A submodule's worktree compared by each entry's name, type, size, inode and mtime, never its content.
+def _entry_metadata(info: os.stat_result) -> str:
+    """One entry's type, permissions, owner and inode; for anything but a directory also its size and times.
 
-    Nothing inside is opened or followed, and no git runs there. An edit
-    changes the edited file's size or mtime, which is what this sees.
+    The ctime is set by the kernel on every write, chmod, link or rename, and
+    no system call sets it back, so an edit that restores a file's size and
+    mtime still shows. A directory's own size and times only restate which
+    entries it holds, and those are recorded one by one.
     """
-    if not (path.exists() or path.is_symlink()):
-        return _MISSING_PATH_FINGERPRINT
+    identity = f"{info.st_mode}:{info.st_uid}:{info.st_gid}:{info.st_ino}"
+    if stat.S_ISDIR(info.st_mode):
+        return identity
+    return f"{identity}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _directory_entries(
+    directory: Path, expected: os.stat_result, limit: int | None
+) -> tuple[list[tuple[str, os.stat_result | None]], bool] | None:
+    """The sorted ``(name, lstat)`` of at most ``limit`` entries of ``directory``, and whether more were left.
+
+    None when the directory cannot be listed, or is no longer the one
+    ``expected`` describes (replaced, or swapped for a link, since it was
+    seen). It is opened without following a link or waiting on a FIFO, and
+    each entry is looked up relative to that descriptor, never followed. An
+    entry removed meanwhile has no lstat.
+    """
+    try:
+        fd = os.open(directory, _DIRECTORY_OPEN_FLAGS)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
+            return None
+        names: list[str] = []
+        truncated = False
+        with os.scandir(fd) as listing:
+            for entry in listing:
+                if limit is not None and len(names) >= limit:
+                    truncated = True
+                    break
+                names.append(entry.name)
+        entries: list[tuple[str, os.stat_result | None]] = []
+        for name in sorted(names):
+            try:
+                entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+            except FileNotFoundError:
+                entries.append((name, None))
+        return entries, truncated
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _tree_metadata(
+    path: Path,
+    *,
+    skip: Callable[[str], bool] | None = None,
+    max_entries: int | None = None,
+    descend: bool = True,
+) -> tuple[str, bool]:
+    """``(fingerprint, complete)`` of ``path`` and everything under it, by metadata alone.
+
+    Nothing is read, nothing is followed, and no git runs. A missing path has
+    its own fingerprint. ``skip`` takes an entry's path relative to ``path``
+    and leaves it out, with everything under it. The walk lists at most
+    ``max_entries`` entries below ``path``, skipped ones included, in a fixed
+    order, and past that stops and is incomplete; with ``descend`` False
+    only ``path`` itself is recorded.
+    """
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return _MISSING_PATH_FINGERPRINT, True
     digest = hashlib.sha256(b"tree-metadata\0")
 
-    def add(entry: Path) -> None:
-        relative = entry.relative_to(path).as_posix().encode("utf-8", errors="surrogateescape")
-        digest.update(relative + b"\0")
-        try:
-            info = entry.lstat()
-        except FileNotFoundError:
-            # Removed while the tree was walked: that alone is a change.
-            digest.update(b"gone\0")
-            return
-        digest.update(f"{info.st_mode}:{info.st_size}:{info.st_ino}:{info.st_mtime_ns}\0".encode())
+    def add(relative: str, entry: os.stat_result | None) -> None:
+        digest.update(relative.encode("utf-8", errors="surrogateescape") + b"\0")
+        # Removed while the tree was walked: that alone is a change.
+        digest.update((b"gone" if entry is None else _entry_metadata(entry).encode("ascii")) + b"\0")
 
-    add(path)
-    if stat.S_ISDIR(path.lstat().st_mode):
-        for root, directories, files in os.walk(path, followlinks=False):
-            directories.sort()
-            for name in [*directories, *sorted(files)]:
-                add(Path(root) / name)
-    return digest.hexdigest()
+    add(".", info)
+    remaining = max_entries
+    pending = [("", info)] if descend and stat.S_ISDIR(info.st_mode) else []
+    while pending:
+        relative, expected = pending.pop()
+        listed = _directory_entries(path / relative, expected, remaining)
+        if listed is None:
+            digest.update(relative.encode("utf-8", errors="surrogateescape") + b"\0unlistable\0")
+            continue
+        entries, truncated = listed
+        if remaining is not None:
+            remaining -= len(entries)
+        subdirectories: list[tuple[str, os.stat_result]] = []
+        for name, entry in entries:
+            child = f"{relative}/{name}" if relative else name
+            if skip is not None and skip(child):
+                continue
+            add(child, entry)
+            if entry is None:
+                continue
+            if stat.S_ISDIR(entry.st_mode):
+                subdirectories.append((child, entry))
+        if truncated:
+            digest.update(b"\0truncated\0")
+            return digest.hexdigest(), False
+        # Popped in name order, each directory's tree before the next's.
+        pending.extend(reversed(subdirectories))
+    return digest.hexdigest(), True
+
+
+def _tree_metadata_fingerprint(path: Path) -> str:
+    """A submodule's worktree compared by each entry's name and metadata (``_entry_metadata``), never its content.
+
+    Nothing inside is opened or followed, and no git runs there.
+    """
+    return _tree_metadata(path)[0]
+
+
+@dataclass(frozen=True)
+class _ProtectedPath:
+    path: Path
+    # Entries under it, by relative path, that are never compared.
+    skip: Callable[[str], bool] | None = None
+    # False to record the path alone, never what is under it.
+    descend: bool = True
+
+
+def _uncompared(children: frozenset[str] = frozenset()) -> Callable[[str], bool]:
+    """Finder's ``.DS_Store`` at any depth, and ``children`` directly under the protected path."""
+
+    def skip(relative: str) -> bool:
+        return relative in children or relative.rpartition("/")[2] == _FINDER_METADATA
+
+    return skip
+
+
+def _protected_paths(
+    repo_root: Path, roots: Sequence[Path], temp_roots: Sequence[Path] = ()
+) -> dict[str, _ProtectedPath]:
+    """Everything a worker could edit to make git, Codex, Claude Code or Gemini CLI run code, by label.
+
+    For the repository and each other root: its ``.git`` entry (only the
+    entry: a repository's own git directory changes in normal use), the
+    ``PROTECTED_ROOT_ENTRIES``, and, when it is in a git worktree, the
+    ``PROTECTED_GIT_ENTRIES`` of its git directory and common git directory,
+    which a linked worktree keeps outside it. Then, outside those, the
+    ``.git`` entry of every other worktree of the repositories a root
+    holds, and git's hooks directories, config files and template
+    directories (``protected_paths.git_paths``), where a root or one of
+    ``temp_roots`` reaches them (one that holds a whole root is left to the
+    launch, which refuses it), and where any of these leads through a
+    symlink inside one, compared there too. On a case-insensitive volume the
+    lstat of ``.claude`` finds a ``.CLAUDE`` too. A label is the path
+    relative to the repository root, or the absolute path outside it.
+    """
+    all_roots = list(dict.fromkeys([repo_root, *roots]))
+    write_roots = [*all_roots, *temp_roots]
+    protected: dict[Path, _ProtectedPath] = {}
+    for root in all_roots:
+        protected.setdefault(root / ".git", _ProtectedPath(root / ".git", descend=False))
+        for name in PROTECTED_ROOT_ENTRIES:
+            skip = _uncompared(_UNCOMPARED_CHILDREN.get(name, frozenset()))
+            protected.setdefault(root / name, _ProtectedPath(root / name, skip))
+        for git_dir in git_directories(root) or ():
+            for name in PROTECTED_GIT_ENTRIES:
+                skip = _uncompared(_UNCOMPARED_GIT_CHILDREN.get(name, frozenset()))
+                protected.setdefault(git_dir / name, _ProtectedPath(git_dir / name, skip))
+    walked = [path for path, entry in protected.items() if entry.descend]
+    found = git_paths(all_roots, write_roots)
+    for path in found.worktree_entries:
+        if not within_any(path, walked):
+            protected.setdefault(path, _ProtectedPath(path, descend=False))
+    for path in found.code:
+        if not within_any(path, walked) and not any(is_within(root, path) for root in write_roots):
+            protected.setdefault(path, _ProtectedPath(path, _uncompared()))
+    walked = [path for path, entry in protected.items() if entry.descend]
+    for path, entry in list(protected.items()):
+        target = resolved_target(path, write_roots)
+        if target is not None and not within_any(target, walked):
+            protected.setdefault(target, replace(entry, path=target))
+    return {public_file_label(path, repo_root): entry for path, entry in protected.items()}
+
+
+def _protected_path_fingerprints(
+    repo_root: Path, roots: Sequence[Path], temp_roots: Sequence[Path] = ()
+) -> tuple[dict[str, str], list[str]]:
+    """``(fingerprint by label, labels whose walk stopped at its bound)`` for ``_protected_paths``."""
+    fingerprints: dict[str, str] = {}
+    incomplete: list[str] = []
+    for label, protected in _protected_paths(repo_root, roots, temp_roots).items():
+        fingerprint, complete = _tree_metadata(
+            protected.path,
+            skip=protected.skip,
+            max_entries=PROTECTED_TREE_MAX_ENTRIES,
+            descend=protected.descend,
+        )
+        fingerprints[label] = fingerprint
+        if not complete:
+            incomplete.append(label)
+    return fingerprints, incomplete
 
 
 def _repo_path_fingerprint(repo_root: Path, path: str) -> str | None:
@@ -300,7 +499,15 @@ def _build_repo_snapshot(
     *,
     include_head: bool,
     use_metadata_fingerprints: bool,
+    protected_roots: Sequence[Path] = (),
+    temp_roots: Sequence[Path] = (),
 ) -> RepoSnapshot:
+    """The repository's state, with the protected paths of it and of each of ``protected_roots``.
+
+    Inside ``temp_roots``, other directories the worker can write, only git's
+    code paths are compared.
+    """
+    protected_paths, incomplete_protected_paths = _protected_path_fingerprints(repo_root, protected_roots, temp_roots)
     status = _git_status(repo_root)
     # `git status` never looks inside a submodule (see `_git_status`), so
     # every submodule is a candidate and is compared by the metadata of
@@ -321,6 +528,8 @@ def _build_repo_snapshot(
         head_commit=_git_head(repo_root) if include_head else None,
         dirty_files=dirty_files,
         path_fingerprints=path_fingerprints,
+        protected_paths=protected_paths,
+        incomplete_protected_paths=incomplete_protected_paths,
     )
 
 
@@ -330,7 +539,10 @@ async def _capture_repo_snapshot_with_deadline(
     *,
     include_head: bool,
     use_metadata_fingerprints: bool,
+    protected_roots: Sequence[Path] = (),
+    temp_roots: Sequence[Path] = (),
 ) -> RepoSnapshot:
+    """``_build_repo_snapshot`` in the helper process, killed with its git commands at ``deadline``."""
     # Isolated mode (-I), started outside the repository: with -m, Python
     # otherwise puts its working directory first on sys.path, so a module a
     # worker wrote into the repository (a `pydantic.py`, a `json.py`) would
@@ -348,6 +560,10 @@ async def _capture_repo_snapshot_with_deadline(
         argv.append("--include-head")
     if use_metadata_fingerprints:
         argv.append("--use-metadata-fingerprints")
+    for root in protected_roots:
+        argv.extend(["--protected-root", str(root)])
+    for root in temp_roots:
+        argv.extend(["--temp-root", str(root)])
 
     process = await _create_process_with_deadline(
         argv,
@@ -392,6 +608,17 @@ def _changed_status_files(before: RepoSnapshot, after: RepoSnapshot) -> list[str
         if before.path_fingerprints.get(path) != after.path_fingerprints.get(path):
             changed.append(path)
     return changed
+
+
+def _changed_protected_paths(before: RepoSnapshot, after: RepoSnapshot) -> list[str]:
+    """Protected paths whose fingerprint differs, or that only one snapshot has.
+
+    A path only one side has means the git directories moved: a worktree's
+    ``.git`` file or ``commondir`` was rewritten, or a root became or stopped
+    being a repository.
+    """
+    labels = dict.fromkeys([*before.protected_paths, *after.protected_paths])
+    return [label for label in labels if before.protected_paths.get(label) != after.protected_paths.get(label)]
 
 
 def _looks_binary(data: bytes) -> bool:

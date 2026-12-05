@@ -200,8 +200,10 @@ _SPAWN_REQUIRED_FIELDS = frozenset(
 # needs: spawn each lens, list and wait for them, and interrupt one that
 # overruns. None of them carries parent-written content to a running child.
 # Any other call in Codex's `collaboration` namespace fails the evidence.
-# codex-cli 0.171 exposes collaboration tools only as direct calls, never
-# inside `functions.exec`, so each one is a root `function_call` record.
+# Dobby pins features.multi_agent_v2.non_code_mode_only and tool_namespace
+# (command.py, _MULTI_AGENT_V2_PINS), so collaboration tools are direct calls
+# in this namespace, never inside `functions.exec`, and each one is a root
+# `function_call` record.
 _PARENT_COLLABORATION_CALLS = frozenset(
     {"spawn_agent", "list_agents", "wait_agent", "interrupt_agent"}
 )
@@ -542,7 +544,17 @@ def _review_rollout_evidence(
         payload = item.get("payload")
         if item.get("type") == "turn_context" and isinstance(payload, dict):
             root_multi_agent_versions.append(payload.get("multi_agent_version"))
-    if not root_multi_agent_versions or any(
+    if "v3" in root_multi_agent_versions:
+        # codex-cli 0.174 honours a model catalog's tool version over
+        # features.multi_agent_v2 (Config::multi_agent_version_override), and
+        # no config key pins v2 again. v3 runs on the same runtime with other
+        # tools (stop_agent for interrupt_agent), so say which, rather than
+        # leave a generic mode mismatch.
+        read_issues.append(
+            "Codex chose multi-agent v3 for this model, which Dobby does not verify yet; "
+            "rerun the review with a model whose Codex catalog entry uses multi-agent v2"
+        )
+    elif not root_multi_agent_versions or any(
         version != "v2" for version in root_multi_agent_versions
     ):
         rendered_versions = ", ".join(

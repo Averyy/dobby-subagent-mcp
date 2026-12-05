@@ -2,9 +2,11 @@
 
 The backend reports what the worker said (``WorkerOutcome``). This module
 decides what the run *was*: it attributes repository changes, checks git
-history, ranks the ways a run can end (stall, timeout, exit status, an
-unusable result, failed review evidence, a sandbox violation), and builds the
-response with its completeness, review details and diffs.
+history and the files that make git, Codex, Claude Code or Gemini CLI run code,
+ranks the ways a run can end (a changed protected file, stall, timeout, exit
+status, an unusable result, failed review evidence, another sandbox
+violation), and builds the response with its completeness, review details and
+diffs.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from dobby_subagent_mcp.backends.base import RunExit, WorkerOutcome
 from dobby_subagent_mcp.collections_util import _merge_preserving_order
 from dobby_subagent_mcp.models import (
     MUTATING_TOOLS,
+    READ_ONLY_TOOLS,
     Completeness,
     Provider,
     RepoSnapshot,
@@ -25,7 +28,13 @@ from dobby_subagent_mcp.models import (
     ToolName,
     ToolResponse,
 )
-from dobby_subagent_mcp.repo_state import _changed_status_files, _file_diffs_for_run, _path_is_within_repo
+from dobby_subagent_mcp.repo_state import (
+    PROTECTED_TREE_MAX_ENTRIES,
+    _changed_protected_paths,
+    _changed_status_files,
+    _file_diffs_for_run,
+    _path_is_within_repo,
+)
 from dobby_subagent_mcp.reverse_engineer_details import (
     reverse_engineer_details_for_run,
     reverse_engineer_failure_details,
@@ -37,6 +46,42 @@ SNAPSHOT_INCOMPLETE_WARNING = "Post-run repo snapshot timed out; repo change ver
 MUTATION_UNVERIFIED_ERROR = "Post-run repo snapshot timed out; mutating tool results could not be fully verified"
 HISTORY_CHANGED_ERROR = "Mutating tool changed git history or references, which Dobby does not allow"
 _EXTERNAL_CHANGE_PREVIEW = 10
+
+
+def protected_paths_changed_error(paths: list[str]) -> str:
+    """A run that is not ``danger`` changed files that make git, Codex, Claude Code or Gemini CLI run code."""
+    return (
+        f"Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during the "
+        f"run: {', '.join(paths)}. Inspect them before running git, Codex, Claude Code or Gemini CLI in that "
+        "repository. A change you made yourself during the run, such as Claude Code saving an approval to "
+        ".claude/settings.local.json, also triggers this."
+    )
+
+
+def protected_paths_changed_warning(paths: list[str]) -> str:
+    """A ``danger`` run changed them, which its full access allows."""
+    return (
+        f"Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during "
+        f"this danger=true run, which allows it: {', '.join(paths)}. Inspect them before running git, Codex, "
+        "Claude Code or Gemini CLI in that repository."
+    )
+
+
+def protected_paths_changed_during_read_only_warning(paths: list[str]) -> str:
+    """A read-only run's sandbox writes nowhere in the repository, so the change was almost surely someone else's."""
+    return (
+        f"Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during this "
+        f"read-only run, whose sandbox let the worker write none of them, so the change is most likely yours, "
+        f"such as Claude Code saving an approval to .claude/settings.local.json: {', '.join(paths)}. Inspect "
+        "them before running git, Codex, Claude Code or Gemini CLI in that repository if you did not make it."
+    )
+
+
+def protected_paths_incomplete_warning(paths: list[str]) -> str:
+    return (
+        f"Dobby compared only the first {PROTECTED_TREE_MAX_ENTRIES} entries of {', '.join(paths)}; "
+        "a change past them would go unnoticed."
+    )
 
 
 def provider_label(spec: ResolvedInvocation) -> str:
@@ -218,6 +263,38 @@ def _judge_read_only_changes(verdict: _Verdict, detected: list[str], reported: l
     )
 
 
+def _judge_protected_paths(
+    verdict: _Verdict, spec: ResolvedInvocation, baseline: RepoSnapshot, after: RepoSnapshot | None
+) -> None:
+    """Files that make git, Codex, Claude Code or Gemini CLI run code must be as a mutating run found them.
+
+    Judged first, for every tool: it is the one failure that leaves a hazard
+    behind the run, which the next git command in the repository could set
+    off, so it leads the summary. Who changed them cannot be told, so a
+    change the user made during a mutating run counts too. A ``danger`` run
+    has full access by design and only warns. So does a read-only run: both
+    providers deny it every write in the repository and each root (Codex's
+    ``-s read-only``, agy's ``write_file`` denials), so a change is almost
+    surely the user's own, such as Claude Code saving an approval during a
+    long review. Without a post-run snapshot there is nothing to compare;
+    that is reported as unverified elsewhere.
+    """
+    if after is None:
+        return
+    incomplete = _merge_preserving_order(baseline.incomplete_protected_paths, after.incomplete_protected_paths)
+    if incomplete:
+        verdict.warn(protected_paths_incomplete_warning(incomplete))
+    changed = _changed_protected_paths(baseline, after)
+    if not changed:
+        return
+    if spec.request.danger:
+        verdict.warn(protected_paths_changed_warning(changed))
+    elif spec.tool in READ_ONLY_TOOLS:
+        verdict.warn(protected_paths_changed_during_read_only_warning(changed))
+    else:
+        verdict.fail(protected_paths_changed_error(changed), stop=StopReason.SANDBOX_VIOLATION, violation=True)
+
+
 def _judge_history(verdict: _Verdict, baseline: RepoSnapshot, after: RepoSnapshot | None) -> None:
     """A mutating run must be verified, and must leave HEAD where it found it."""
     if after is None:
@@ -283,6 +360,7 @@ async def finalize_run(
         if unobserved:
             verdict.warn("Worker reported file changes that wrapper did not observe: " + ", ".join(unobserved))
 
+    _judge_protected_paths(verdict, spec, baseline, after)
     _judge_ending(verdict, spec, run, outcome)
     _judge_review(verdict, outcome)
     if mutating:

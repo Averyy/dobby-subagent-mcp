@@ -8,8 +8,13 @@ import os
 from pathlib import Path
 
 from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
-from dobby_subagent_mcp.backends.base import LaunchPlan, ReviewVerdict, RunExit, WorkerOutcome
-from dobby_subagent_mcp.backends.codex.command import _mcp_disable_overrides, build_codex_command
+from dobby_subagent_mcp.backends.base import LaunchPlan, ReviewVerdict, RunExit, WorkerOutcome, WriteRoots
+from dobby_subagent_mcp.backends.codex.command import (
+    CONNECTORS_OFF_OVERRIDES,
+    _mcp_disable_overrides,
+    build_codex_command,
+    codex_write_roots,
+)
 from dobby_subagent_mcp.backends.codex.diagnostics import (
     _augment_codex_error,
     _codex_project_trust_warning,
@@ -30,10 +35,11 @@ from dobby_subagent_mcp.backends.codex.rollouts import (
 from dobby_subagent_mcp.backends.codex.runtime import (
     ChildRuntimeContext,
     _prepare_child_runtime,
-    codex_keyring_auth_issue,
     ensure_codex_ready,
+    list_codex_mcp_servers,
 )
 from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import RunArtifacts, ResolvedInvocation, WorkerResult
 from dobby_subagent_mcp.paths import MESSAGE_MAX_BYTES, read_run_artifact
@@ -45,6 +51,13 @@ from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, child_environment
 
 _STALL_THRESHOLD_SECONDS = 180.0
 _STALL_THRESHOLD_HIGH_EFFORT_SECONDS = 300.0
+# The schema the runner records as the run's output-schema.json.
+_PACKAGED_WORKER_SCHEMA = Path(__file__).resolve().parents[2] / "assets" / "schemas" / "worker-output.schema.json"
+# Codex's --output-schema reads this copy in the run's private runtime, which
+# no sandboxed command can write, rather than the record in the repository's
+# .dobby/runs/<task id>/, which a concurrent mutating worker in the same
+# repository could rewrite between Dobby writing it and Codex reading it.
+_PRIVATE_SCHEMA_NAME = "output-schema.json"
 
 
 def stall_threshold_for_effort(effort: str | None) -> float:
@@ -131,9 +144,10 @@ class CodexWorker:
     io_label = "Codex"
     write_guard = "not attributable to codex; codex's read-only sandbox blocks writes"
 
-    def __init__(self, binary: str, review_agents_root: Path) -> None:
+    def __init__(self, binary: str, review_agents_root: Path, worker_schema_path: Path = _PACKAGED_WORKER_SCHEMA) -> None:
         self.binary = binary
         self.review_agents_root = review_agents_root
+        self.worker_schema_path = worker_schema_path
         self.logger = get_logger("runner")
 
     def check_platform(self) -> None:
@@ -143,22 +157,38 @@ class CodexWorker:
         return _prepare_child_runtime(spec.artifacts)
 
     async def check_cli(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, deadline: float) -> None:
-        keyring_issue = codex_keyring_auth_issue(runtime.home_config_path, runtime.codex_home, os.environ)
-        if keyring_issue is not None:
-            raise RunnerError(keyring_issue)
         # A config Dobby cannot read or parse fails the run here, before the
         # baseline snapshot, rather than at launch: Codex could start MCP
         # servers from it that Dobby could not turn off. The user's own file,
         # not the private copy launch reads, so an error names a file they can
         # fix; the copy differs only in rewritten paths.
         _mcp_disable_overrides(spec.repo_root, home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
-        # From the private scratch directory: never the repository.
+        # From the private scratch directory: never the repository. With the
+        # child's environment, so `codex login status` and `codex mcp list`
+        # read the private CODEX_HOME the run will use.
+        env = child_environment(os.environ, overrides=runtime.env_overrides)
         await ensure_codex_ready(
             self.binary,
             runtime.scratch_root,
-            child_environment(os.environ, overrides=runtime.env_overrides),
+            env,
             deadline,
+            home_config_path=runtime.home_config_path,
         )
+        # The servers of every config layer, for launch to turn off. Listed
+        # with the run's own overrides, so the servers Dobby already turns
+        # off are not contacted for their OAuth status.
+        known = _mcp_disable_overrides(
+            spec.repo_root, home_config_path=runtime.home_config_path, allowed=TOOL_MCP_SERVERS[spec.tool]
+        )
+        runtime.listed_mcp_servers.update(
+            await list_codex_mcp_servers(
+                self.binary, runtime.scratch_root, env, deadline, [*known, *CONNECTORS_OFF_OVERRIDES]
+            )
+        )
+
+    def write_roots(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext) -> WriteRoots:
+        # From the private config copy launch reads, so the roots are the ones the profile grants.
+        return codex_write_roots(spec, runtime.home_config_path)
 
     def worker_prompt(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, rendered: RenderedPrompt) -> str:
         return rendered.text
@@ -166,10 +196,15 @@ class CodexWorker:
     def launch(
         self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, rendered: RenderedPrompt, prompt_text: str
     ) -> LaunchPlan:
+        schema_path = runtime.private_root / _PRIVATE_SCHEMA_NAME
+        try:
+            write_private_text(schema_path, self.worker_schema_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise RunnerError(f"Could not prepare the private copy of the output schema at {schema_path}: {exc}") from exc
         command = build_codex_command(
             spec,
             self.binary,
-            spec.artifacts.output_schema_json,
+            schema_path,
             self.review_agents_root,
             runtime.home_config_path,
             # The assignments the prompt embedded, delivered to each child
@@ -178,6 +213,7 @@ class CodexWorker:
             review_assignments=rendered.review_subagent_assignments,
             review_agent_config_dir=runtime.codex_home / "dobby-agents",
             scratch_root=runtime.scratch_root,
+            listed_mcp_servers=runtime.listed_mcp_servers,
         )
         return LaunchPlan(
             argv=command.argv,

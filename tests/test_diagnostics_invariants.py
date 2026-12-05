@@ -165,14 +165,54 @@ def test_only_a_failed_command_output_is_read_for_a_denial(status: str, reported
     [
         {"type": "item.started", "item": {"id": "c", "type": "command_execution", "status": "declined",
                                           "aggregated_output": "", "command": "x"}},
+        {"type": "item.started", "item": {"id": "f", "type": "file_change", "status": "failed",
+                                          "changes": [{"path": "/r/.claude/x", "kind": "add"}]}},
         {"type": "item.completed", "item": {"id": "m", "type": "mcp_tool_call", "status": "failed",
+                                            "aggregated_output": "sandbox denied write to /etc/x",
                                             "error": {"message": "sandbox denied write to /etc/x"}}},
         {"type": "item.completed", "item": "nope"},
         {"type": "error", "message": "sandbox denied write to /etc/x"},
     ],
 )
-def test_nothing_but_finished_command_items_is_read(payload: dict) -> None:
+def test_nothing_but_finished_command_and_patch_items_is_read(payload: dict) -> None:
     assert _collect_sandbox_violations(json.dumps(payload)) == []
+
+
+def _patch(status: str, changes: object) -> str:
+    return json.dumps({"type": "item.completed", "item": {"id": "f", "type": "file_change", "changes": changes,
+                                                          "status": status}})
+
+
+_PATCH_REASON = "the sandbox denied the write, or it failed another way the --json stream does not tell apart"
+
+
+@pytest.mark.parametrize("status, reported", [("failed", True), ("completed", False), ("in_progress", False)])
+def test_a_failed_patch_is_a_violation_named_by_its_paths(status: str, reported: bool) -> None:
+    """A patch the sandbox refused is a failed file_change: it carries no output
+    to read, only the paths it would have changed."""
+    stdout = _patch(status, [{"path": "/r/.CLAUDE/settings.json", "kind": "add"}, "junk", {"kind": "update"},
+                             {"path": "/r/.MCP.JSON", "kind": "add"}])
+
+    expected = [f"Codex could not apply a patch to /r/.CLAUDE/settings.json, /r/.MCP.JSON: {_PATCH_REASON}"]
+    assert (_collect_sandbox_violations(stdout) == expected) is reported
+
+
+@pytest.mark.parametrize("changes", [[], None, "x", [{"kind": "add"}]])
+def test_a_failed_patch_without_paths_is_still_a_violation(changes: object) -> None:
+    assert _collect_sandbox_violations(_patch("failed", changes)) == [
+        f"Codex could not apply a patch to unnamed files: {_PATCH_REASON}"
+    ]
+
+
+def test_the_failed_patches_of_the_exec_fixture_are_reported_with_its_denied_command() -> None:
+    """The 0.171 shapes from exec_events.rs: a failed command, a declined one and a failed patch."""
+    fixture = Path(__file__).parent / "fixtures" / "codex-0.171-exec-jsonl" / "events.jsonl"
+
+    assert _collect_sandbox_violations(fixture.read_text(encoding="utf-8")) == [
+        "touch: /etc/dobby: Operation not permitted",
+        "Codex declined to run \"/bin/zsh -lc 'curl https://example.com'\": exec command rejected by user",
+        f"Codex could not apply a patch to /repo/c.py: {_PATCH_REASON}",
+    ]
 
 
 def test_prose_on_either_stream_is_never_a_violation() -> None:

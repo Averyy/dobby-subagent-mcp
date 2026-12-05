@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from dobby_subagent_mcp.models import ResolvedInvocation, ReviewDetails, StopReason, WorkerResult
 from dobby_subagent_mcp.prompts import RenderedPrompt
@@ -28,6 +28,17 @@ class PrivateRuntime(Protocol):
 
     @property
     def scratch_root(self) -> Path: ...
+
+
+class WriteRoots(NamedTuple):
+    """Where a run's worker can write, as the protected-path snapshots compare it."""
+
+    # Each root whose protected names, git metadata and git code paths are compared.
+    roots: tuple[Path, ...]
+    # Other directories the worker can write, such as the /tmp Codex grants:
+    # only git's hooks directories, config files and template directories
+    # inside them are compared.
+    temp_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +129,10 @@ class WorkerBackend(Protocol):
     def prepare_runtime(self, spec: ResolvedInvocation) -> PrivateRuntime: ...
 
     async def check_cli(self, spec: ResolvedInvocation, runtime: Any, deadline: float) -> None: ...
+
+    def write_roots(self, spec: ResolvedInvocation, runtime: Any) -> WriteRoots:
+        """Where the worker will be able to write, for both protected-path snapshots."""
+        ...
 
     def worker_prompt(self, spec: ResolvedInvocation, runtime: Any, rendered: RenderedPrompt) -> str: ...
 

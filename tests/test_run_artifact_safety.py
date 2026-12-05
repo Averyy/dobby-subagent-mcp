@@ -71,9 +71,16 @@ _MIB = 1024 * 1024
 def _in_process_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
     """Snapshots without the helper process, which the fake ``codex exec`` would intercept."""
 
-    async def capture(repo_root: Path, _deadline: float, *, include_head: bool, use_metadata_fingerprints: bool):
+    async def capture(
+        repo_root: Path, _deadline: float, *, include_head: bool, use_metadata_fingerprints: bool, protected_roots=(),
+        temp_roots=(),
+    ):
         return repo_state._build_repo_snapshot(
-            repo_root, include_head=include_head, use_metadata_fingerprints=use_metadata_fingerprints
+            repo_root,
+            include_head=include_head,
+            use_metadata_fingerprints=use_metadata_fingerprints,
+            protected_roots=protected_roots,
+            temp_roots=temp_roots,
         )
 
     monkeypatch.setattr(runner_module, "_capture_repo_snapshot_with_deadline", capture)

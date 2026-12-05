@@ -31,12 +31,17 @@ from dobby_subagent_mcp.repo_state import (
 
 @pytest.fixture(autouse=True)
 def stub_snapshot_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_capture(repo_root: Path, deadline: float, *, include_head: bool, use_metadata_fingerprints: bool):
+    async def fake_capture(
+        repo_root: Path, deadline: float, *, include_head: bool, use_metadata_fingerprints: bool, protected_roots=(),
+        temp_roots=(),
+    ):
         _ = deadline
         return _build_repo_snapshot(
             repo_root,
             include_head=include_head,
             use_metadata_fingerprints=use_metadata_fingerprints,
+            protected_roots=protected_roots,
+            temp_roots=temp_roots,
         )
 
     monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)

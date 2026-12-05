@@ -267,6 +267,14 @@ def _effective_start_run_timeout(
     return DEFAULT_TOOL_TIMEOUT_SECONDS[tool]
 
 
+# What a mutating tool may not write without danger=true, for both providers:
+# Codex's per-run permission profile and agy's deny rules keep these read-only.
+_PROTECTED_PATHS_PHRASE = (
+    "git metadata (with git's hooks and template directories, included config files and other worktrees' .git, "
+    "wherever they are), .dobby and agent configuration (.codex, .agents, .claude, .gemini, .mcp.json) stay read-only"
+)
+
+
 def _recommended_timeout_phrase(tool: ToolName) -> str:
     """Render a tool's default budget for its published description.
 
@@ -622,7 +630,7 @@ def _build_server(
         structured_output=True,
         description=(
             "Implement a change, run focused verification, and report the changed files with diffs. "
-            "Workspace-write; commits are forbidden. "
+            f"Workspace-write, but {_PROTECTED_PATHS_PHRASE}; commits are forbidden. "
             f"{_recommended_timeout_phrase(ToolName.BUILD)}"
         ),
     )
@@ -661,7 +669,8 @@ def _build_server(
         structured_output=True,
         description=(
             "Run the repository's existing build, test or lint commands and report the results. "
-            "Workspace-write so tools can write their outputs; source edits and commits are forbidden. "
+            f"Workspace-write so tools can write their outputs, but {_PROTECTED_PATHS_PHRASE}; source edits and "
+            "commits are forbidden. "
             f"{_recommended_timeout_phrase(ToolName.VALIDATE)}"
         ),
     )
@@ -747,7 +756,8 @@ def _build_server(
         structured_output=True,
         description=(
             "Investigate binaries with reverse-engineering tooling, using the Ghidra MCP server when it is "
-            "configured; reverse_engineer_details.ghidra reports what was used. Workspace-write. "
+            "configured; reverse_engineer_details.ghidra reports what was used. "
+            f"Workspace-write, but {_PROTECTED_PATHS_PHRASE}. "
             f"{_recommended_timeout_phrase(ToolName.REVERSE_ENGINEER)}"
         ),
     )

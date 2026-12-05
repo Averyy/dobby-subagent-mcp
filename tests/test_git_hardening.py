@@ -11,10 +11,11 @@ import subprocess
 
 import pytest
 
+from conftest import call_unless_blocked
 from dobby_subagent_mcp import repo_state as repo_state_module
 from dobby_subagent_mcp import git_commands
 from dobby_subagent_mcp.errors import RunnerError
-from dobby_subagent_mcp.git_commands import git_argv, git_metadata_paths
+from dobby_subagent_mcp.git_commands import git_argv, git_directories, git_metadata_paths
 from dobby_subagent_mcp.paths import git_worktree_top_level
 
 
@@ -107,8 +108,17 @@ def test_every_git_command_dobby_runs_is_hardened(tmp_path: Path, monkeypatch: p
     repo_state_module._git_show_head_contents(repo, head, "tracked.txt")
     git_worktree_top_level(repo)
     git_metadata_paths(repo)
+    git_directories(repo)
 
-    assert [call[8] for call in calls] == ["hash-object", "status", "rev-parse", "show", "rev-parse", "rev-parse"]
+    assert [call[8] for call in calls] == [
+        "hash-object",
+        "status",
+        "rev-parse",
+        "show",
+        "rev-parse",
+        "rev-parse",
+        "rev-parse",
+    ]
     for call in calls:
         assert call[:8] == [*_HARDENED_PREFIX, "-C", str(repo)], call
     assert calls[3][9:] == ["--no-textconv", f"{head}:tracked.txt"]
@@ -277,6 +287,20 @@ def test_git_metadata_of_a_linked_worktree_includes_the_shared_directory(tmp_pat
     )
 
 
+def test_git_directories_are_one_directory_outside_a_linked_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As below: `plain` is guaranteed not to be in a repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", f"{tmp_path}:{tmp_path.resolve()}")
+    repo = _committed_repo(tmp_path)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _git(repo, "worktree", "add", "-q", str(tmp_path / "linked"))
+
+    assert git_directories(repo) == (repo / ".git",)
+    assert git_directories(repo / "missing") is None
+    assert git_directories(plain) is None
+    assert git_directories((tmp_path / "linked").resolve()) == (repo / ".git" / "worktrees" / "linked", repo / ".git")
+
+
 def test_git_metadata_from_a_subdirectory_names_its_own_dot_git_entry(tmp_path: Path) -> None:
     repo = _committed_repo(tmp_path)
     sub = repo / "sub"
@@ -401,3 +425,420 @@ def test_git_metadata_fails_closed_on_unexpected_output_or_timeout(
     monkeypatch.setattr(git_commands.subprocess, "run", timed_out)
     with pytest.raises(RunnerError, match="Timed out"):
         git_metadata_paths(tmp_path)
+
+
+# --- git's hooks directory and config files (git_code_paths) ---------------
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    return home
+
+
+def _normalised(paths: tuple[Path, ...] | None) -> list[Path]:
+    assert paths is not None
+    return [Path(os.path.normpath(path)) for path in paths]
+
+
+def test_the_config_lookup_leaves_out_only_the_hooks_path_override() -> None:
+    assert git_commands.git_config_lookup_argv(Path("/r"), "config", "--list") == [
+        "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", "/r", "config", "--list",
+    ]
+
+
+def test_finding_the_code_paths_runs_no_hook_or_fsmonitor(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only `rev-parse` and `config` run, without the hooks override, and neither runs a hook."""
+    repo = _committed_repo(tmp_path)
+    marker = tmp_path / "ran"
+    script = tmp_path / "planted.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    script.chmod(0o755)
+    hooks = repo / ".husky" / "_"
+    hooks.mkdir(parents=True)
+    for name in ("post-checkout", "pre-commit", "post-index-change", "reference-transaction"):
+        shutil.copy(script, hooks / name)
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+    _git(repo, "config", "core.fsmonitor", str(script))
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def recording_run(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(git_commands.subprocess, "run", recording_run)
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert paths[0] == hooks
+    assert not marker.exists()
+    assert [call[6] for call in calls] == ["rev-parse", "config"]
+    for call in calls:
+        assert call[:5] == ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C"], call
+
+
+def test_code_paths_of_a_plain_repository(tmp_path: Path, home: Path) -> None:
+    repo = _committed_repo(tmp_path)
+
+    paths = git_commands.git_code_paths(repo)
+
+    # Spelled as git opens them; the global files whether or not they exist.
+    assert paths == (
+        repo / ".git" / "hooks",
+        repo / ".git" / "config",
+        Path(os.devnull),
+        home / ".config" / "git" / "config",
+        home / ".gitconfig",
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (".husky/_", "{repo}/.husky/_"),
+        ("../shared-hooks", "{tmp}/shared-hooks"),
+        ("{repo}/abs-hooks", "{repo}/abs-hooks"),
+        ("~/hooks", "{home}/hooks"),
+    ],
+)
+def test_the_hooks_directory_honours_core_hooks_path_from_any_root_in_the_worktree(
+    tmp_path: Path, home: Path, value: str, expected: str
+) -> None:
+    """A relative value is relative to the top of the worktree, where git runs hooks, wherever git is asked from."""
+    repo = _committed_repo(tmp_path)
+    (repo / "sub").mkdir()
+    _git(repo, "config", "core.hooksPath", value.format(repo=repo))
+    fields = {"repo": repo, "tmp": tmp_path.resolve(), "home": home}
+
+    for root in (repo, repo / "sub"):
+        assert _normalised(git_commands.git_code_paths(root))[0] == Path(expected.format(**fields)), root
+
+
+def test_a_global_or_system_hooks_path_counts_too(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _committed_repo(tmp_path)
+    global_config = tmp_path / "global.gitconfig"
+    global_config.write_text("[core]\n\thooksPath = .githooks\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert paths[0] == repo / ".githooks"
+    assert global_config in paths
+
+
+def test_an_empty_hooks_path_has_no_hooks_directory(tmp_path: Path, home: Path) -> None:
+    """git finds no hook then, and `--git-path hooks` would answer with the worktree itself."""
+    repo = _committed_repo(tmp_path)
+    _git(repo, "config", "core.hooksPath", "")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert repo not in paths
+    assert repo / ".git" / "hooks" not in paths
+    assert paths[0] == repo / ".git" / "config"
+
+
+def test_every_config_file_an_include_names_is_found_relative_to_its_includer(tmp_path: Path, home: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    (repo / "nested").mkdir()
+    (repo / "team.inc").write_text("[include]\n\tpath = nested/more.inc\n", encoding="utf-8")
+    (repo / "nested" / "more.inc").write_text("[include]\n\tpath = deeper.inc\n[x]\n\ty = 1\n", encoding="utf-8")
+    (repo / "nested" / "deeper.inc").write_text("[x]\n\tz = 1\n", encoding="utf-8")
+    (repo / "inactive.inc").write_text("[include]\n\tpath = inactive-nested.inc\n", encoding="utf-8")
+    _git(repo, "config", "include.path", "../team.inc")
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.path", "../inactive.inc")
+    _git(repo, "config", "--add", "include.path", "../not-there-yet.inc")
+    _git(repo, "config", "--add", "include.path", "~/personal.inc")
+    # Inactive, or git itself would refuse to expand them.
+    for value in ("~no-such-user-dobby/x.inc", "%(prefix)/etc/x.inc", ""):
+        _git(repo, "config", "--add", "includeIf.onbranch:no-such-branch.path", value)
+    # Paths, but no includes: a submodule's checkout, and an includeIf key that is not `path`.
+    _git(repo, "config", "submodule.vendored.path", "vendored-lib")
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.other", "../not-an-include.inc")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    for expected in (
+        repo / "team.inc",
+        repo / "nested" / "more.inc",
+        repo / "nested" / "deeper.inc",
+        # Its condition does not hold now, so git does not read it, but a branch switch would.
+        repo / "inactive.inc",
+        repo / "inactive-nested.inc",
+        repo / "not-there-yet.inc",
+        home / "personal.inc",
+    ):
+        assert expected in paths, expected
+    assert not any("no-such-user-dobby" in str(path) or "%(prefix)" in str(path) for path in paths)
+    assert repo / ".git" not in paths
+    assert repo / ".git" / "vendored-lib" not in paths
+    assert repo / "not-an-include.inc" not in paths
+
+
+def test_an_include_that_is_a_fifo_is_named_but_never_opened(tmp_path: Path, home: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    fifo = repo / "pipe.inc"
+    os.mkfifo(fifo)
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.path", "../pipe.inc")
+
+    paths = call_unless_blocked(lambda: git_commands.git_code_paths(repo), fifo)
+
+    assert fifo in _normalised(paths)  # type: ignore[arg-type]
+
+
+def test_an_include_git_cannot_parse_is_named_and_not_followed(tmp_path: Path, home: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    (repo / "broken.inc").write_text("[include\n\tpath = hidden.inc\n", encoding="utf-8")
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.path", "../broken.inc")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert repo / "broken.inc" in paths
+    assert repo / "hidden.inc" not in paths
+
+
+def _include_chain(repo: Path, length: int) -> None:
+    """Includes whose condition does not hold, each naming the next: Dobby reads every one itself."""
+    for index in range(1, length + 1):
+        (repo / f"chain{index}.inc").write_text(
+            f'[includeIf "onbranch:no-such-branch"]\n\tpath = chain{index + 1}.inc\n', encoding="utf-8"
+        )
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.path", "../chain1.inc")
+
+
+@pytest.mark.parametrize(("setting", "value"), [("GIT_UNREAD_INCLUDE_MAX_FILES", 3), ("GIT_INCLUDE_MAX_DEPTH", 3)])
+def test_reading_includes_git_skips_is_bounded(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, setting: str, value: int
+) -> None:
+    repo = _committed_repo(tmp_path)
+    monkeypatch.setattr(git_commands, setting, value)
+    _include_chain(repo, 3)
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+    assert repo / "chain4.inc" in paths
+
+    (repo / "chain4.inc").write_text("[x]\n\ty = 1\n", encoding="utf-8")
+    with pytest.raises(RunnerError, match="more included files, or nests them deeper"):
+        git_commands.git_code_paths(repo)
+
+
+def test_code_paths_outside_a_worktree_are_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", f"{tmp_path}:{tmp_path.resolve()}")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    assert git_commands.git_code_paths(plain) is None
+
+
+def test_code_paths_fail_closed_on_unexpected_output_failure_or_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[subprocess.CompletedProcess] = []
+
+    def scripted(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return replies.pop(0)
+
+    monkeypatch.setattr(git_commands.subprocess, "run", scripted)
+    for reply in (b"true\n/top\n", b"true\n/top\n.git/hooks\nextra\n", b"true\n/top\n.git/hooks"):
+        replies[:] = [subprocess.CompletedProcess([], 0, reply, b"")]
+        with pytest.raises(RunnerError, match="Unexpected `git rev-parse` output"):
+            git_commands.git_code_paths(tmp_path)
+    located = subprocess.CompletedProcess([], 0, b"true\n/top\n.git/hooks\n", b"")
+    replies[:] = [located, subprocess.CompletedProcess([], 128, b"", b"fatal: bad config line 3\n")]
+    with pytest.raises(RunnerError, match="Unable to read the git configuration of .*: fatal: bad config line 3"):
+        git_commands.git_code_paths(tmp_path)
+    for listing in (b"file:.git/config\0core.bare\nfalse", b"file:.git/config\0"):
+        replies[:] = [located, subprocess.CompletedProcess([], 0, listing, b"")]
+        with pytest.raises(RunnerError, match="Unexpected `git config` output"):
+            git_commands.git_code_paths(tmp_path)
+    replies[:] = [subprocess.CompletedProcess([], 0, b"false\n", b"")]
+    assert git_commands.git_code_paths(tmp_path) is None
+    replies[:] = [subprocess.CompletedProcess([], 128, b"true\n/top\n.git/hooks\n", b"")]
+    assert git_commands.git_code_paths(tmp_path) is None
+
+    def timed_out(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(git_commands.subprocess, "run", timed_out)
+    with pytest.raises(RunnerError, match="Timed out reading the git configuration"):
+        git_commands.git_code_paths(tmp_path)
+
+
+def test_an_include_or_hooks_path_set_in_the_environment_counts_too(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git lists these with origin `command line:`, so no file of theirs shows; the files they name count all the same."""
+    repo = _committed_repo(tmp_path)
+    tmp = tmp_path.resolve()
+    (tmp / "env-chain.inc").write_text('[includeIf "onbranch:no-such-branch"]\n\tpath = env-nested.inc\n', encoding="utf-8")
+    settings = {
+        # Not there yet: only the directive names it.
+        "include.path": str(tmp / "from-environment.inc"),
+        "includeIf.onbranch:no-such-branch.path": str(tmp / "env-chain.inc"),
+        # git refuses a relative include from the command line, so it names no file.
+        "includeIf.onbranch:other-branch.path": "relative.inc",
+        "core.hooksPath": "env-hooks",
+    }
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+    for index, (key, value) in enumerate(settings.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'include.path'='{tmp / 'from-parameters.inc'}'")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert paths[0] == repo / "env-hooks"
+    for expected in ("from-environment.inc", "env-chain.inc", "env-nested.inc", "from-parameters.inc"):
+        assert tmp / expected in paths, expected
+    assert all(path.is_absolute() for path in paths)
+    assert not any(path.name == "relative.inc" for path in paths)
+
+
+def test_git_config_in_the_environment_hides_no_config_file(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GIT_CONFIG makes `git config` alone read only that file; every other git command reads the usual ones."""
+    repo = _committed_repo(tmp_path)
+    _git(repo, "config", "include.path", "../team.inc")
+    other = tmp_path / "other.cfg"
+    other.write_text("[x]\n\ty = 1\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG", str(other))
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    assert repo / ".git" / "config" in paths
+    assert repo / "team.inc" in paths
+
+
+def test_every_hooks_path_any_config_file_sets_counts_not_only_the_one_in_effect(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's repro: on `main` only the include for `release` set the hooks
+    path, so it went unprotected, and a hook planted there ran after
+    `git switch -c release && git commit`."""
+    repo = _committed_repo(tmp_path)
+    (repo / "rel.cfg").write_text("[core]\n\thooksPath = tools/release-hooks\n", encoding="utf-8")
+    _git(repo, "config", "includeIf.onbranch:release.path", "../rel.cfg")
+    # Nested in a file git does not read now, and behind a remote URL no remote has.
+    (repo / "remote.cfg").write_text(
+        "[core]\n\thooksPath = ~/remote-hooks\n[include]\n\tpath = deeper.cfg\n", encoding="utf-8"
+    )
+    (repo / "deeper.cfg").write_text("[core]\n\thooksPath = /abs/deeper-hooks\n", encoding="utf-8")
+    _git(repo, "config", "includeIf.hasconfig:remote.*.url:https://example.invalid/**.path", "../remote.cfg")
+    # Overridden by the local value, and three git would never use.
+    global_config = tmp_path / "global.gitconfig"
+    global_config.write_text(
+        "[core]\n\thooksPath = global-hooks\n\thooksPath =\n\thooksPath = ~no-such-user-dobby/h\n"
+        "\thooksPath = %(prefix)/share/hooks\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    _git(repo, "config", "core.hooksPath", ".husky/_")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    # The one in effect first, then every other value.
+    assert paths[0] == repo / ".husky" / "_"
+    for expected in (
+        repo / "global-hooks",
+        repo / "tools" / "release-hooks",
+        home / "remote-hooks",
+        Path("/abs/deeper-hooks"),
+    ):
+        assert expected in paths, expected
+    assert repo not in paths
+    assert not any("no-such-user-dobby" in str(path) or "%(prefix)" in str(path) for path in paths)
+    # Control: the include does bring its hooks path into effect on the branch it names.
+    _git(repo, "config", "--unset", "core.hooksPath")
+    _git(repo, "switch", "-qc", "release")
+    hooks = subprocess.run(
+        ["git", "rev-parse", "--git-path", "hooks"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert hooks == "tools/release-hooks"
+
+
+def test_every_template_directory_counts(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`git init` and `git clone` copy a template's hooks and config into the new
+    repository, and a clone runs its post-checkout hook at once."""
+    repo = _committed_repo(tmp_path)
+    _git(repo, "config", "init.templateDir", "~/templates")
+    (repo / "inactive.cfg").write_text("[init]\n\ttemplateDir = tpl\n", encoding="utf-8")
+    _git(repo, "config", "includeIf.onbranch:no-such-branch.path", "../inactive.cfg")
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", "/abs/env-templates")
+
+    paths = _normalised(git_commands.git_code_paths(repo))
+
+    for expected in (home / "templates", repo / "tpl", Path("/abs/env-templates")):
+        assert expected in paths, expected
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", "")
+    assert repo not in _normalised(git_commands.git_code_paths(repo))
+
+
+def test_git_worktrees_names_every_checked_out_worktree(tmp_path: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    _git(repo, "worktree", "add", "-q", ".worktrees/feat")
+    _git(repo, "worktree", "add", "-q", str(tmp_path / "elsewhere"))
+    bare = tmp_path / "bare.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(repo), str(bare))
+    _git(bare, "worktree", "add", "-q", "--detach", str(tmp_path / "from-bare"), "HEAD")
+    tmp = tmp_path.resolve()
+
+    for asked in (repo, repo / ".worktrees" / "feat"):
+        listed = git_commands.git_worktrees(asked)
+        # The main worktree first, then the linked ones in git's own order.
+        assert listed[0] == repo
+        assert sorted(listed[1:]) == sorted([repo / ".worktrees" / "feat", tmp / "elsewhere"])
+    # The bare repository has no checkout of its own.
+    assert git_commands.git_worktrees(tmp / "from-bare") == (tmp / "from-bare",)
+
+
+def test_git_worktrees_fails_closed_on_failure_unexpected_output_or_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[subprocess.CompletedProcess] = []
+    monkeypatch.setattr(git_commands.subprocess, "run", lambda *args, **kwargs: replies.pop(0))
+    for reply, detail in (
+        # git before 2.36 has no -z for `worktree list`.
+        (subprocess.CompletedProcess([], 129, b"", b"error: unknown switch `z'\n"), "error: unknown switch `z'"),
+        (subprocess.CompletedProcess([], 0, b"HEAD abc\0worktree /x\0\0", b""), repr(b"HEAD abc\0worktree /x\0\0")),
+        (subprocess.CompletedProcess([], 0, b"", b""), "b''"),
+    ):
+        replies[:] = [reply]
+        with pytest.raises(RunnerError) as raised:
+            git_commands.git_worktrees(tmp_path)
+        assert str(raised.value) == f"Unable to list the worktrees of {tmp_path}: {detail}"
+    replies[:] = [subprocess.CompletedProcess([], 0, b"worktree /m\0bare\0\0worktree /w\0detached\0\0", b"")]
+    assert git_commands.git_worktrees(tmp_path) == (Path("/w"),)
+
+    def timed_out(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(git_commands.subprocess, "run", timed_out)
+    with pytest.raises(RunnerError, match="Timed out listing the worktrees"):
+        git_commands.git_worktrees(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("variables", "expected"),
+    [
+        ({}, ["{home}/.config/git/config", "{home}/.gitconfig"]),
+        ({"XDG_CONFIG_HOME": "/xdg"}, ["/xdg/git/config", "{home}/.gitconfig"]),
+        ({"GIT_CONFIG_GLOBAL": "/g/config"}, ["/g/config", "{home}/.config/git/config", "{home}/.gitconfig"]),
+        ({"GIT_CONFIG_GLOBAL": "relative", "XDG_CONFIG_HOME": "also-relative"}, ["{home}/.gitconfig"]),
+        ({"HOME": ""}, []),
+    ],
+)
+def test_the_global_config_files_are_where_git_looks_for_them(
+    monkeypatch: pytest.MonkeyPatch, home: Path, variables: dict[str, str], expected: list[str]
+) -> None:
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    assert git_commands._global_config_files() == [Path(path.format(home=home)) for path in expected]

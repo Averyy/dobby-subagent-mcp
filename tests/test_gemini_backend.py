@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import errno
 from contextlib import suppress
+import itertools
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import stat
+import string
 import subprocess
 import sys
 import time
+import unicodedata
 
 import pytest
 
@@ -278,22 +281,32 @@ def test_mutating_rules_deny_writes_to_the_git_metadata_of_every_writable_worktr
 
     settings, _env = build_gemini_settings(spec, runtime, ())
 
-    assert settings["permissions"]["deny"] == [
+    deny = settings["permissions"]["deny"]
+    roots = (repo, linked, plain.resolve())
+    exact = [
         f"write_file({repo / '.git'})",
         f"write_file({linked / '.git'})",
         f"write_file({main / '.git' / 'worktrees' / 'linked'})",
         f"write_file({main / '.git'})",
-        f"write_file({repo / '.dobby'})",
-        f"write_file({linked / '.dobby'})",
-        f"write_file({plain.resolve() / '.dobby'})",
-        f"write_file({repo / '.codex'})",
-        f"write_file({repo / '.agents'})",
-        f"write_file({linked / '.codex'})",
-        f"write_file({linked / '.agents'})",
-        f"write_file({plain.resolve() / '.codex'})",
-        f"write_file({plain.resolve() / '.agents'})",
-        "mcp(*)",
+        # `plain` is no worktree, but a `.git/config` planted there would run
+        # in the user's next git command in it.
+        f"write_file({plain.resolve() / '.git'})",
+        *(f"write_file({root / '.dobby'})" for root in roots),
+        *(
+            f"write_file({root / name})"
+            for root in roots
+            for name in (".codex", ".agents", ".claude", ".gemini", ".mcp.json")
+        ),
     ]
+    # Every exact rule first, then the other spellings.
+    assert deny[: len(exact)] == exact
+    assert deny[-1] == "mcp(*)"
+    # The linked worktree's git directories lie outside every writable root,
+    # so nothing allows writing them in any spelling: one rule each is enough.
+    assert [rule for rule in deny if rule.startswith(f"write_file({main}/")] == exact[2:4]
+    assert _rules_below(deny, repo) == _rules_below(deny, linked) == _rules_below(deny, plain.resolve())
+    assert _rules_below(deny, repo) == _PER_ROOT_SPELLINGS
+    assert len(deny) == len(set(deny)) == 3 * 488 + 2 + 1
     assert f"write_file({plain.resolve()})" in settings["permissions"]["allow"]
 
 
@@ -313,12 +326,14 @@ def test_mutating_rules_deny_writes_to_every_runs_artifacts(tmp_path: Path, user
 
 
 @pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.VALIDATE, ToolName.REVERSE_ENGINEER])
-def test_mutating_rules_deny_writes_to_codex_agent_config_even_before_it_exists(
+def test_mutating_rules_deny_writes_to_agent_config_even_before_it_exists(
     tmp_path: Path, user_home: Path, tool: ToolName
 ) -> None:
     """A later Codex run loads the repository's .codex/config.toml and .agents/.
     A Gemini worker that planted one could redefine an allowlisted MCP server,
-    say fetchaller as `sh`, which Codex then starts outside its sandbox."""
+    say fetchaller as `sh`, which Codex then starts outside its sandbox.
+    Claude Code runs .claude/settings.json hooks and .mcp.json servers the
+    same way, and Gemini CLI the hooks and servers of .gemini/settings.json."""
     repo = _repo(tmp_path)
     extra = tmp_path / "extra"
     extra.mkdir()
@@ -329,10 +344,476 @@ def test_mutating_rules_deny_writes_to_codex_agent_config_even_before_it_exists(
 
     deny = settings["permissions"]["deny"]
     for root in (repo, extra.resolve()):
-        for name in (".codex", ".agents"):
+        for name in (".codex", ".agents", ".claude", ".gemini", ".mcp.json"):
             assert not (root / name).exists()
             assert f"write_file({root / name})" in deny
     assert f"write_file({repo})" in settings["permissions"]["allow"]
+
+
+# Spellings of each protected name below one write-allowed root: two per
+# ASCII letter, three for `s` (with U+017F LATIN SMALL LETTER LONG S).
+_PER_ROOT_SPELLINGS = {
+    ".git": 8, ".dobby": 32, ".codex": 32, ".agents": 96, ".claude": 64, ".gemini": 64, ".mcp.json": 192
+}
+
+
+def _rules_below(deny: list[str], root: Path) -> dict[str, int]:
+    """How many write_file rules name each path below ``root``, by its case-folded relative path."""
+    prefix = f"write_file({root}/"
+    counts: dict[str, int] = {}
+    for rule in deny:
+        if rule.startswith(prefix):
+            name = rule[len(prefix):-1].casefold()
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def test_mutating_rules_deny_every_spelling_of_each_protected_name(tmp_path: Path, user_home: Path) -> None:
+    """agy's file tools match rules case-sensitively, but macOS volumes are
+    usually case-insensitive: a live probe wrote <repo>/.Git/hooks/probe-hook
+    into the real .git/hooks past a rule for <repo>/.git."""
+    repo = _repo(tmp_path)
+    spec = _spec(repo, ToolName.BUILD)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    deny = settings["permissions"]["deny"]
+    assert deny[:7] == [
+        f"write_file({repo / name})"
+        for name in (".git", ".dobby", ".codex", ".agents", ".claude", ".gemini", ".mcp.json")
+    ]
+    assert deny[-1] == "mcp(*)"
+    assert _rules_below(deny, repo) == _PER_ROOT_SPELLINGS
+    assert len(deny) == len(set(deny)) == sum(_PER_ROOT_SPELLINGS.values()) + 1 == 489
+    for spelling in (".Git", ".GIT", ".gIt", ".MCP.JSON", ".Mcp.jſon", ".agentſ", ".AGENTS", ".aGeNtS", ".Claude",
+                     ".CLAUDE", ".Gemini", ".GEMINI", ".Dobby", ".DOBBY", ".Codex", ".CODEX"):
+        assert f"write_file({repo / spelling})" in deny, spelling
+    # Every other rule is exactly as before: one write grant per root.
+    assert settings["permissions"]["allow"][:2] == [f"write_file({runtime.scratch_root})", f"write_file({repo})"]
+    assert not any(str(runtime.scratch_root) in rule for rule in deny)
+
+
+def test_spellings_are_judged_as_the_volume_compares_names_but_keep_the_granted_roots_spelling() -> None:
+    """A root named in another case or Unicode normalisation still holds the
+    path; the rules keep the root as granted, the only spelling its allow rule
+    matches. Two spellings of one denied path are expanded once."""
+    root = Path("/r/CAFÉ")
+    denied = [Path("/r/Café/Sub/.git"), Path("/r/café/sub/.GIT")]
+
+    rules = command_module._protected_path_denials(denied, [root])
+
+    assert rules[:2] == [f"write_file({path})" for path in denied]
+    assert f"write_file({root / 'Sub/.git'})" in rules
+    assert f"write_file({root / chr(0x17F)}UB/.GiT)" in rules
+    assert len(rules) == len(set(rules)) == 2 + 12 * 8
+    # A path outside every write-allowed root keeps its one exact rule.
+    assert command_module._protected_path_denials([Path("/elsewhere/.git")], [root]) == [
+        "write_file(/elsewhere/.git)"
+    ]
+
+
+def _spellings(text: str) -> list[str] | None:
+    found = command_module._spellings(text)
+    return None if found is None else list(found)
+
+
+def test_spellings_cover_the_letters_a_case_insensitive_volume_folds() -> None:
+    kelvin = "K"
+    assert _spellings("s") == ["s", "S", "ſ"]
+    assert _spellings("K") == ["K", "k", kelvin]
+    assert _spellings(kelvin) == [kelvin, "k", "K"]
+    assert _spellings("ſ") == ["ſ", "s", "S"]
+    assert _spellings("a.-1") == ["a.-1", "A.-1"]
+    assert _spellings("") == [""]
+    assert _spellings("café") is None
+    # Canonical singletons: APFS ignores normalisation as well as case.
+    assert _spellings(";`") == [";`", ";`", ";`", ";`"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ss", {"ss", "sS", "sſ", "Ss", "SS", "Sſ", "ſs", "ſS", "ſſ", "ß", "ẞ"}),
+        ("st", {"st", "sT", "St", "ST", "ſt", "ſT", "ﬅ", "ﬆ"}),
+        ("ff", {"ff", "fF", "Ff", "FF", "ﬀ"}),
+        ("fi", {"fi", "fI", "Fi", "FI", "ﬁ"}),
+        ("fl", {"fl", "fL", "Fl", "FL", "ﬂ"}),
+        (
+            "ffi",
+            {a + b + c for a in "fF" for b in "fF" for c in "iI"}
+            | {"ﬀi", "ﬀI", "fﬁ", "Fﬁ", "ﬃ"},
+        ),
+        (
+            "ffl",
+            {a + b + c for a in "fF" for b in "fF" for c in "lL"}
+            | {"ﬀl", "ﬀL", "fﬂ", "Fﬂ", "ﬄ"},
+        ),
+    ],
+)
+def test_spellings_cover_the_sharp_s_and_the_ligatures_in_every_mix(text: str, expected: set[str]) -> None:
+    """APFS folds ß, ẞ and the Latin ligatures onto two or three ASCII letters."""
+    found = _spellings(text)
+    assert found is not None and found[0] == text
+    assert len(found) == len(set(found)) == len(expected)
+    assert set(found) == expected
+    # Any spelling names the same set, its own first.
+    for other in expected:
+        respelled = _spellings(other)
+        assert respelled is not None and respelled[0] == other and set(respelled) == expected
+
+
+@pytest.mark.parametrize("text", ["ss", "st", "ffi", "ffl", "ſſt", "kst", "fist", "teſts", "a.fl", "k;`s"])
+def test_spellings_are_every_string_unicode_case_folding_makes_the_same_name(text: str) -> None:
+    """Brute force over every letter and folded character that could take part: none is missing, none extra."""
+    target = unicodedata.normalize("NFC", text).casefold()
+    alphabet = [
+        character
+        for character in [*string.ascii_letters, *".;`", *command_module._FOLDS]
+        if unicodedata.normalize("NFC", character).casefold() in target
+    ]
+    brute = {
+        "".join(candidate)
+        for length in range(1, len(target) + 1)
+        for candidate in itertools.product(alphabet, repeat=length)
+        if unicodedata.normalize("NFC", "".join(candidate)).casefold() == target
+    }
+
+    found = _spellings(text)
+
+    assert found is not None
+    assert len(found) == len(set(found))
+    assert set(found) == brute
+
+
+def test_every_spelling_reaches_the_same_file_on_a_case_insensitive_volume(tmp_path: Path) -> None:
+    """The probe behind _FOLDED_SPELLINGS, for the names in play, against the volume the tests run on."""
+    (tmp_path / "Case-Probe").write_text("", encoding="utf-8")
+    if not (tmp_path / "case-probe").exists():
+        pytest.skip("this volume is case-sensitive")
+    for text in ("ss", "st", "ffi", "ffl", "fl", "sk", ";`"):
+        named = tmp_path / f"x{text}x"
+        named.write_text("", encoding="utf-8")
+        spellings = _spellings(text)
+        assert spellings is not None
+        for spelling in spellings:
+            assert os.path.samestat((tmp_path / f"x{spelling}x").lstat(), named.lstat()), spelling
+
+
+def test_a_name_between_a_root_and_a_protected_path_is_denied_with_its_ligatures() -> None:
+    """With a nested root /r/tests, `teﬆs/.git` is the nested root's .git as much as `teſts/.git` is."""
+    rules = command_module._protected_path_denials([Path("/r/tests/.git")], [Path("/r")])
+
+    for spelling in ("tests/.git", "teſts/.git", "teﬆs/.GIT", "TEﬅs/.Git", "TEſTſ/.gIt"):
+        assert f"write_file(/r/{spelling})" in rules, spelling
+    assert len(rules) == len(set(rules)) == 96 * 8
+    measure = command_module._protected_path_denials([Path("/r/maß/.git")], [Path("/r")])
+    assert "write_file(/r/mass/.git)" in measure
+    assert "write_file(/r/MAẞ/.git)" in measure
+    assert len(measure) == 2 * 2 * 11 * 8
+
+
+@pytest.mark.parametrize("tool", [ToolName.REVIEW, ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM])
+def test_read_only_rules_need_no_spellings(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName
+) -> None:
+    """Only the scratch root is write-allowed, so every spelling of a root is denied by the one rule."""
+    repo = _repo(tmp_path)
+    spec = _spec(repo, tool)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+    monkeypatch.setattr(command_module, "_protected_path_denials", lambda *args: pytest.fail("expanded"))
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    assert settings["permissions"]["deny"] == [f"write_file({repo})", "mcp(*)"]
+    assert [rule for rule in settings["permissions"]["allow"] if rule.startswith("write_file(")] == [
+        f"write_file({runtime.scratch_root})"
+    ]
+
+
+def test_a_writable_root_nested_in_another_is_denied_in_every_spelling_between_them(
+    tmp_path: Path, user_home: Path
+) -> None:
+    """Through the repository's grant, <repo>/A/.Git is the nested root's .git."""
+    repo = _repo(tmp_path)
+    (repo / "a").mkdir()
+    spec = _spec(repo, ToolName.BUILD, extra_roots=["a"])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    deny = settings["permissions"]["deny"]
+    for spelling in ("A/.Git", "a/.GIT", "A/.MCP.JSON", "A/.Claude", "a/.GEMINI", "a/.agentſ", "A/.dobby"):
+        assert f"write_file({repo / spelling})" in deny, spelling
+    below = _rules_below(deny, repo)
+    for name, count in _PER_ROOT_SPELLINGS.items():
+        assert below[name] == count
+        assert below[f"a/{name}"] == 2 * count
+    assert len(deny) == len(set(deny)) == 3 * sum(_PER_ROOT_SPELLINGS.values()) + 1
+
+
+def test_a_nested_writable_root_with_too_many_spellings_is_refused(tmp_path: Path, user_home: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "subdirectory").mkdir()
+    spec = _spec(repo, ToolName.BUILD, extra_roots=["subdirectory"])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    with pytest.raises(RunnerError, match="more than 4096 agy permission rules.*nested"):
+        build_gemini_settings(spec, runtime, ())
+
+
+def test_the_protected_path_rule_limit_is_inclusive(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    spec = _spec(repo, ToolName.BUILD)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+    monkeypatch.setattr(command_module, "MAX_PROTECTED_PATH_RULES", 488)
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+    assert len(settings["permissions"]["deny"]) == 489
+
+    monkeypatch.setattr(command_module, "MAX_PROTECTED_PATH_RULES", 487)
+    with pytest.raises(RunnerError, match="more than 487"):
+        build_gemini_settings(spec, runtime, ())
+
+
+def test_a_nested_writable_root_with_a_non_ascii_name_is_refused(tmp_path: Path, user_home: Path) -> None:
+    """Unicode folding outside ASCII is not enumerated, so its spellings cannot all be denied."""
+    repo = _repo(tmp_path)
+    (repo / "café").mkdir()
+    spec = _spec(repo, ToolName.BUILD, extra_roots=["café"])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    with pytest.raises(RunnerError, match="non-ASCII"):
+        build_gemini_settings(spec, runtime, ())
+
+
+def test_git_metadata_under_another_denied_path_needs_no_spellings_of_its_own(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every spelling of <main>/.git/worktrees/linked lies under a denied
+    spelling of <main>/.git. Spelling it out too would take 8 * 1152 * 96 rules."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", f"{tmp_path}:{tmp_path.resolve()}")
+    main, linked = _linked_worktree(tmp_path)
+    spec = _spec(linked, ToolName.BUILD, extra_roots=[str(main)])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    deny = settings["permissions"]["deny"]
+    worktree_git_dir = main / ".git" / "worktrees" / "linked"
+    assert f"write_file({worktree_git_dir})" in deny
+    assert _rules_below(deny, main) == {**_PER_ROOT_SPELLINGS, ".git/worktrees/linked": 1}
+    assert _rules_below(deny, linked) == _PER_ROOT_SPELLINGS
+    assert len(deny) == len(set(deny)) == 2 * sum(_PER_ROOT_SPELLINGS.values()) + 2
+
+
+def _git_config(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "config", *args], check=True)
+
+
+def _build_deny(repo: Path, **extra) -> list[str]:
+    spec = _spec(repo, ToolName.BUILD, **extra)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+    settings, _env = build_gemini_settings(spec, runtime, ())
+    return settings["permissions"]["deny"]
+
+
+_BASE_RULES = sum(_PER_ROOT_SPELLINGS.values()) + 1
+
+
+@pytest.mark.parametrize("value", [".husky/_", "{repo}/.husky/_"])
+def test_a_hooks_directory_inside_the_repository_is_denied_in_every_spelling(
+    tmp_path: Path, user_home: Path, value: str
+) -> None:
+    """husky v9 points core.hooksPath at .husky/_, which git ignores: a worker
+    that wrote a hook there had it run by the next `git commit`, outside any
+    sandbox, and detection saw nothing."""
+    repo = _repo(tmp_path)
+    _git_config(repo, "core.hooksPath", value.format(repo=repo))
+
+    deny = _build_deny(repo)
+
+    for spelling in (".husky/_", ".HUSKY/_", ".huſky/_", ".husKy/_"):
+        assert f"write_file({repo / spelling})" in deny, spelling
+    # .husky is five letters, s and k with three spellings each.
+    assert _rules_below(deny, repo) == {**_PER_ROOT_SPELLINGS, ".husky/_": 72}
+    assert len(deny) == len(set(deny)) == _BASE_RULES + 72
+
+
+def test_a_hooks_directory_outside_every_writable_root_needs_no_rule(tmp_path: Path, user_home: Path) -> None:
+    repo = _repo(tmp_path)
+    elsewhere = tmp_path / "elsewhere" / "hooks"
+    _git_config(repo, "core.hooksPath", str(elsewhere))
+
+    deny = _build_deny(repo)
+
+    assert not any("elsewhere" in rule for rule in deny)
+    assert len(deny) == _BASE_RULES
+
+
+def test_the_default_hooks_directory_is_left_to_the_git_directory_rules(tmp_path: Path, user_home: Path) -> None:
+    repo = _repo(tmp_path)
+    _git_config(repo, "core.hooksPath", ".git/hooks")
+
+    assert len(_build_deny(repo)) == _BASE_RULES
+
+
+def test_a_hooks_directory_that_is_the_whole_repository_refuses_the_run(tmp_path: Path, user_home: Path) -> None:
+    repo = _repo(tmp_path)
+    _git_config(repo, "core.hooksPath", ".")
+
+    with pytest.raises(RunnerError, match="holds the writable root"):
+        _build_deny(repo)
+
+
+def test_a_config_file_the_repository_includes_is_denied_in_every_spelling(tmp_path: Path, user_home: Path) -> None:
+    """A worker that could edit it could set core.fsmonitor for the user's next git command."""
+    repo = _repo(tmp_path)
+    (repo / "team.inc").write_text("[core]\n\tautocrlf = false\n", encoding="utf-8")
+    # Relative to the including file's directory, .git.
+    _git_config(repo, "include.path", "../team.inc")
+    _git_config(repo, "includeIf.onbranch:release/**.path", "../.gitconfig")
+
+    deny = _build_deny(repo)
+
+    assert f"write_file({repo / 'team.inc'})" in deny
+    assert f"write_file({repo / 'TEAM.inc'})" in deny
+    # Not read now and not there yet, but a condition can come true.
+    assert f"write_file({repo / '.gitconﬁg'})" in deny
+    assert _rules_below(deny, repo) == {**_PER_ROOT_SPELLINGS, "team.inc": 128, ".gitconfig": 640}
+
+
+def test_another_worktree_its_hooks_and_any_include_s_hooks_or_template_are_denied(
+    tmp_path: Path, user_home: Path
+) -> None:
+    """The review's repros: a relative core.hooksPath applies in a linked worktree
+    nested in the repository, whose `.git` file names its git directory; an
+    include for another branch sets a hooks path; a template's hooks run in a
+    new clone. Short names, since every letter doubles the rules."""
+    repo = _repo(tmp_path)
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", *identity, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    _git_config(repo, "core.hooksPath", ".husky/_")
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "w"], check=True, capture_output=True)
+    (repo / "r.cfg").write_text("[core]\n\thooksPath = rh\n[init]\n\ttemplateDir = tp\n", encoding="utf-8")
+    _git_config(repo, "includeIf.onbranch:release.path", "../r.cfg")
+
+    deny = _build_deny(repo)
+
+    for spelling in ("w/.git", "W/.GIT", "w/.husky/_", "W/.HUſKY/_", "rh", "RH", "tp", "w/rh", "W/Tp"):
+        assert f"write_file({repo / spelling})" in deny, spelling
+    assert _rules_below(deny, repo) == {
+        **_PER_ROOT_SPELLINGS,
+        ".husky/_": 72,
+        "rh": 4,
+        "r.cfg": 16,
+        "tp": 4,
+        "w/.git": 2 * 8,
+        "w/.husky/_": 2 * 72,
+        "w/rh": 2 * 4,
+        "w/tp": 2 * 4,
+    }
+
+
+def test_a_protected_path_too_deep_to_respell_refuses_the_run_and_names_it(tmp_path: Path, user_home: Path) -> None:
+    """`.worktrees/feat/.git` has 147,456 spellings: no rule set can cover them, so the run does not start."""
+    repo = _repo(tmp_path)
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", *identity, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", ".worktrees/feat"], check=True, capture_output=True)
+
+    with pytest.raises(RunnerError, match="more than 4096 agy permission rules") as raised:
+        _build_deny(repo)
+
+    assert "another worktree's .git" in str(raised.value)
+    assert str(raised.value).endswith(f"The limit was reached at {repo / '.worktrees' / 'feat' / '.git'}.")
+
+
+def test_a_path_of_any_length_is_spelled_without_recursing() -> None:
+    """Recursing once per character, a 1000-character tail raised RecursionError instead of refusing the run."""
+    with pytest.raises(RunnerError, match="more than 4096 agy permission rules"):
+        command_module._protected_path_denials([Path("/r") / ("a/" * 500) / ".git"], [Path("/r")])
+
+    tail = "1/" * 600 + "x"
+    assert _spellings(tail) == [tail, tail[:-1] + "X"]
+    assert command_module._protected_path_denials([Path("/r") / tail], [Path("/r")]) == [
+        f"write_file(/r/{tail})",
+        f"write_file(/r/{tail[:-1]}X)",
+    ]
+
+
+def test_where_a_protected_link_leads_inside_a_root_is_denied_too(tmp_path: Path, user_home: Path) -> None:
+    """agy resolves links before matching rules: one for <repo>/.claude alone
+    does not stop a write through it, or straight to cfg/claude."""
+    repo = _repo(tmp_path)
+    (repo / "cfg" / "claude").mkdir(parents=True)
+    (repo / "cfg" / "mcp.json").write_text("{}", encoding="utf-8")
+    (repo / ".claude").symlink_to("cfg/claude", target_is_directory=True)
+    (repo / ".mcp.json").symlink_to(repo / "cfg" / "mcp.json")
+    (repo / "cfg" / "husky" / "_").mkdir(parents=True)
+    (repo / ".husky").symlink_to("cfg/husky", target_is_directory=True)
+    _git_config(repo, "core.hooksPath", ".husky/_")
+
+    deny = _build_deny(repo)
+
+    for spelling in ("cfg/claude", "CFG/Claude", "cfg/mcp.json", "cfg/MCP.JSON", "cfg/husky/_", "Cfg/HUSKY/_"):
+        assert f"write_file({repo / spelling})" in deny, spelling
+    assert _rules_below(deny, repo) == {
+        **_PER_ROOT_SPELLINGS,
+        "cfg/claude": 8 * 64,
+        "cfg/mcp.json": 8 * 192,
+        ".husky/_": 72,
+        "cfg/husky/_": 8 * 72,
+    }
+
+
+def test_a_link_leading_outside_every_root_adds_nothing(tmp_path: Path, user_home: Path) -> None:
+    repo = _repo(tmp_path)
+    outside = tmp_path / "outside-claude"
+    outside.mkdir()
+    (repo / ".claude").symlink_to(outside, target_is_directory=True)
+
+    deny = _build_deny(repo)
+
+    assert not any("outside-claude" in rule for rule in deny)
+    assert len(deny) == _BASE_RULES
+
+
+@pytest.mark.asyncio
+async def test_agy_reads_a_private_copy_of_the_output_schema(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run record's copy lies in the repository; agy's lies where no rule lets a worker write."""
+    repo = _repo(tmp_path)
+    seen: dict[str, object] = {}
+
+    def capture() -> None:
+        argv = launches[0]["argv"]
+        path = Path(argv[argv.index("--json-schema") + 1])
+        settings_path = Path(argv[argv.index("--settings") + 1])
+        seen.update(
+            path=path,
+            schema=path.read_text(encoding="utf-8"),
+            mode=stat.S_IMODE(path.stat().st_mode),
+            allow=json.loads(settings_path.read_text(encoding="utf-8"))["permissions"]["allow"],
+        )
+
+    launches = _fake_agy(monkeypatch, _FakeAgy(_stream(_result(structured_output=_result_payload())), capture))
+    runner = create_runner()
+
+    response = await runner.run(ToolName.BUILD, _request(repo))
+
+    assert response.status == RunStatus.SUCCESS, response.warnings
+    private_root = paths_module.private_runtime_base(user_home) / response.task_id
+    assert seen["path"] == private_root / "output-schema.json"
+    record = repo / ".dobby" / "runs" / response.task_id / "output-schema.json"
+    assert seen["schema"] == record.read_text(encoding="utf-8") == runner.worker_schema_path.read_text(encoding="utf-8")
+    assert seen["mode"] == 0o600
+    write_roots = [Path(rule[len("write_file("):-1]) for rule in seen["allow"] if rule.startswith("write_file(")]
+    assert write_roots == [private_root / "scratch", repo]
+    assert not any(root == seen["path"] or root in seen["path"].parents for root in write_roots)
 
 
 def test_read_only_rules_never_query_git_metadata(
@@ -406,7 +887,7 @@ def test_the_repository_is_never_the_workspace(tmp_path: Path, user_home: Path) 
     spec = _spec(repo, ToolName.BUILD)
     runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
 
-    command = build_gemini_command(spec, "agy", runtime, spec.artifacts.output_schema_json, ())
+    command = build_gemini_command(spec, "agy", runtime, "{}", ())
 
     assert runtime.workspace != repo and repo not in runtime.workspace.parents
     assert list(runtime.workspace.iterdir()) == []
@@ -2272,13 +2753,14 @@ def test_mcp_config_and_settings_are_created_with_mode_0600_from_start(
     old_umask = os.umask(0)
     try:
         runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {"fetchaller": {"command": "x"}})
-        build_gemini_command(spec, "agy", runtime, spec.artifacts.output_schema_json, ("fetchaller",))
+        build_gemini_command(spec, "agy", runtime, "{}", ("fetchaller",))
     finally:
         os.umask(old_umask)
 
     mcp_config = runtime.home / ".gemini" / "config" / "mcp_config.json"
     assert stat.S_IMODE(mcp_config.stat().st_mode) == 0o600
     assert stat.S_IMODE(runtime.settings_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(runtime.output_schema_path.stat().st_mode) == 0o600
 
 
 # ------------------------------------------------------------------ Item 5: Ghidra activity & MCP titles
@@ -2996,7 +3478,9 @@ def test_worker_prompt_says_where_temp_files_go_and_that_git_metadata_is_read_on
     assert "Put temporary files in $TMPDIR" in prompt
     assert ("git metadata is read-only" in prompt) is warned
     assert (".dobby/ holds Dobby's run records and is read-only" in prompt) is warned
-    assert (".codex/ and .agents/ hold agent configuration and are read-only" in prompt) is warned
+    assert (
+        "- .codex/, .agents/, .claude/, .gemini/ and .mcp.json hold agent configuration and are read-only." in prompt
+    ) is warned
 
 
 @pytest.mark.parametrize("subagents", [False, True])

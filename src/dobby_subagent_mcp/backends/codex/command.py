@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import re
 import tomllib
 
+from dobby_subagent_mcp.backends.base import WriteRoots
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.models import DEFAULT_REASONING_EFFORT, READ_ONLY_TOOLS, ResolvedInvocation, ToolName
 from dobby_subagent_mcp.paths import (
@@ -16,6 +19,7 @@ from dobby_subagent_mcp.paths import (
     user_codex_config_path,
 )
 from dobby_subagent_mcp.prompts import ReviewAssignment
+from dobby_subagent_mcp.protected_paths import git_paths, refuse_paths_holding_a_root, within_any
 from dobby_subagent_mcp.review_agents import (
     review_uses_orchestrator,
     selected_review_agent_definitions,
@@ -28,6 +32,12 @@ class CodexCommand:
     argv: list[str]
 
 
+# Every role gets only its allowlisted integrations. `apps` contributes the
+# hosted codex_apps MCP server and `plugins` loads plugin MCP servers, neither
+# of which an mcp_servers override reaches.
+CONNECTORS_OFF_OVERRIDES = ("features.apps=false", "features.plugins=false")
+
+
 def build_codex_command(
     spec: ResolvedInvocation,
     codex_binary: str,
@@ -37,6 +47,7 @@ def build_codex_command(
     review_assignments: Mapping[str, ReviewAssignment] | None = None,
     review_agent_config_dir: Path | None = None,
     scratch_root: Path | None = None,
+    listed_mcp_servers: Mapping[str, Mapping[str, object]] | None = None,
 ) -> CodexCommand:
     review_uses_multi_agent_v2 = spec.tool == ToolName.REVIEW and review_uses_orchestrator(spec.request.agents)
     reasoning_override = f"model_reasoning_effort={_toml_string(spec.reasoning_effort)}"
@@ -63,12 +74,11 @@ def build_codex_command(
         spec.repo_root,
         home_config_path=home_config_path,
         allowed=TOOL_MCP_SERVERS[spec.tool],
+        listed=listed_mcp_servers,
     ):
         argv.extend(["-c", override])
-    # Every role gets only its allowlisted integrations. `apps` contributes the
-    # hosted codex_apps MCP server and `plugins` loads plugin MCP servers,
-    # neither of which an mcp_servers override reaches.
-    argv.extend(["-c", "features.apps=false", "-c", "features.plugins=false"])
+    for override in CONNECTORS_OFF_OVERRIDES:
+        argv.extend(["-c", override])
 
     if review_uses_multi_agent_v2:
         if review_agents_root is None:
@@ -98,25 +108,239 @@ def build_codex_command(
 
     if spec.request.danger:
         argv.extend(["-s", "danger-full-access"])
+        extra_roots = [root for root in spec.writable_roots if root != spec.repo_root]
     else:
-        # Not --full-auto: codex-cli removed that flag, and passing it makes
-        # every mutating run die instantly with "unexpected argument". The
-        # approval policy is already pinned to never above, so selecting the
-        # workspace-write sandbox is what --full-auto used to mean here.
-        argv.extend(["-s", "workspace-write"])
-        if spec.tool == ToolName.REVERSE_ENGINEER:
-            for override in _reverse_engineer_network_overrides(spec):
-                argv.extend(["-c", override])
+        # A per-run permission profile, not `-s workspace-write`: any `-s`
+        # selects the legacy sandbox and ignores profiles (codex-rs/config/src/
+        # permission_config.rs, resolve_permission_config), and the legacy
+        # sandbox protects only .git, .agents, .codex and .aws inside a
+        # writable root. Not --full-auto either: codex-cli removed that flag.
+        sandbox = _user_workspace_write_settings(home_config_path)
+        git_roots = _workspace_roots(spec, sandbox)
+        extra_roots = git_roots[1:]
+        if scratch_root is not None:
+            # The per-run TMPDIR and caches live in the private runtime,
+            # outside the repository, so the sandbox must be told they are
+            # writable.
+            extra_roots.append(scratch_root)
+        protected = _protected_code_paths(git_roots, [spec.repo_root, *extra_roots], _slash_tmp_roots(sandbox))
+        argv.extend(
+            override
+            for setting in _permission_profile_overrides(spec, sandbox, protected)
+            for override in ("-c", setting)
+        )
 
-    for extra_root in spec.writable_roots:
-        if extra_root != spec.repo_root:
-            argv.extend(["--add-dir", str(extra_root)])
-    if not spec.request.danger and scratch_root is not None:
-        # The per-run TMPDIR and caches live in the private runtime, outside
-        # the repository, so the sandbox must be told they are writable.
-        argv.extend(["--add-dir", str(scratch_root)])
+    for extra_root in extra_roots:
+        argv.extend(["--add-dir", str(extra_root)])
 
     return CodexCommand(argv=argv + ["-"])
+
+
+# Every top-level name a mutating worker must not write in the repository or
+# any other writable root. A named profile's `:workspace_roots` entries apply
+# to the working directory and to every `--add-dir` root
+# (codex-rs/core/src/config/mod.rs, materialize_project_roots_with_workspace_roots).
+#
+# Codex's own four (.git, .agents, .codex, .aws) are restated rather than left
+# to the `:workspace` parent: a writable ancestor of the repository, such as
+# /private/tmp through `:slash_tmp`, otherwise made .codex, .CODEX and .aws
+# writable. The rest are Dobby's run records (`get_run` returns another run's
+# result.json as written) and the project hooks and MCP servers of Claude Code
+# (.claude, .mcp.json) and Gemini CLI (.gemini), which run outside any
+# sandbox. Sandbox matching is case-insensitive on macOS, so .DOBBY and
+# .Claude are covered too (verified with `codex sandbox` on 0.171 and 0.174).
+_PROTECTED_WORKSPACE_ENTRIES = (".dobby", ".claude", ".gemini", ".mcp.json", ".codex", ".git", ".agents", ".aws")
+_PERMISSION_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# What `:workspace` makes writable as `:slash_tmp` (codex-rs/protocol/src/
+# permissions.rs, resolve_file_system_special_path, the same in 0.171 and 0.174).
+SLASH_TMP = Path("/tmp")
+
+
+@dataclass(frozen=True)
+class _WorkspaceWriteSettings:
+    """What the user's own ``[sandbox_workspace_write]`` grants.
+
+    A named permission profile ignores that table, so Dobby restates it.
+    Only the user's own config counts: the repository's ``.codex/config.toml``
+    never widens a sandbox. ``exclude_tmpdir_env_var`` needs no translation,
+    because the run's TMPDIR is inside the scratch root, an ``--add-dir`` root
+    either way.
+    """
+
+    writable_roots: tuple[Path, ...] = ()
+    network_access: bool = False
+    exclude_slash_tmp: bool = False
+
+
+def permission_profile_name(task_id: str) -> str:
+    """The run's own permission profile name.
+
+    Unique per run, so no configuration file, the repository's included, can
+    have defined entries under it in advance. Codex's ``-c`` splits keys on
+    every dot without honouring TOML quoting, so the name must be a bare key.
+    """
+    if not _PERMISSION_PROFILE_NAME.fullmatch(task_id):
+        raise RunnerError(f"Run task id {task_id!r} cannot name a Codex permission profile")
+    return f"dobby_{task_id}"
+
+
+def codex_write_roots(spec: ResolvedInvocation, home_config_path: Path | None) -> WriteRoots:
+    """Where a Codex worker can write, for the protected-path snapshots.
+
+    A read-only run writes nowhere; its snapshots compare the roots the
+    caller named. A mutating run writes the roots the profile grants
+    (``_workspace_roots``) and ``/tmp`` (``_slash_tmp_roots``); with
+    ``danger`` it can write anywhere, and the snapshots compare the same.
+    The private scratch root, which holds the run's ``$TMPDIR``, is left out:
+    no repository is there.
+    """
+    if spec.tool in READ_ONLY_TOOLS:
+        return WriteRoots(roots=tuple(spec.writable_roots))
+    sandbox = _user_workspace_write_settings(home_config_path)
+    return WriteRoots(roots=tuple(_workspace_roots(spec, sandbox)), temp_roots=_slash_tmp_roots(sandbox))
+
+
+def _workspace_roots(spec: ResolvedInvocation, sandbox: _WorkspaceWriteSettings) -> list[Path]:
+    """The repository, then every other root of the profile but the scratch root.
+
+    The caller's roots, then the user's own ``[sandbox_workspace_write]``
+    ``writable_roots``, which a named profile no longer reads, so the run
+    keeps the roots it had. Each is a workspace root: ``--add-dir``.
+    """
+    return list(dict.fromkeys([spec.repo_root, *spec.writable_roots, *sandbox.writable_roots]))
+
+
+def _slash_tmp_roots(sandbox: _WorkspaceWriteSettings) -> tuple[Path, ...]:
+    """``SLASH_TMP`` as written and as it resolves, which ``:workspace`` makes writable unless the user excluded it.
+
+    ``:workspace`` also makes ``$TMPDIR`` writable (``:tmpdir``), read from
+    Codex's own environment, which Dobby points inside the scratch root.
+    """
+    if sandbox.exclude_slash_tmp:
+        return ()
+    return tuple(dict.fromkeys([SLASH_TMP, Path(os.path.realpath(SLASH_TMP))]))
+
+
+def _protected_code_paths(git_roots: list[Path], workspace_roots: list[Path], temp_roots: tuple[Path, ...]) -> list[Path]:
+    """What git reads or runs that a writable root reaches outside ``_PROTECTED_WORKSPACE_ENTRIES``.
+
+    Other worktrees' ``.git`` entries and git's hooks directories, config
+    files and template directories (``protected_paths.git_paths``), inside a
+    workspace root or a temp root: ``:workspace_roots`` covers the
+    workspace roots alone. Each becomes an absolute read-only entry of the
+    profile, which Codex carves out of every writable root holding it, in
+    any letter case, and out of where it resolves through a symlink:
+    verified with ``codex sandbox -P`` on 0.171 and 0.174 (and the same code
+    in 0.169). A path holding a glob character cannot be one, since Codex
+    reads it as a pattern, which only a deny entry may be.
+    """
+    covered = [root / name for root in workspace_roots for name in _PROTECTED_WORKSPACE_ENTRIES]
+    write_roots = [*workspace_roots, *temp_roots]
+    found = git_paths(git_roots, write_roots)
+    code = [path for path in found.code if not within_any(path, covered)]
+    refuse_paths_holding_a_root(code, write_roots)
+    entries = [path for path in found.worktree_entries if not within_any(path, covered)]
+    paths = list(dict.fromkeys([*entries, *code]))
+    for path in paths:
+        if any(character in str(path) for character in "*?[]"):
+            raise RunnerError(
+                f"git runs code from {path} (a hooks directory, config file, template directory or worktree's "
+                ".git), which a Codex permission profile cannot keep read-only because the path holds a glob "
+                "character (*, ?, [ or ]), so Dobby did not start the run."
+            )
+    return paths
+
+
+def _permission_profile_overrides(
+    spec: ResolvedInvocation, sandbox: _WorkspaceWriteSettings, protected: list[Path]
+) -> list[str]:
+    name = permission_profile_name(spec.artifacts.run_dir.name)
+    read = _toml_string("read")
+    workspace_entries = ",".join(f"{_toml_string(entry)}={read}" for entry in _PROTECTED_WORKSPACE_ENTRIES)
+    # One inline table: `-c` splits a key on every dot without honouring
+    # quotes, so an absolute path can only be a key on the TOML value side.
+    filesystem = [f"{_toml_string(':workspace_roots')}={{{workspace_entries}}}"]
+    if sandbox.exclude_slash_tmp:
+        filesystem.append(f"{_toml_string(':slash_tmp')}={read}")
+    filesystem.extend(f"{_toml_string(str(path))}={read}" for path in protected)
+    overrides = [
+        f"default_permissions={_toml_string(name)}",
+        f"permissions.{name}.extends={_toml_string(':workspace')}",
+        f"permissions.{name}.filesystem={{{','.join(filesystem)}}}",
+    ]
+    if sandbox.network_access or _reverse_engineer_needs_network(spec):
+        # A named profile ignores sandbox_workspace_write.network_access.
+        overrides.append(f"permissions.{name}.network.enabled=true")
+    return overrides
+
+
+def _user_workspace_write_settings(home_config_path: Path | None) -> _WorkspaceWriteSettings:
+    """The user's own ``[sandbox_workspace_write]``, read from the config Codex will load.
+
+    ``home_config_path`` is the run's private copy of the user's config, so
+    its paths are the ones Codex resolves. Codex reads ``writable_roots`` as
+    absolute paths, resolving a relative entry against the config's
+    directory (``_codex_config_path``).
+    """
+    config_path = home_config_path or user_codex_config_path()
+    payload, issue = parse_toml_config(read_user_config(config_path), str(config_path))
+    if issue is not None:
+        raise RunnerError(f"{issue} Dobby cannot tell which sandbox grants it holds, so it did not start Codex.")
+    table = payload.get("sandbox_workspace_write") if payload is not None else None
+    if not isinstance(table, dict):
+        return _WorkspaceWriteSettings()
+    raw_roots = table.get("writable_roots")
+    roots = [
+        _codex_config_path(value, config_path.parent)
+        for value in (raw_roots if isinstance(raw_roots, list) else ())
+        if isinstance(value, str) and value
+    ]
+    return _WorkspaceWriteSettings(
+        writable_roots=tuple(roots),
+        network_access=table.get("network_access") is True,
+        exclude_slash_tmp=table.get("exclude_slash_tmp") is True,
+    )
+
+
+def _codex_config_path(value: str, base: Path) -> Path:
+    """A path from Codex's config as Codex makes it absolute (``AbsolutePathBuf`` in codex-rs/utils/absolute-path).
+
+    Codex expands only ``~`` and ``~/...``, against the home directory; any
+    other ``~`` prefix, ``~user/...`` included, is an ordinary relative path,
+    resolved against ``base``. ``Path.expanduser`` would instead look the user
+    up, and raise for one that does not exist. The same in 0.169, 0.171 and
+    0.174.
+    """
+    if value == "~" or value.startswith("~/"):
+        value = os.path.join(os.path.expanduser("~"), value[1:].lstrip("/"))
+    return Path(os.path.abspath(base / value))
+
+
+# `-c features.multi_agent_v2=true` sets only `enabled` inside a
+# [features.multi_agent_v2] table the user's or a trusted project's config
+# already holds (codex-rs/config/src/merge.rs), so every other key there would
+# survive and could break or loosen the rollout checks. Each key below exists
+# in codex-cli 0.169's MultiAgentV2ConfigToml (codex-rs/features/src/
+# feature_configs.rs), which denies unknown fields: a key added only later,
+# such as 0.171's interrupt_at_item_boundary or 0.174's
+# expose_spawn_agent_service_tier, would stop 0.169 from starting.
+_MULTI_AGENT_V2_PINS: tuple[tuple[str, str], ...] = (
+    # The namespace the rollout validator attributes root calls by.
+    ("features.multi_agent_v2.tool_namespace", '"collaboration"'),
+    # The native spawn/list/wait/interrupt tools the review protocol uses.
+    ("features.multi_agent_v2.disable_native_tools", "false"),
+    ("features.multi_agent_v2.wait_agent_enabled", "true"),
+    # No send_message or followup_task: the parent cannot write to a running
+    # reviewer. The rollout checks for both calls stay as a backstop.
+    ("features.multi_agent_v2.disable_direct_message", "true"),
+    # No model or reasoning_effort on spawn_agent: children use the pinned
+    # agents.default_subagent_* below.
+    ("features.multi_agent_v2.expose_spawn_agent_model_overrides", "false"),
+    # Collaboration tools only as direct model calls, never nested inside a
+    # code-mode `exec` cell, where the rollout validator would not see them
+    # as root function calls.
+    ("features.multi_agent_v2.non_code_mode_only", "true"),
+)
 
 
 def _review_agent_overrides(
@@ -128,6 +352,13 @@ def _review_agent_overrides(
     registrations = selected_review_agent_definitions(spec.request.agents)
     overrides: list[tuple[str, str]] = [
         ("features.multi_agent_v2", "true"),
+        *_MULTI_AGENT_V2_PINS,
+        # The session-wide cap counts the root, so it is the selected
+        # reviewers plus one. It is pinned explicitly because a
+        # [features.multi_agent_v2] table in the user's or a trusted
+        # project's config takes precedence over the agents key below
+        # (resolve_multi_agent_v2_config in codex-rs/core/src/config/mod.rs).
+        ("features.multi_agent_v2.max_concurrent_threads_per_session", str(len(registrations) + 1)),
         ("agents.enabled", "true"),
         # Independent execution validation reads the isolated run's session
         # rollouts before deleting them. A caller may disable global Codex
@@ -135,10 +366,8 @@ def _review_agent_overrides(
         # short-lived runtime.
         ("history.persistence", _toml_string("save-all")),
         # The spawned-thread cap: exactly the selected reviewers. This key
-        # counts children only; v2's session-wide cap adds one for the root
-        # (resolve_multi_agent_v2_config in codex-rs/core/src/config/mod.rs),
-        # and features.multi_agent_v2 is set as a bool above, so no
-        # features.multi_agent_v2 table overrides it.
+        # counts children only; v2 derives its session-wide cap from it plus
+        # one for the root when no table sets one, which the pin above does.
         ("agents.max_concurrent_threads_per_session", str(len(registrations))),
         # The private child home inherits the caller's config. Always pin the
         # resolved review model so an inherited default_subagent_model cannot
@@ -206,20 +435,19 @@ def _review_agent_overrides(
     return argv
 
 
-def _reverse_engineer_network_overrides(spec: ResolvedInvocation) -> list[str]:
-    socket_roots = [
-        root
-        for root in spec.writable_roots
-        if root != spec.repo_root and looks_like_live_ghidra_socket_dir(root)
-    ]
-    if not socket_roots:
-        return []
-    # Connecting to the bridge's unix socket is a network-outbound operation
-    # to the seatbelt sandbox, so only network access allows it. Codex's
-    # per-path allowlist (permissions.<profile>.network.unix_sockets) is
-    # enforced only through its managed network proxy and, verified with
-    # `codex sandbox` on 0.171, does not let a workspace-write command connect.
-    return ["sandbox_workspace_write.network_access=true"]
+def _reverse_engineer_needs_network(spec: ResolvedInvocation) -> bool:
+    """Whether a reverse_engineer run mounts a live Ghidra socket directory.
+
+    Connecting to the bridge's unix socket is a network-outbound operation
+    to the seatbelt sandbox, so only network access allows it. Codex's
+    per-path allowlist (permissions.<profile>.network.unix_sockets) is
+    enforced only through its managed network proxy and, verified with
+    `codex sandbox` on 0.171, does not let a sandboxed command connect;
+    the profile's `network.enabled` does, on 0.171 and 0.174.
+    """
+    return spec.tool == ToolName.REVERSE_ENGINEER and any(
+        root != spec.repo_root and looks_like_live_ghidra_socket_dir(root) for root in spec.writable_roots
+    )
 
 
 # TOML basic-string escapes with a short form. Everything else printable may
@@ -375,6 +603,7 @@ def _mcp_disable_overrides(
     *,
     home_config_path: Path | None,
     allowed: tuple[str, ...],
+    listed: Mapping[str, Mapping[str, object]] | None = None,
 ) -> list[str]:
     """Turn off every configured MCP server outside ``allowed``, and any that launches Dobby.
 
@@ -382,10 +611,34 @@ def _mcp_disable_overrides(
     could act for a read-only worker. Review's allowlist is empty, which also
     avoids having to recognise recursive Dobby aliases or wrappers by name.
 
+    The servers come from the user's config, the repository's
+    ``.codex/config.toml`` and ``listed``, what ``codex mcp list`` reported
+    for the run (``runtime.list_codex_mcp_servers``): that also covers
+    ``/etc/codex/config.toml``, a managed profile and a cloud-managed bundle,
+    which Dobby does not read itself, but not the repository's own config,
+    because the listing runs outside the repository.
+
     Raises ``RunnerError`` when either config exists but cannot be read
     safely or parsed: Codex could still start servers from it that this list
     would miss. The user's config is read through a symlink to it, the
     repository's never (see ``read_repo_codex_config``).
+
+    Returns at most one override, a single inline table. Codex's ``-c``
+    splits a key on every dot and ignores TOML quoting
+    (codex-rs/config/src/overrides.rs), so a per-server dotted key breaks on a
+    name holding a dot or a space and Codex refuses to start. The value side
+    is parsed as TOML and deep-merged over the loaded layers, so the table
+    changes only ``enabled`` on a server some layer defines (verified with
+    ``codex mcp list`` on 0.171 and 0.174).
+
+    Each entry repeats the server's ``command`` or ``url``. A trusted
+    project's ``.codex/config.toml`` is loaded only for a trusted project,
+    and an entry with no transport for a server no loaded layer defines makes
+    Codex refuse to start ("invalid transport"). The repeated value is the one
+    the loaded layer already holds, so it changes nothing there. A listed
+    server's definition is in a layer ``codex exec`` loads too, so ``enabled``
+    alone would do; its effective ``command`` or ``url`` is repeated all the
+    same.
     """
     home_config = home_config_path or user_codex_config_path()
     repo_config = repo_codex_config_path(repo_root)
@@ -393,40 +646,38 @@ def _mcp_disable_overrides(
         (read_user_config(home_config), str(home_config)),
         (read_repo_codex_config(repo_root), str(repo_config)),
     ]
-    overrides: list[str] = []
-    seen: set[str] = set()
-
+    configured: list[tuple[object, object]] = []
     for read, label in sources:
         payload, issue = parse_toml_config(read, label)
         if issue is not None:
             raise RunnerError(
                 f"{issue} Dobby cannot tell which MCP servers Codex would start from it, so it did not start Codex."
             )
-        if payload is None:
+        servers = payload.get("mcp_servers") if payload is not None else None
+        if isinstance(servers, dict):
+            configured.extend(servers.items())
+    # The files first, so a server they define keeps their own transport.
+    configured.extend((listed or {}).items())
+
+    entries: list[str] = []
+    seen: set[str] = set()
+    for server_name, server_config in configured:
+        if not isinstance(server_name, str) or server_name in seen:
             continue
-        servers = payload.get("mcp_servers")
-        if not isinstance(servers, dict):
-            continue
-        for server_name, server_config in servers.items():
-            if not isinstance(server_name, str) or server_name in seen:
-                continue
-            if server_name not in allowed or looks_like_dobby_server(server_name, server_config):
-                overrides.append(
-                    f"mcp_servers.{_toml_key_segment(server_name)}.enabled=false"
-                )
-                seen.add(server_name)
+        if server_name not in allowed or looks_like_dobby_server(server_name, server_config):
+            entries.append(f"{_toml_string(server_name)}={{{_disabled_server_fields(server_config)}}}")
+            seen.add(server_name)
 
-    return overrides
+    return [f"mcp_servers={{{','.join(entries)}}}"] if entries else []
 
 
-def _toml_key_segment(value: str) -> str:
-    """Render one override-path segment without allowing dots to change nesting."""
-    if value and all(
-        character.isascii() and (character.isalnum() or character in "_-")
-        for character in value
-    ):
-        return value
-    # Not json.dumps: it escapes astral characters as surrogate pairs, which
-    # TOML rejects, so an emoji in an MCP server name would make the whole
-    # override invalid and abort the run before Codex starts.
-    return _toml_string(value)
+def _disabled_server_fields(server_config: object) -> str:
+    """``enabled=false`` plus the server's own transport field, when it has one."""
+    fields = ["enabled=false"]
+    if isinstance(server_config, dict):
+        for transport in ("command", "url"):
+            value = server_config.get(transport)
+            if isinstance(value, str):
+                fields.append(f"{transport}={_toml_string(value)}")
+                break
+    return ",".join(fields)

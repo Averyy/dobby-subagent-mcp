@@ -1,7 +1,7 @@
 """Fake ``agy`` / ``codex`` for the stop and sweep tests. Never contacts a model.
 
 Invoked as ``python stop_fake_worker.py <agy|codex> <cli args...>`` by a tiny
-shell wrapper the tests write. Catalog and version probes answer at once. A
+shell wrapper the tests write. Catalog, version, sign-in and MCP listing probes answer at once. A
 worker run reads its prompt, starts a grandchild in its own process group
 (like an MCP server or a shell command), records its pids in
 ``<run_dir>/fake-worker.json`` and then stays silent for ``FAKE_SILENCE``
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -62,13 +63,27 @@ else:
     if ARGS[:1] == ["--version"]:
         print("codex-cli 0.169.0")
         sys.exit(0)
+    if ARGS[:2] == ["login", "status"]:
+        print("Logged in using ChatGPT", file=sys.stderr)
+        sys.exit(0)
+    if ARGS[-3:] == ["mcp", "list", "--json"]:
+        print("[]")
+        sys.exit(0)
 
 
 def _arg_after(flag: str) -> str:
     return ARGS[ARGS.index(flag) + 1]
 
 
-RUN_DIR = os.path.dirname(_arg_after("--json-schema" if NAME == "agy" else "--output-last-message"))
+prompt = sys.stdin.buffer.read()
+if NAME == "agy":
+    # agy reads a private copy of the schema, so the run directory comes from
+    # the repository the prompt names and the run id Dobby exports.
+    _content = json.loads(prompt)["message"]["content"]
+    _repo = re.search(r"The repository is at (.+?)\. Use absolute paths", _content).group(1)
+    RUN_DIR = os.path.join(_repo, ".dobby", "runs", os.environ["DOBBY_RUN_ID"])
+else:
+    RUN_DIR = os.path.dirname(_arg_after("--output-last-message"))
 LOG = os.path.join(RUN_DIR, "fake-worker.log")
 
 
@@ -87,7 +102,6 @@ else:
 
     signal.signal(signal.SIGTERM, _on_term)
 
-prompt = sys.stdin.buffer.read()
 # Inherits SIG_IGN for SIGTERM when the worker ignores it.
 grandchild = subprocess.Popen(
     [sys.executable, "-I", "-c", "import time; time.sleep(600)", "stoptest-grandchild", RUN_DIR],

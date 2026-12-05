@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections.abc import Sequence
 from conftest import needs_enforced_permissions
 from fake_process import StreamingFake
 from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
@@ -75,7 +76,13 @@ from dobby_subagent_mcp.runner import (
 from dobby_subagent_mcp.backends.base import RunExit, WorkerOutcome
 from dobby_subagent_mcp.backends.codex.worker import stall_threshold_for_effort as _stall_threshold_for_effort
 from dobby_subagent_mcp.backends.codex.worker import summary_hints
-from dobby_subagent_mcp.finalize import resolve_summary, with_runtime_cleanup_failure
+from dobby_subagent_mcp.finalize import (
+    protected_paths_changed_during_read_only_warning,
+    protected_paths_changed_error,
+    protected_paths_changed_warning,
+    resolve_summary,
+    with_runtime_cleanup_failure,
+)
 from dobby_subagent_mcp.ownership import cleanup_private_runtime
 from dobby_subagent_mcp.fsutil import write_private_text as _write_private_text
 from dobby_subagent_mcp.review_common import rerun_lens_next_steps as _rerun_lens_next_steps
@@ -480,12 +487,22 @@ def _review_rollout_evidence(
 
 @pytest.fixture(autouse=True)
 def stub_snapshot_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_capture(repo_root: Path, deadline: float, *, include_head: bool, use_metadata_fingerprints: bool):
+    async def fake_capture(
+        repo_root: Path,
+        deadline: float,
+        *,
+        include_head: bool,
+        use_metadata_fingerprints: bool,
+        protected_roots: Sequence[Path],
+        temp_roots: Sequence[Path],
+    ):
         _ = deadline
         return _build_repo_snapshot(
             repo_root,
             include_head=include_head,
             use_metadata_fingerprints=use_metadata_fingerprints,
+            protected_roots=protected_roots,
+            temp_roots=temp_roots,
         )
 
     monkeypatch.setattr("dobby_subagent_mcp.runner._capture_repo_snapshot_with_deadline", fake_capture)
@@ -4340,6 +4357,68 @@ async def test_runner_surfaces_sandbox_violations_from_process_output(
 
 
 @pytest.mark.asyncio
+async def test_a_patch_the_sandbox_refused_is_a_violation_of_a_run_that_still_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live build had eight writes denied and an empty sandbox_violations:
+    a refused patch is a failed file_change item, which carries no output."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    denied = str(repo_root / ".CLAUDE" / "settings.json")
+    patch = {
+        "type": "item.completed",
+        "item": {"id": "item_3", "type": "file_change", "changes": [{"path": denied, "kind": "add"}], "status": "failed"},
+    }
+
+    class FakeProcess(StreamingFake):
+        returncode = 0
+
+        async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
+            return (json.dumps(patch) + "\n").encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
+        output_path = Path(args[args.index("--output-last-message") + 1])
+        output_path.write_text(
+            json.dumps(
+                {
+                    "summary": "wrote what it could",
+                    "completeness": "full",
+                    "important_facts": [],
+                    "next_steps": [],
+                    "files_changed": [],
+                    "warnings": [],
+                    "refused": False,
+                    "file_diffs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return FakeProcess()
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+    runner = DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+    result = await runner.run(
+        ToolName.BUILD,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="write it"),
+    )
+
+    assert result.status == RunStatus.SUCCESS, result.warnings
+    assert result.stop_reason == StopReason.END_TURN
+    assert result.sandbox_violations == [
+        f"Codex could not apply a patch to {denied}: the sandbox denied the write, or it failed another way "
+        "the --json stream does not tell apart"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_runner_missing_parent_codex_auth_still_spawns_when_env_based_auth_is_available(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4458,6 +4537,237 @@ async def test_mutating_run_returns_error_if_git_head_changes(
     assert result.sandbox_violations == [
         "Mutating tool changed git history or references, which Dobby does not allow"
     ]
+
+
+def _runner_writing(monkeypatch: pytest.MonkeyPatch, write) -> DobbyRunner:  # type: ignore[no-untyped-def]
+    """A runner whose fake Codex worker calls ``write()`` and then reports a clean build."""
+    assets_root = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets"
+
+    class FakeProcess(StreamingFake):
+        returncode = 0
+
+        async def communicate(self, _input: bytes) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
+        output_path = Path(args[args.index("--output-last-message") + 1])
+        output_path.write_text(
+            json.dumps(
+                {
+                    "summary": "build complete",
+                    "completeness": "full",
+                    "important_facts": [],
+                    "next_steps": [],
+                    "files_changed": [],
+                    "warnings": [],
+                    "refused": False,
+                    "file_diffs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        write()
+        return FakeProcess()
+
+    monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    return DobbyRunner(
+        prompts_root=assets_root / "prompts",
+        worker_schema_path=assets_root / "schemas" / "worker-output.schema.json",
+        review_agents_root=review_agent_assets_root(assets_root),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hooks_path", "hook", "label"),
+    [(None, ".git/hooks/post-merge", ".git/hooks"), (".husky/_", ".husky/_/pre-commit", ".husky/_")],
+)
+async def test_a_run_whose_worker_planted_a_git_hook_fails_as_a_sandbox_violation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hooks_path: str | None, hook: str, label: str
+) -> None:
+    """husky's .husky/_ is ignored by git, so only the hooks-path lookup puts it in the snapshots."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    repo_root = repo_root.resolve()
+    if hooks_path is not None:
+        subprocess.run(["git", "-C", str(repo_root), "config", "core.hooksPath", hooks_path], check=True)
+        (repo_root / hooks_path).mkdir(parents=True)
+        (repo_root / hooks_path / ".gitignore").write_text("*\n", encoding="utf-8")
+    runner = _runner_writing(monkeypatch, lambda: (repo_root / hook).write_text("#!/bin/sh\n", encoding="utf-8"))
+
+    result = await runner.run(
+        ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go")
+    )
+
+    message = protected_paths_changed_error([label])
+    assert result.status == RunStatus.ERROR
+    assert result.summary == message
+    assert result.stop_reason == StopReason.SANDBOX_VIOLATION
+    assert result.sandbox_violations == [message]
+    persisted = ToolResponse.model_validate_json(Path(result.artifact_paths["result_json"]).read_text(encoding="utf-8"))
+    assert persisted.sandbox_violations == [message]
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_run_during_which_a_protected_path_changed_succeeds_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker could write none of it, so the change is almost surely the user's, such as a saved approval."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    repo_root = repo_root.resolve()
+    (repo_root / ".claude").mkdir()
+    runner = _runner_writing(
+        monkeypatch, lambda: (repo_root / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
+    )
+
+    result = await runner.run(
+        ToolName.PLAN, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go")
+    )
+
+    assert result.status == RunStatus.SUCCESS
+    assert result.stop_reason == StopReason.END_TURN
+    assert result.sandbox_violations == []
+    assert protected_paths_changed_during_read_only_warning([".claude"]) in result.warnings
+
+
+@pytest.mark.asyncio
+async def test_both_snapshots_protect_every_writable_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Mutation runs put tmp_path inside a real git worktree; keep `extra` out of any repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", f"{tmp_path}:{tmp_path.resolve()}")
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    extra = (tmp_path / "extra").resolve()
+    extra.mkdir()
+
+    def plant() -> None:
+        (extra / ".claude").mkdir()
+        (extra / ".claude" / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
+
+    runner = _runner_writing(monkeypatch, plant)
+
+    result = await runner.run(
+        ToolName.BUILD,
+        InvocationRequest(
+            repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go", extra_roots=[str(extra)]
+        ),
+    )
+
+    assert result.status == RunStatus.ERROR
+    assert result.sandbox_violations == [protected_paths_changed_error([str(extra / ".claude")])]
+
+
+@pytest.mark.asyncio
+async def test_both_snapshots_protect_the_users_own_codex_writable_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex adds [sandbox_workspace_write].writable_roots as --add-dir roots, which the caller never named."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", f"{tmp_path}:{tmp_path.resolve()}")
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    users_root = (tmp_path / "users-root").resolve()
+    users_root.mkdir()
+    (tmp_path / "codex-home" / "config.toml").write_text(
+        f'[sandbox_workspace_write]\nwritable_roots = ["{users_root}"]\n', encoding="utf-8"
+    )
+    runner = _runner_writing(monkeypatch, lambda: (users_root / ".mcp.json").write_text("{}", encoding="utf-8"))
+
+    result = await runner.run(
+        ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go")
+    )
+
+    assert result.status == RunStatus.ERROR
+    assert result.sandbox_violations == [protected_paths_changed_error([str(users_root / ".mcp.json")])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("excluded", [False, True])
+async def test_both_snapshots_protect_git_hooks_in_the_tmp_codex_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded: bool
+) -> None:
+    """:workspace makes /tmp writable unless the user's config sets exclude_slash_tmp."""
+    slash_tmp = (tmp_path / "slash-tmp").resolve()
+    slash_tmp.mkdir()
+    monkeypatch.setattr("dobby_subagent_mcp.backends.codex.command.SLASH_TMP", slash_tmp)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    subprocess.run(["git", "-C", str(repo_root), "config", "core.hooksPath", str(slash_tmp / "hooks")], check=True)
+    (tmp_path / "codex-home" / "config.toml").write_text(
+        f"[sandbox_workspace_write]\nexclude_slash_tmp = {str(excluded).lower()}\n", encoding="utf-8"
+    )
+
+    def plant() -> None:
+        (slash_tmp / "hooks").mkdir()
+        (slash_tmp / "hooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    runner = _runner_writing(monkeypatch, plant)
+
+    result = await runner.run(
+        ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go")
+    )
+
+    if excluded:
+        # The worker could not have written there; nothing compares it.
+        assert result.status == RunStatus.SUCCESS
+    else:
+        assert result.status == RunStatus.ERROR
+        assert result.sandbox_violations == [protected_paths_changed_error([str(slash_tmp / "hooks")])]
+
+
+@pytest.mark.asyncio
+async def test_a_danger_build_that_changes_a_protected_path_succeeds_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    repo_root = repo_root.resolve()
+    runner = _runner_writing(monkeypatch, lambda: (repo_root / ".mcp.json").write_text("{}", encoding="utf-8"))
+
+    result = await runner.run(
+        ToolName.BUILD,
+        InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go", danger=True),
+    )
+
+    assert result.status == RunStatus.SUCCESS
+    assert result.sandbox_violations == []
+    assert protected_paths_changed_warning([".mcp.json"]) in result.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_start_run_whose_worker_planted_a_git_hook_fails_as_a_sandbox_violation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dobby_subagent_mcp.background_runs import BackgroundRunManager
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+    repo_root = repo_root.resolve()
+    config = repo_root / ".git" / "config"
+    runner = _runner_writing(
+        monkeypatch, lambda: config.write_text(config.read_text(encoding="utf-8") + "[core]\n\tfsmonitor = sh\n")
+    )
+    manager = BackgroundRunManager(runner)
+    spec = runner.prepare(
+        ToolName.BUILD, InvocationRequest(repo_root=str(repo_root), provider="codex", model="gpt-6.1-sol", prompt="go")
+    )
+
+    handle = manager.start(spec)
+    lookup = await manager.wait(repo_root, handle.task_id, None, 60)
+
+    message = protected_paths_changed_error([".git/config"])
+    assert lookup.result is not None
+    assert lookup.result.sandbox_violations == [message]
+    assert lookup.result.stop_reason == StopReason.SANDBOX_VIOLATION
 
 
 @pytest.mark.asyncio

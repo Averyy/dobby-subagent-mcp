@@ -20,6 +20,10 @@ from dobby_subagent_mcp.finalize import (
     SNAPSHOT_INCOMPLETE_WARNING,
     blocked_response,
     finalize_run,
+    protected_paths_changed_during_read_only_warning,
+    protected_paths_changed_error,
+    protected_paths_changed_warning,
+    protected_paths_incomplete_warning,
     resolve_summary,
     timeout_warning,
 )
@@ -371,6 +375,169 @@ async def test_repeated_warnings_are_reported_once(tmp_path: Path) -> None:
     response = await _finalize(_spec(tmp_path), outcome)
 
     assert response.warnings == ["same"]
+
+
+def _protected(**fingerprints: str) -> RepoSnapshot:
+    return RepoSnapshot(head_commit="abc", protected_paths={".git/hooks": "h", ".claude": "c", **fingerprints})
+
+
+def test_the_protected_path_messages_name_the_paths_and_the_hazard() -> None:
+    assert protected_paths_changed_error([".git/hooks", "/elsewhere/.claude"]) == (
+        "Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during the "
+        "run: .git/hooks, /elsewhere/.claude. Inspect them before running git, Codex, Claude Code or Gemini CLI "
+        "in that repository. A change you made yourself during the run, such as Claude Code saving an approval "
+        "to .claude/settings.local.json, also triggers this."
+    )
+    assert protected_paths_changed_warning([".mcp.json"]) == (
+        "Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during this "
+        "danger=true run, which allows it: .mcp.json. Inspect them before running git, Codex, Claude Code or "
+        "Gemini CLI in that repository."
+    )
+    assert protected_paths_incomplete_warning([".agents"]) == (
+        "Dobby compared only the first 10000 entries of .agents; a change past them would go unnoticed."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.VALIDATE, ToolName.REVERSE_ENGINEER])
+@pytest.mark.parametrize("provider", list(Provider))
+async def test_a_changed_protected_path_fails_a_mutating_run_that_is_not_danger(
+    tmp_path: Path, tool: ToolName, provider: Provider
+) -> None:
+    """Who changed it cannot be told, and the worker could write the repository."""
+    message = protected_paths_changed_error([".git/hooks", ".mcp.json"])
+
+    response = await _finalize(
+        _spec(tmp_path, tool, provider),
+        WorkerOutcome(worker_result=_worker()),
+        baseline=_protected(),
+        after=_protected(**{".git/hooks": "planted", ".mcp.json": "new"}),
+    )
+
+    assert response.status == RunStatus.ERROR
+    assert response.completeness == Completeness.BLOCKED
+    assert response.summary == message
+    assert response.stop_reason == StopReason.SANDBOX_VIOLATION
+    assert response.sandbox_violations == [message]
+    assert message in response.warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVIEW])
+@pytest.mark.parametrize("provider", list(Provider))
+async def test_a_read_only_run_only_warns_about_a_changed_protected_path(
+    tmp_path: Path, tool: ToolName, provider: Provider
+) -> None:
+    """Its sandbox lets the worker write nothing there, so the change is almost surely the user's own."""
+    response = await _finalize(
+        _spec(tmp_path, tool, provider),
+        WorkerOutcome(worker_result=_worker()),
+        baseline=_protected(),
+        after=_protected(**{".claude": "approval saved", ".mcp.json": "new"}),
+    )
+
+    assert response.status == RunStatus.SUCCESS
+    assert response.completeness == Completeness.FULL
+    assert response.stop_reason == StopReason.END_TURN
+    assert response.sandbox_violations == []
+    assert response.warnings == [protected_paths_changed_during_read_only_warning([".claude", ".mcp.json"])]
+
+
+def test_the_read_only_warning_says_whose_change_it_most_likely_is() -> None:
+    assert protected_paths_changed_during_read_only_warning([".claude"]) == (
+        "Files that make git, Codex, Claude Code or Gemini CLI run code outside any sandbox changed during this "
+        "read-only run, whose sandbox let the worker write none of them, so the change is most likely yours, "
+        "such as Claude Code saving an approval to .claude/settings.local.json: .claude. Inspect them before "
+        "running git, Codex, Claude Code or Gemini CLI in that repository if you did not make it."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.REVERSE_ENGINEER])
+async def test_a_danger_run_only_warns_about_a_changed_protected_path(tmp_path: Path, tool: ToolName) -> None:
+    response = await _finalize(
+        _spec(tmp_path, tool, danger=True),
+        WorkerOutcome(worker_result=_worker()),
+        baseline=_protected(),
+        after=_protected(**{".claude": "edited"}),
+    )
+
+    assert response.status == RunStatus.SUCCESS
+    assert response.stop_reason == StopReason.END_TURN
+    assert response.sandbox_violations == []
+    assert protected_paths_changed_warning([".claude"]) in response.warnings
+
+
+@pytest.mark.asyncio
+async def test_unchanged_protected_paths_pass_quietly(tmp_path: Path) -> None:
+    response = await _finalize(
+        _spec(tmp_path, ToolName.BUILD), WorkerOutcome(worker_result=_worker()), baseline=_protected(), after=_protected()
+    )
+
+    assert response.status == RunStatus.SUCCESS
+    assert response.warnings == []
+
+
+@pytest.mark.asyncio
+async def test_a_protected_path_only_one_snapshot_has_is_a_change(tmp_path: Path) -> None:
+    """The git directories moved: a rewritten `.git` file names new ones and drops the old."""
+    after = RepoSnapshot(head_commit="abc", protected_paths={".git/hooks": "h", "/evil/.git/config": "x"})
+
+    response = await _finalize(
+        _spec(tmp_path, ToolName.BUILD), WorkerOutcome(worker_result=_worker()), baseline=_protected(), after=after
+    )
+
+    assert response.sandbox_violations == [protected_paths_changed_error([".claude", "/evil/.git/config"])]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_protected_path_leads_the_summary_even_of_a_run_that_timed_out(tmp_path: Path) -> None:
+    """It is the one failure that outlives the run, so it leads; the stop reason still says how the run ended."""
+    spec = _spec(tmp_path, ToolName.BUILD)
+    message = protected_paths_changed_error([".git/hooks"])
+
+    after = _protected(**{".git/hooks": "planted"}).model_copy(update={"head_commit": "def"})
+
+    response = await _finalize(
+        spec, WorkerOutcome(worker_result=_worker()), run=_run(-15, timeout=True), baseline=_protected(), after=after
+    )
+
+    assert response.summary == message
+    assert response.stop_reason == StopReason.TIMEOUT
+    assert response.sandbox_violations == [message, HISTORY_CHANGED_ERROR]
+    assert [w for w in response.warnings if w in (message, timeout_warning(spec), HISTORY_CHANGED_ERROR)] == [
+        message,
+        timeout_warning(spec),
+        HISTORY_CHANGED_ERROR,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "status"), [(ToolName.BUILD, RunStatus.ERROR), (ToolName.PLAN, RunStatus.SUCCESS)])
+async def test_without_a_post_run_snapshot_protected_paths_are_left_to_the_unverified_handling(
+    tmp_path: Path, tool: ToolName, status: RunStatus
+) -> None:
+    response = await _finalize(
+        _spec(tmp_path, tool), WorkerOutcome(worker_result=_worker()), baseline=_protected(), after=None
+    )
+
+    assert response.status == status
+    assert response.sandbox_violations == []
+    assert SNAPSHOT_INCOMPLETE_WARNING in response.warnings
+    assert not any("Files that make git" in warning for warning in response.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_protected_tree_too_large_to_walk_whole_is_reported_once(tmp_path: Path) -> None:
+    baseline = _protected().model_copy(update={"incomplete_protected_paths": [".agents"]})
+    after = _protected().model_copy(update={"incomplete_protected_paths": [".agents", ".claude"]})
+
+    response = await _finalize(
+        _spec(tmp_path, ToolName.BUILD), WorkerOutcome(worker_result=_worker()), baseline=baseline, after=after
+    )
+
+    assert response.status == RunStatus.SUCCESS
+    assert response.warnings == [protected_paths_incomplete_warning([".agents", ".claude"])]
 
 
 def test_summary_prefers_the_named_root_cause_then_errors_then_the_worker() -> None:

@@ -513,3 +513,9 @@ class RepoSnapshot(BaseModel):
     head_commit: str | None = None
     dirty_files: list[str] = Field(default_factory=list)
     path_fingerprints: dict[str, str | None] = Field(default_factory=dict)
+    # Metadata fingerprints of the files that make git, Codex, Claude Code or
+    # Gemini CLI run code outside any sandbox (``repo_state._protected_paths``), by path
+    # relative to the repository root, or absolute outside it.
+    protected_paths: dict[str, str] = Field(default_factory=dict)
+    # Protected paths too large to walk whole; a change past the bound is unseen.
+    incomplete_protected_paths: list[str] = Field(default_factory=list)

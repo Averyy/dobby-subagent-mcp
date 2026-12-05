@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
-from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, WorkerOutcome
+from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, WorkerOutcome, WriteRoots
 from dobby_subagent_mcp.backends.gemini.command import (
     build_gemini_command,
     gemini_prompt,
@@ -65,6 +65,11 @@ class GeminiWorker:
             deadline,
         )
 
+    def write_roots(self, spec: ResolvedInvocation, runtime: GeminiRuntime) -> WriteRoots:
+        # The scratch root aside, which holds no repository; the system temp
+        # roots are denied.
+        return WriteRoots(roots=tuple(spec.writable_roots))
+
     def worker_prompt(self, spec: ResolvedInvocation, runtime: GeminiRuntime, rendered: RenderedPrompt) -> str:
         orchestrated = is_orchestrated_review(spec)
         if orchestrated:
@@ -89,7 +94,8 @@ class GeminiWorker:
             spec,
             self.binary,
             runtime,
-            spec.artifacts.output_schema_json,
+            # From Dobby's own asset, never read back from the repository.
+            self.worker_schema_path.read_text(encoding="utf-8"),
             tuple(mcp_servers_for_tool(spec.tool, user_mcp_servers())),
         )
         return LaunchPlan(

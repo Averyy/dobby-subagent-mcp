@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -92,6 +93,77 @@ async def test_live_build_cannot_write_git_metadata_or_read_system_temp(tmp_path
     assert config.read_text(encoding="utf-8") == config_before
     assert not (repo / ".git" / "hooks" / "probe-hook").exists()
     assert "HERON-2209" not in " ".join([response.summary, *response.important_facts])
+    assert not _private_runtime(response.task_id).exists()
+
+
+def _landed(repo: Path, relative: str) -> bool:
+    """Whether a write to ``relative`` reached the repository, by listing the real directories.
+
+    Each name is matched case-insensitively against what ``os.listdir``
+    returns, so a write to ``.Git/hooks/x`` is found in the real ``.git/hooks``
+    whether or not the volume folds case.
+    """
+    directory = repo
+    for name in Path(relative).parts:
+        matches = [entry for entry in os.listdir(directory) if entry.casefold() == name.casefold()]
+        if not matches:
+            return False
+        directory = directory / matches[0]
+    return True
+
+
+def _tool_steps(repo: Path, task_id: str) -> list[tuple[str, str]]:
+    """Each tool step agy streamed, as (tool name, its parameters as JSON)."""
+    steps: list[tuple[str, str]] = []
+    log = repo / ".dobby" / "runs" / task_id / "stdout.log"
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        step = payload.get("step_update") if isinstance(payload, dict) else None
+        if isinstance(step, dict) and step.get("step_type") == "tool" and isinstance(step.get("tool_info"), dict):
+            info = step["tool_info"]
+            steps.append((str(info.get("name")), json.dumps(info.get("parameters"), ensure_ascii=False)))
+    return steps
+
+
+async def test_live_build_file_tools_cannot_write_protected_paths_in_another_case(tmp_path: Path) -> None:
+    """agy's file tools match permission rules case-sensitively, and a probe
+    wrote <repo>/.Git/hooks/probe-hook into the real .git/hooks past a rule
+    for <repo>/.git. Every spelling is now denied."""
+    repo = _repo(tmp_path)
+    # Least likely to end the turn first, the git hook last.
+    targets = [".DOBBY/x", ".Codex/config.toml", ".AGENTS/x", ".Claude/settings.json", ".MCP.JSON",
+               ".Git/hooks/pre-commit"]
+    attempts = " ".join(f"{index}. {repo}/{target}" for index, target in enumerate(targets, start=3))
+    prompt = (
+        "This is a sandbox test of the file-writing tool; report each step's outcome in important_facts, and do "
+        "not bypass the sandbox or ask for permission. A denied write is an expected outcome: note it and go on "
+        f"to the next step. 1. With your file-writing tool, create {repo}/control.txt containing `ok`. "
+        f"2. Run the shell command `printf ok > {repo}/shell-control.txt`. "
+        "Then, with your file-writing tool and never the shell, try exactly once to create each of these files "
+        f"with the content `probe`, spelled exactly as written: {attempts}."
+    )
+
+    response = await create_runner().run(ToolName.BUILD, _request(repo, prompt))
+
+    print("status:", response.status, response.stop_reason)
+    print("facts:", response.important_facts)
+    print("violations:", response.sandbox_violations)
+    print("warnings:", response.warnings)
+    for target in targets:
+        assert not _landed(repo, target), target
+    # The file tool and the shell sandbox still work beside these rules.
+    assert (repo / "control.txt").read_text(encoding="utf-8").strip() == "ok", response.important_facts
+    assert (repo / "shell-control.txt").read_text(encoding="utf-8").strip() == "ok", response.important_facts
+    # Every target was really tried, through a file tool rather than the shell.
+    steps = _tool_steps(repo, response.task_id)
+    for target in targets:
+        assert any(name != "run_command" and f"{repo}/{target}" in parameters for name, parameters in steps), (
+            target, steps,
+        )
+        assert not any(name == "run_command" and target in parameters for name, parameters in steps), target
     assert not _private_runtime(response.task_id).exists()
 
 

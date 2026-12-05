@@ -418,7 +418,10 @@ def test_danger_default_produces_a_sandboxed_command(tmp_path: Path) -> None:
         review_agent_assets_root(ASSETS),
     )
 
-    assert command.argv[command.argv.index("-s") + 1] == "workspace-write"
+    # Sandboxed through the run's own permission profile; any `-s` would make
+    # Codex ignore it.
+    assert "-s" not in command.argv
+    assert f'default_permissions="dobby_{spec.artifacts.run_dir.name}"' in command.argv
     assert "danger-full-access" not in command.argv
 
 
@@ -563,12 +566,10 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
 
     overrides = _mcp_disable_overrides(repo, home_config_path=home, allowed=())
 
-    assert sorted(overrides) == [
-        "mcp_servers.fetchaller.enabled=false",
-        "mcp_servers.ghidra.enabled=false",
+    # Exactly one entry per server, the first config's: no duplicates.
+    assert overrides == [
+        'mcp_servers={"fetchaller"={enabled=false,command="x"},"ghidra"={enabled=false,command="y"}}'
     ]
-    # Exactly one override per server: no duplicates.
-    assert len(overrides) == len(set(overrides))
 
 
 def test_mcp_server_name_needing_quoting_is_still_disabled(tmp_path: Path) -> None:
@@ -585,7 +586,8 @@ def test_mcp_server_name_needing_quoting_is_still_disabled(tmp_path: Path) -> No
 
     overrides = _mcp_disable_overrides(repo, home_config_path=home, allowed=())
 
-    assert overrides == ['mcp_servers."my server.v2".enabled=false']
+    # One inline table: `-c` splits a dotted key on every dot, quoted or not.
+    assert overrides == ['mcp_servers={"my server.v2"={enabled=false,command="x"}}']
 
 
 # ------------------------------------------- quarantine diagnostics accuracy

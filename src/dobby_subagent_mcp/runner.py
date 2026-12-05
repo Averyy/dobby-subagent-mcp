@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from dobby_subagent_mcp import ownership
-from dobby_subagent_mcp.backends.base import LaunchPlan, PrivateRuntime, RunExit, WorkerBackend
+from dobby_subagent_mcp.backends.base import LaunchPlan, PrivateRuntime, RunExit, WorkerBackend, WriteRoots
 from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
 from dobby_subagent_mcp.backends.gemini.command import mcp_servers_for_tool
@@ -253,7 +253,7 @@ class DobbyRunner:
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
             return GeminiWorker(self.agy_binary, self.worker_schema_path, self.review_agents_root)
-        return CodexWorker(self.codex_binary, self.review_agents_root)
+        return CodexWorker(self.codex_binary, self.review_agents_root, self.worker_schema_path)
 
     async def _run_registered(
         self,
@@ -399,12 +399,16 @@ class DobbyRunner:
     ) -> ToolResponse:
         mutating = spec.tool in MUTATING_TOOLS
         use_metadata_fingerprints = _snapshot_uses_metadata(spec.tool)
+        # The provider's own: Codex adds the user's writable roots and /tmp.
+        write_roots = backend.write_roots(spec, runtime)
         try:
             baseline = await _capture_repo_snapshot_with_deadline(
                 spec.repo_root,
                 deadline,
                 include_head=mutating,
                 use_metadata_fingerprints=use_metadata_fingerprints,
+                protected_roots=write_roots.roots,
+                temp_roots=write_roots.temp_roots,
             )
         except asyncio.TimeoutError:
             return self._timeout_response(spec, started)
@@ -451,7 +455,9 @@ class DobbyRunner:
         if read_issues:
             run_exit = dataclasses.replace(run_exit, io_warnings=(*run_exit.io_warnings, *read_issues))
         outcome = await backend.read_outcome(spec, runtime, rendered, run_exit, stdout, stderr)
-        after = await _post_run_snapshot(spec, deadline, include_head=mutating, use_metadata=use_metadata_fingerprints)
+        after = await _post_run_snapshot(
+            spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
+        )
         return await finalize_run(
             spec,
             run_exit,
@@ -766,6 +772,7 @@ def _elapsed_ms(started: float) -> int:
 async def _post_run_snapshot(
     spec: ResolvedInvocation,
     deadline: float,
+    write_roots: WriteRoots,
     *,
     include_head: bool,
     use_metadata: bool,
@@ -774,6 +781,7 @@ async def _post_run_snapshot(
 
     Verification gets at least the minimum budget even when the run used up
     its own deadline, since a timed-out run's changes still need checking.
+    Its protected paths cover the same roots as the baseline's.
     """
     try:
         return await _capture_repo_snapshot_with_deadline(
@@ -781,6 +789,8 @@ async def _post_run_snapshot(
             max(deadline, time.monotonic() + _POST_RUN_SNAPSHOT_MIN_BUDGET_SECONDS),
             include_head=include_head,
             use_metadata_fingerprints=use_metadata,
+            protected_roots=write_roots.roots,
+            temp_roots=write_roots.temp_roots,
         )
     except asyncio.TimeoutError:
         return None

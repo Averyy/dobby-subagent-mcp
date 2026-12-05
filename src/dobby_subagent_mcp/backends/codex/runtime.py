@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dobby_subagent_mcp.backends.codex.diagnostics import _codex_home_access_message
-from dobby_subagent_mcp.binaries import ensure_minimum_version
+from dobby_subagent_mcp.binaries import _short_output_excerpt, ensure_minimum_version
 from dobby_subagent_mcp.errors import RunnerError, UnreadableConfigError
 from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.models import RunArtifacts
 from dobby_subagent_mcp.ownership import cleanup_private_runtime
+from dobby_subagent_mcp.process import _communicate_with_deadline, _create_process_with_deadline
 from dobby_subagent_mcp.paths import (
     parse_toml_config,
     private_runtime_base,
@@ -32,8 +34,11 @@ _GLOBAL_CLAUDE_DIR = Path("~/.claude").expanduser()
 _GLOBAL_CODEX_DIR = Path("~/.codex").expanduser()
 _CONFIG_PATH_DELIMITERS = " \t\r\n\"',[](){}"
 _CONFIG_PATH_TRAILING_PUNCTUATION = ",.;:)]}>"
-# EXEC_DEFAULT_LOG_FILTER in codex-rs/exec/src/lib.rs, used when RUST_LOG is unset.
-_CODEX_EXEC_DEFAULT_LOG_FILTER = "error,opentelemetry_sdk=off,opentelemetry_otlp=off"
+# EXEC_DEFAULT_LOG_FILTER in codex-rs/exec/src/lib.rs, used when RUST_LOG is
+# unset, as of codex-cli 0.174. Its codex_mcp_startup=warn directive keeps the
+# "MCP server unavailable" warnings; the target does not exist before 0.174,
+# where the directive matches nothing and the filter is 0.169's.
+_CODEX_EXEC_DEFAULT_LOG_FILTER = "error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off"
 
 
 @dataclass(frozen=True)
@@ -48,14 +53,28 @@ class ChildRuntimeContext:
     # grow large, so it is removed separately, and its removal failing is only
     # a warning.
     scratch_root: Path
+    # Every MCP server Codex loads for the run, from every config layer, with
+    # its transport (``list_codex_mcp_servers``). The worker fills it before
+    # launch; the launch turns off each one the role does not use.
+    listed_mcp_servers: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
-async def ensure_codex_ready(codex_binary: str, cwd: Path, env: dict[str, str], deadline: float) -> None:
-    """Refuse a Codex CLI older than ``MINIMUM_CODEX_VERSION``.
+async def ensure_codex_ready(
+    codex_binary: str,
+    cwd: Path,
+    env: dict[str, str],
+    deadline: float,
+    *,
+    home_config_path: Path | None = None,
+) -> None:
+    """Refuse a Codex CLI older than ``MINIMUM_CODEX_VERSION``, or one that cannot sign in.
 
     The gate is the CLI version, not ``codex features list``: every supported
     release has ``multi_agent_v2``, which Dobby enables explicitly for a
-    multi-agent review.
+    multi-agent review. Then ``codex login status`` runs the same way, so the
+    run fails before launch with an explanation rather than at its first model
+    request. ``home_config_path`` is the private copy of the user's config,
+    which says whether the run's model provider needs Codex's own sign-in.
     """
     await ensure_minimum_version(
         codex_binary,
@@ -66,36 +85,159 @@ async def ensure_codex_ready(codex_binary: str, cwd: Path, env: dict[str, str], 
         env=env,
         deadline=deadline,
     )
+    await ensure_codex_signed_in(codex_binary, cwd, env, deadline, home_config_path=home_config_path)
 
 
-def codex_keyring_auth_issue(config_path: Path, codex_home: Path, env: Mapping[str, str]) -> str | None:
-    """Why the private ``CODEX_HOME`` cannot authenticate, when the user keeps Codex credentials in the keyring.
+async def ensure_codex_signed_in(
+    codex_binary: str,
+    cwd: Path,
+    env: dict[str, str],
+    deadline: float,
+    *,
+    home_config_path: Path | None,
+) -> None:
+    """Refuse a run whose private ``CODEX_HOME`` holds no credentials Codex can load.
 
-    Codex keys keyring credentials by a SHA-256 of the canonical
-    ``CODEX_HOME`` path (``compute_store_key`` in codex-rs/login), so Dobby's
-    per-run home finds nothing there. ``keyring`` never falls back to a file;
-    ``auto`` reads the keyring first and falls back to ``auth.json``, which a
-    successful keyring save deletes, so an ``auto`` home without ``auth.json``
-    keeps its credentials in the keyring. ``CODEX_API_KEY`` authenticates
-    ``codex exec`` without either.
+    ``codex login status`` (codex-rs/cli/src/login.rs, run_login_status, the
+    same in 0.169, 0.171 and 0.174) loads the config and the stored
+    credentials and exits 1 with "Not logged in" when there are none. That
+    covers every way the credential store can point away from the copied
+    ``auth.json``: ``cli_auth_credentials_store`` set to ``keyring``, ``auto``
+    or ``ephemeral`` by ``config.toml``, ``/etc/codex/config.toml``,
+    ``/etc/codex/requirements.toml`` or a managed profile. It sends no model
+    request, and for file or keyring ChatGPT and API-key credentials no
+    request at all. It ignores ``CODEX_API_KEY``, which authenticates
+    ``codex exec`` by itself, so that skips the check, as does a model
+    provider that does not use Codex's sign-in.
+
+    Run from ``cwd``, the private scratch directory, with the child's
+    environment, and bounded by ``deadline``: a probe that outlives it raises
+    ``asyncio.TimeoutError``, so the run reports a timeout.
     """
     if env.get("CODEX_API_KEY"):
+        return
+    if home_config_path is not None and not _provider_uses_codex_sign_in(home_config_path):
+        return
+    try:
+        process = await _create_process_with_deadline([codex_binary, "login", "status"], cwd, env, deadline)
+    except FileNotFoundError as exc:
+        raise RunnerError(f"Codex executable not found: {codex_binary}") from exc
+    stdout, stderr = await _communicate_with_deadline(process, deadline, b"")
+    if process.returncode == 0:
+        return
+    reported = (
+        _short_output_excerpt(stderr.decode("utf-8", errors="replace"))
+        or _short_output_excerpt(stdout.decode("utf-8", errors="replace"))
+        or f"exit {process.returncode}"
+    )
+    raise RunnerError(
+        f"Codex cannot sign in from Dobby's private per-run CODEX_HOME (`codex login status`: {reported}). "
+        "Dobby copies only the auth.json from your CODEX_HOME, so credentials Codex keeps in the system "
+        "keyring or in memory are not there: Codex keys keyring credentials by the CODEX_HOME path. Check "
+        'cli_auth_credentials_store, which can be "keyring", "auto" or "ephemeral" in your config.toml, '
+        "/etc/codex/config.toml, /etc/codex/requirements.toml or a managed profile. Dobby requires file-based "
+        'credentials: set cli_auth_credentials_store = "file" and run `codex login` again, or provide '
+        "CODEX_API_KEY."
+    )
+
+
+async def list_codex_mcp_servers(
+    codex_binary: str,
+    cwd: Path,
+    env: dict[str, str],
+    deadline: float,
+    overrides: Sequence[str],
+) -> dict[str, dict[str, object]]:
+    """Every MCP server Codex loads for this run, from every config layer, with its transport, by name.
+
+    Dobby reads only the user's config and the repository's
+    ``.codex/config.toml`` itself, but Codex also loads ``/etc/codex/
+    config.toml``, a macOS managed profile and a cloud-managed bundle, and a
+    server defined only there would otherwise stay on. ``codex mcp list
+    --json`` (codex-rs/cli/src/mcp_cmd.rs, run_list, the same in 0.169, 0.171
+    and 0.174) loads the configuration the way ``codex exec`` does and prints
+    a JSON array of ``{"name", "enabled", "transport": {"type": "stdio",
+    "command", ...} or {"type": "streamable_http", "url", ...}, ...}``.
+
+    It never starts a stdio server or runs an ``http_headers_helper``
+    (codex-rs/codex-mcp/src/mcp/auth.rs, compute_auth_status). It does ask
+    an *enabled* streamable HTTP server for its OAuth metadata when Codex
+    holds no token, header or bearer variable for it, so ``overrides`` (the
+    run's own ``-c`` values, which turn off every server Dobby already knows
+    of, and the ``apps`` and ``plugins`` connectors) keep that to the servers
+    the run would connect to anyway and to those Dobby has not seen yet.
+
+    Run from ``cwd``, the private scratch directory, with the child's
+    environment, and bounded by ``deadline`` like ``codex login status``. A
+    listing that fails or cannot be read stops the run: launching anyway
+    would leave a server Dobby could not see running outside the sandbox.
+    """
+    argv = [codex_binary, *(part for override in overrides for part in ("-c", override)), "mcp", "list", "--json"]
+    try:
+        process = await _create_process_with_deadline(argv, cwd, env, deadline)
+    except FileNotFoundError as exc:
+        raise RunnerError(f"Codex executable not found: {codex_binary}") from exc
+    stdout, stderr = await _communicate_with_deadline(process, deadline, b"")
+    text = stdout.decode("utf-8", errors="replace")
+    servers = _parse_mcp_listing(text) if process.returncode == 0 else None
+    if servers is None:
+        error_text = stderr.decode("utf-8", errors="replace")
+        reported = _short_output_excerpt(error_text) or _short_output_excerpt(text) or "no output"
+        raise RunnerError(
+            f"Dobby could not list the MCP servers Codex would start (`codex mcp list --json`, exit "
+            f"{process.returncode}: {reported}), so it did not start Codex: a server it cannot see would run "
+            "outside the sandbox."
+        )
+    return servers
+
+
+def _parse_mcp_listing(text: str) -> dict[str, dict[str, object]] | None:
+    """``codex mcp list --json`` as ``{name: transport}``, or None when it is not that shape."""
+    try:
+        entries = json.loads(text)
+    except json.JSONDecodeError:
         return None
+    if not isinstance(entries, list):
+        return None
+    servers: dict[str, dict[str, object]] = {}
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str):
+            return None
+        transport = entry.get("transport")
+        servers[name] = transport if isinstance(transport, dict) else {}
+    return servers
+
+
+# The built-in provider that uses Codex's own sign-in (requires_openai_auth in
+# codex-rs/model-provider-info). The other built-ins (Bedrock, GCP, Ollama,
+# LM Studio) authenticate without it.
+_CODEX_SIGN_IN_PROVIDER = "openai"
+
+
+def _provider_uses_codex_sign_in(config_path: Path) -> bool:
+    """Whether the run's model provider needs Codex's sign-in.
+
+    The provider is the active legacy profile's ``model_provider``, else the
+    top-level one, else ``openai``. A custom provider needs it only when it
+    sets ``requires_openai_auth = true``. A config Dobby cannot read or parse
+    counts as needing it: the check then runs, and Codex reports the problem.
+    """
     payload, _issue = parse_toml_config(read_user_config(config_path), str(config_path))
     if payload is None:
-        return None
-    mode = payload.get("cli_auth_credentials_store")
-    if mode == "auto" and (codex_home / "auth.json").exists():
-        return None
-    if mode not in ("keyring", "auto"):
-        return None
-    return (
-        f'Codex is configured with cli_auth_credentials_store = "{mode}" and its credentials are in the '
-        "system keyring, which Codex keys by the CODEX_HOME path, so Dobby's private per-run CODEX_HOME "
-        "cannot read them. Dobby requires file-based credentials: set "
-        'cli_auth_credentials_store = "file" in your Codex config.toml and run `codex login` again, '
-        "or provide CODEX_API_KEY."
-    )
+        return True
+    provider = payload.get("model_provider")
+    profiles = payload.get("profiles")
+    profile_name = payload.get("profile")
+    # Checked before the lookup: a list or table there is unhashable.
+    profile = profiles.get(profile_name) if isinstance(profiles, dict) and isinstance(profile_name, str) else None
+    if isinstance(profile, dict) and isinstance(profile.get("model_provider"), str):
+        provider = profile["model_provider"]
+    if not isinstance(provider, str) or provider == _CODEX_SIGN_IN_PROVIDER:
+        return True
+    providers = payload.get("model_providers")
+    custom = providers.get(provider) if isinstance(providers, dict) else None
+    return isinstance(custom, dict) and custom.get("requires_openai_auth") is True
 
 
 def _prepare_child_runtime(

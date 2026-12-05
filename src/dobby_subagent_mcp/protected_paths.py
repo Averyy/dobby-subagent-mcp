@@ -1,0 +1,121 @@
+"""Protected paths beyond the fixed names each backend lists: git's hooks and config, worktrees, link targets.
+
+git runs hooks from the directory ``core.hooksPath`` names and reads every
+config file an include names, and either can lie in a writable root (husky
+keeps its hooks in ``.husky/_``, which git ignores). Another worktree of the
+repository can lie in one too (``.worktrees/feat``), with its own ``.git``
+file and its own copy of a relative hooks path. A protected path that is a
+symlink, or lies below one, reaches a file elsewhere: agy matches its rules
+after resolving links, and detection compares what it finds at the path. The
+Codex profile, the Gemini rules and detection all add what this finds, when
+the run starts or the snapshot is taken: a worker that re-points a link
+afterwards is left to detection, which compares the path as configured.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+import os
+from pathlib import Path
+from typing import NamedTuple
+import unicodedata
+
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.git_commands import git_code_paths as _git_code_paths
+from dobby_subagent_mcp.git_commands import git_worktrees
+
+
+def folded_parts(path: Path) -> tuple[str, ...]:
+    """``path``'s components as a case- and normalisation-insensitive file system compares them."""
+    return tuple(unicodedata.normalize("NFC", part).casefold() for part in path.parts)
+
+
+def is_within(path: Path, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or lies below it, compared as a case-insensitive volume compares names.
+
+    On a case-sensitive volume this can call two distinct paths one, which
+    only ever protects more.
+    """
+    folded_root = folded_parts(root)
+    return folded_parts(path)[: len(folded_root)] == folded_root
+
+
+def within_any(path: Path, roots: Iterable[Path]) -> bool:
+    return any(is_within(path, root) for root in roots)
+
+
+def resolved_target(path: Path, write_roots: Sequence[Path]) -> Path | None:
+    """Where ``path`` leads through symlinks in any component, when that is elsewhere inside one of ``write_roots``.
+
+    ``os.path.realpath`` only ``lstat``s and reads links: nothing is opened,
+    so a FIFO cannot block it, and a link loop ends it. A missing final
+    component is kept as named, so a path not created yet below a linked
+    directory resolves too.
+    """
+    target = Path(os.path.realpath(path))
+    if target == Path(os.path.normpath(path)) or not within_any(target, write_roots):
+        return None
+    return target
+
+
+class GitPaths(NamedTuple):
+    """What ``git_paths`` found inside the writable roots."""
+
+    # The `.git` entry of each worktree of the repositories: a linked
+    # worktree's `.git` file names its git directory, so rewriting it points
+    # the user's next git command there at config a worker wrote. A main
+    # worktree's is its whole git directory, so detection compares only the
+    # entry itself.
+    worktree_entries: list[Path]
+    # git's hooks directories, config files and template directories.
+    code: list[Path]
+
+
+def git_paths(git_roots: Iterable[Path], write_roots: Sequence[Path]) -> GitPaths:
+    """What git reads or runs for each of ``git_roots`` in a worktree, and for every other worktree of its repository.
+
+    For each root and each worktree ``git worktree list`` names for it: the
+    worktree's ``.git`` entry and ``git_commands.git_code_paths``, which
+    resolves a relative hooks path against that worktree's own top level.
+    Each as configured and as it resolves now, kept when it lies inside one
+    of ``write_roots``.
+    """
+    entries: list[Path] = []
+    code: list[Path] = []
+    looked_up: set[str] = set()
+
+    def reached(path: Path) -> list[Path]:
+        candidates = (Path(os.path.normpath(path)), Path(os.path.realpath(path)))
+        return [candidate for candidate in candidates if within_any(candidate, write_roots)]
+
+    def look_up(directory: Path) -> bool:
+        looked_up.add(os.path.realpath(directory))
+        found = _git_code_paths(directory)
+        for path in found or ():
+            code.extend(reached(path))
+        return found is not None
+
+    for root in dict.fromkeys(git_roots):
+        if not look_up(root):
+            continue
+        for worktree in git_worktrees(root):
+            entries.extend(reached(worktree / ".git"))
+            if os.path.realpath(worktree) not in looked_up:
+                look_up(worktree)
+    return GitPaths(worktree_entries=list(dict.fromkeys(entries)), code=list(dict.fromkeys(code)))
+
+
+def refuse_paths_holding_a_root(paths: Iterable[Path], write_roots: Sequence[Path]) -> None:
+    """Refuse a run in which a path to protect holds a whole writable root, such as ``core.hooksPath = .``.
+
+    No rule could keep a worker out of it without taking away the root.
+    """
+    for path in paths:
+        for root in write_roots:
+            if is_within(root, path):
+                raise RunnerError(
+                    f"git runs code from {path} (a hooks directory, config file or template directory), which "
+                    f"holds the writable root {root}: a worker could plant code there that git would run outside "
+                    "any sandbox, so Dobby did not start the run. Move core.hooksPath, init.templateDir or the "
+                    "include out of the root, or drop the root."
+                )
