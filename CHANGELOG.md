@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.1 - 2026-12-05
 
 - Require the MCP Python SDK 2.3.0 or newer and pydantic 2.14.4 or newer, the releases every test now runs against. Earlier 2.x SDK releases are no longer tested.
 - Support Python 3.15.
