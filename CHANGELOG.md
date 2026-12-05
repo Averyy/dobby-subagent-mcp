@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## 0.2.0 - Unreleased
+## 0.2.0 - 2026-12-05
 
 ### Breaking changes
 
