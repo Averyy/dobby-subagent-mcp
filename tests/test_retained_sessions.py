@@ -188,7 +188,10 @@ def test_a_finished_runs_session_is_moved_into_a_private_store_with_its_record(
     assert (store / "data" / ROLLOUT).read_bytes() == rollout
     # Moved, not copied: nothing of the session is left for the runtime cleanup.
     assert not (home / "sessions").exists() and not (home / "session_index.jsonl").exists()
-    record = json.loads((store / "session.json").read_text(encoding="utf-8"))
+    text = (store / "session.json").read_text(encoding="utf-8")
+    record = json.loads(text)
+    # A stable on-disk form: sorted keys, two-space indents, a final newline.
+    assert text == json.dumps(record, indent=2, sort_keys=True) + "\n"
     assert record == {
         "format": 1, "task_id": "run-1", "provider": "codex", "tool": "review", "model": "gpt-x",
         "reasoning_effort": "low", "session_id": SESSION, "repo_root": str(repo), "extra_roots": ["../shared"],
@@ -641,7 +644,55 @@ def test_discard_removes_a_store_and_tolerates_none(tmp_path: Path, base: Path, 
     assert retained_sessions.discard("../x") is None
 
 
+def test_discard_warns_only_about_a_store_it_could_not_remove(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warned: list[str] = []
+
+    class Recorder:
+        def warning(self, message: str, *args: object) -> None:
+            warned.append(message % args)
+
+    monkeypatch.setattr(retained_sessions, "_LOGGER", Recorder())
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path / "first"), clock=lambda: NOW)
+    assert retained_sessions.discard("run-1") is None
+    assert warned == []
+
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path / "second"), clock=lambda: NOW)
+    failure = OSError(13, "Permission denied")
+    monkeypatch.setattr(ownership, "_remove_tree", lambda _root: failure)
+    assert retained_sessions.discard("run-1") is failure
+    assert warned == ["Could not remove the kept session of cancelled run run-1: [Errno 13] Permission denied"]
+
+
 # ------------------------------------------------------------------ sweeping
+
+
+def test_a_failing_quiet_sweep_is_logged_to_the_logger_given_else_the_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class Recorder:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def exception(self, message: str, *args: object) -> None:
+            calls.append((self.name, message % args))
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(retained_sessions, "sweep", broken)
+    monkeypatch.setattr(retained_sessions, "_LOGGER", Recorder("module"))
+
+    retained_sessions.sweep_quietly(logger=Recorder("given"))  # type: ignore[arg-type]
+    retained_sessions.sweep_quietly()
+
+    assert calls == [
+        ("given", "The sweep of kept sessions failed"),
+        ("module", "The sweep of kept sessions failed"),
+    ]
 
 
 def test_an_expired_store_is_swept_at_its_expiry_and_not_before(base: Path, repo: Path) -> None:
@@ -989,13 +1040,19 @@ def test_a_tree_nested_past_the_limit_is_neither_measured_nor_copied(
     _chain(tmp_path / "source" / "entry", depth - 1)
     (tmp_path / "copy").mkdir()
     source_fd = os.open(tmp_path / "source", os.O_RDONLY)
-    entry_fd = os.open(tmp_path / "source" / "entry", os.O_RDONLY)
     dest_fd = os.open(tmp_path / "copy", os.O_RDONLY)
     try:
         if allowed:
             assert fsutil.private_tree_size(source_fd, "entry", max_bytes=100) == (1, 1)
-            # The copy starts one level lower, so it reaches one level deeper.
-            assert fsutil.copy_private_tree(entry_fd, dest_fd, max_bytes=100) == 1
+            # The copy starts one level lower, so it reaches one level deeper:
+            # a file ``depth`` directories below the copied directory, exactly at the limit.
+            _chain(tmp_path / "copyable", depth)
+            copyable_fd = os.open(tmp_path / "copyable", os.O_RDONLY)
+            try:
+                assert fsutil.copy_private_tree(copyable_fd, dest_fd, max_bytes=100) == 1
+            finally:
+                os.close(copyable_fd)
+            assert (tmp_path / "copy" / "d1" / "d2" / "f").read_text(encoding="utf-8") == "x"
         else:
             with pytest.raises(fsutil.PrivateTreeError):
                 fsutil.private_tree_size(source_fd, "entry", max_bytes=100)
@@ -1007,7 +1064,7 @@ def test_a_tree_nested_past_the_limit_is_neither_measured_nor_copied(
             finally:
                 os.close(deeper_fd)
     finally:
-        for fd in (source_fd, entry_fd, dest_fd):
+        for fd in (source_fd, dest_fd):
             os.close(fd)
 
 

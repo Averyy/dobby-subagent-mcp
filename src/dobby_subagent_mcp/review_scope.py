@@ -481,7 +481,9 @@ def _git_output(argv: list[str], *, env: Mapping[str, str], max_bytes: int) -> t
         cwd="/",
         env=dict(env),
     )
-    assert process.stdout is not None and process.stderr is not None
+    # Both pipes exist, since both were asked for; one assert each keeps the check exact.
+    assert process.stdout is not None
+    assert process.stderr is not None
     stderr = bytearray()
     drain = threading.Thread(target=_drain_stderr, args=(process.stderr, stderr), daemon=True)
     drain.start()

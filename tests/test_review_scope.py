@@ -783,6 +783,25 @@ def test_a_flood_on_stderr_cannot_stall_the_read() -> None:
     assert len(str(caught.value)) < 5000
 
 
+def test_the_stderr_drain_is_a_daemon_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A descendant still holding git's stderr can delay the drain, never the helper's exit."""
+    import threading
+
+    drains: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    def recording_thread(*args, **kwargs):  # type: ignore[no-untyped-def]
+        thread = real_thread(*args, **kwargs)
+        if kwargs.get("target") is rs._drain_stderr:
+            drains.append(thread)
+        return thread
+
+    monkeypatch.setattr(rs.threading, "Thread", recording_thread)
+
+    assert rs._git_output(_sh("printf ok"), env=dict(os.environ), max_bytes=10) == (b"ok", False)
+    assert [thread.daemon for thread in drains] == [True]
+
+
 # ------------------------------------------------------------ hardening
 
 
@@ -983,6 +1002,23 @@ def test_the_helper_main_prints_one_line_for_a_runner_error(
 
     assert review_scope_worker.main(["--repo-root", str(repo), "--merge-base", _head(repo), "--path=base.txt"]) == 0
     assert rs.CollectedScope.model_validate_json(capsys.readouterr().out) == rs.CollectedScope()
+
+
+@pytest.mark.parametrize("missing", ["--repo-root", "--merge-base"])
+def test_the_helper_main_requires_its_repository_and_merge_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    from dobby_subagent_mcp import review_scope_worker
+
+    repo = _repo(tmp_path)
+    given = {"--repo-root": str(repo), "--merge-base": _head(repo)}
+    del given[missing]
+
+    # An argparse usage error, before any git command: never a run on a default.
+    with pytest.raises(SystemExit) as exited:
+        review_scope_worker.main([item for pair in given.items() for item in pair])
+    assert exited.value.code == 2
+    assert f"the following arguments are required: {missing}" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------ finishing the scope
