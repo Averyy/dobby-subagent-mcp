@@ -514,6 +514,24 @@ async def test_a_denial_that_ends_a_follow_up_is_a_violation_not_the_continued_r
 
 
 @pytest.mark.asyncio
+async def test_a_finish_call_that_fails_in_a_follow_up_is_an_error_not_the_continued_runs_answer(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The finish step starts and then ends ERROR, and the result still carries the parent's structured_output."""
+    parent = await world.parent()
+    assert (await world.result(parent)).summary == "fake done, turn 1"
+
+    monkeypatch.setenv("FAKE_AGY_FINISH_ERROR", "1")
+    handle = await world.follow(parent)
+    result = (await world.finish(handle.task_id)).result
+
+    assert (result.status.value, result.stop_reason) == ("error", StopReason.ERROR)
+    assert result.summary == "agy returned no output matching the worker schema"
+    assert result.important_facts == [] and result.files_changed == []
+    assert result.sandbox_violations == []
+
+
+@pytest.mark.asyncio
 async def test_a_fresh_run_ended_by_a_denial_is_a_violation_and_is_not_kept(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

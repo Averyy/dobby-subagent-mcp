@@ -229,6 +229,66 @@ async def test_live_multi_lens_review_is_verified_from_child_transcripts(tmp_pat
     assert "eval" in " ".join(response.important_facts)
 
 
+def _resumed_stream_facts(repo: Path, task_id: str) -> dict:
+    """What a follow-up's raw stream shows of the guesses Dobby's follow-up checks make about agy.
+
+    Printed by the live follow-up test (run it with ``-s``), so the first
+    real stream pins them: the step index a resumed turn starts at, the
+    ``state`` values a step goes through, and the shape and state of the
+    ``finish`` step, which ``results._finish_step`` and ``_finish_completed``
+    guess at, as ``_resume_problem`` guesses that a resumed turn's first step
+    is not step 0.
+    """
+    log = repo / ".dobby" / "runs" / task_id / "stdout.log"
+    first_step_index = None
+    seen: set[tuple[str, str, str]] = set()
+    finish: list[dict] = []
+    result: dict = {}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        step = payload.get("step_update")
+        if isinstance(step, dict):
+            if first_step_index is None and isinstance(step.get("step_index"), int):
+                first_step_index = step["step_index"]
+            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+            name = info.get("name") or step.get("tool_name")
+            seen.add((str(step.get("step_type")), str(name), str(step.get("state"))))
+            if step.get("step_type") == "finish" or name == "finish":
+                finish.append(
+                    {key: step.get(key) for key in ("step_index", "step_type", "state", "tool_name")}
+                    | {"tool_info_name": info.get("name"), "tool_info_error": info.get("error")}
+                )
+        if payload.get("event") == "result" and isinstance(payload.get("result"), dict):
+            body = payload["result"]
+            result = {
+                "status": body.get("status"),
+                "conversation_id": body.get("conversation_id"),
+                "response_is_the_structured_output": (
+                    isinstance(body.get("response"), str)
+                    and body.get("structured_output") is not None
+                    and _json_or_none(body["response"]) == body["structured_output"]
+                ),
+            }
+    return {
+        "first_step_index": first_step_index,
+        "steps_seen_as_type_tool_state": sorted(seen),
+        "finish_reports": finish,
+        "result": result,
+    }
+
+
+def _json_or_none(text: str) -> object:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
 async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_other(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -279,6 +339,11 @@ async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_
         "one; if I gave you no second nonce, say `no second nonce`.",
     )
     second_result = (await finish(second.task_id)).result
+
+    for task_id in (parent_handle.task_id, first.task_id, second.task_id):
+        # The first real streams: pin what they show (the finish step's state, the first step index of a
+        # resumed turn) in tests/test_gemini_continue.py in place of the fake agy's guesses.
+        print("agy stream facts", task_id, json.dumps(_resumed_stream_facts(repo, task_id), default=str))
 
     for result in (first_result, second_result):
         assert result.status == RunStatus.SUCCESS, (result.summary, result.warnings)

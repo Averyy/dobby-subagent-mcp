@@ -105,24 +105,55 @@ def _first_step_index(payloads: list[dict]) -> int | None:
     return None
 
 
-def _is_finish_step(payload: dict) -> bool:
+# The ``state`` agy reports on a tool step that ended well. The same step is first reported ``ACTIVE``,
+# and a failed or denied one ends ``ERROR`` (events.py reads both).
+_COMPLETED_STATE = "DONE"
+
+
+def _finish_step(payload: dict) -> dict | None:
+    """The ``step_update`` of a payload that reports a ``finish`` call; None for any other payload."""
     step = payload.get("step_update")
     if payload.get("event") != "step_update" or not isinstance(step, dict):
-        return False
+        return None
     info = step.get("tool_info")
     name = (info.get("name") if isinstance(info, dict) else None) or step.get("tool_name")
-    return step.get("step_type") == "finish" or name == "finish"
+    return step if step.get("step_type") == "finish" or name == "finish" else None
+
+
+def _finish_completed(step: dict) -> bool:
+    """Whether a ``finish`` step's latest report says the call succeeded: ``DONE``, and no error on it."""
+    info = step.get("tool_info")
+    return step.get("state") == _COMPLETED_STATE and not (isinstance(info, dict) and info.get("error"))
+
+
+def _finished_this_turn(payloads: list[dict]) -> bool:
+    """Whether this stream shows a ``finish`` call that completed.
+
+    Each report of a step names its ``step_index``, and a later one replaces
+    an earlier, so a call first reported ``ACTIVE`` counts only once a later
+    report of the same step says ``DONE``: one that never ends, or that ends
+    ``ERROR`` (agy rejected its output, or a denial stopped it), did not
+    answer. A report with no step index stands alone.
+    """
+    latest: dict[object, dict] = {}
+    for position, payload in enumerate(payloads):
+        step = _finish_step(payload)
+        if step is not None:
+            index = step.get("step_index")
+            latest[index if type(index) is int else ("unindexed", position)] = step
+    return any(_finish_completed(step) for step in latest.values())
 
 
 def _answered_this_turn(payloads: list[dict], result: dict) -> bool:
     """Whether a resumed turn's ``structured_output`` came from this turn.
 
     A turn a permission denial ends reports an empty ``response`` but still
-    carries the conversation's previous ``structured_output``, so a follow-up
-    trusts it only when this stream finished a step, or when the final
-    response is that same JSON.
+    carries the conversation's previous ``structured_output``, and so does one
+    whose ``finish`` call failed. A follow-up therefore trusts it only when
+    this stream completed a ``finish`` call, or when the final response is
+    that same JSON.
     """
-    if any(_is_finish_step(payload) for payload in payloads):
+    if _finished_this_turn(payloads):
         return True
     response = result.get("response")
     if not isinstance(response, str) or not response.strip():

@@ -60,8 +60,20 @@ def _step(index: object, **fields: object) -> dict:
     return {"event": "step_update", "step_update": {"step_index": index, "step_type": "agent_response", **fields}}
 
 
-def _finish(index: int) -> dict:
-    return {"event": "step_update", "step_update": {"step_index": index, "step_type": "finish", "state": "DONE"}}
+def _finish(index: int, state: object = "DONE", **fields: object) -> dict:
+    """A ``finish`` step_update; agy reports each tool step ``ACTIVE``, then ``DONE`` or ``ERROR``."""
+    step = {"step_index": index, "step_type": "finish", "state": state, **fields}
+    return {"event": "step_update", "step_update": {key: value for key, value in step.items() if value is not None}}
+
+
+def _finish_tool(index: int, state: object = "DONE", *, at_step: bool = False, **info: object) -> dict:
+    """The same call as a tool step: its name is ``finish`` in ``tool_info``, or at the step itself."""
+    step: dict = {"step_index": index, "step_type": "tool", "state": state}
+    if at_step:
+        step["tool_name"] = "finish"
+    else:
+        step["tool_info"] = {"name": "finish", **info}
+    return {"event": "step_update", "step_update": step}
 
 
 def _result(status: str = "SUCCESS", **fields: object) -> dict:
@@ -142,15 +154,20 @@ def test_a_fresh_run_ignores_what_a_follow_up_would_check() -> None:
     "proof",
     [
         pytest.param({"events": [_finish(8)], "response": ""}, id="a finish step"),
+        pytest.param({"events": [_finish_tool(8)], "response": ""}, id="a finish tool"),
+        pytest.param({"events": [_finish_tool(8, at_step=True)], "response": ""}, id="a finish tool named at the step"),
+        pytest.param({"events": [_finish_tool(8, "ACTIVE"), _finish_tool(8)], "response": ""}, id="a finish tool that ended"),
         pytest.param(
-            {"events": [{"event": "step_update", "step_update": {
-                "step_index": 8, "step_type": "tool", "tool_info": {"name": "finish"}}}], "response": ""},
-            id="a finish tool",
+            {"events": [_finish(8, "ACTIVE"), _finish(8)], "response": ""}, id="a finish step that started and ended"
         ),
         pytest.param(
-            {"events": [{"event": "step_update", "step_update": {
-                "step_index": 8, "step_type": "tool", "tool_name": "finish"}}], "response": ""},
-            id="a finish tool named at the step",
+            {"events": [_finish(8, "ERROR"), _finish(9)], "response": ""}, id="a finish that failed and was retried"
+        ),
+        pytest.param(
+            {"events": [_finish(8, "ERROR"), _finish(8)], "response": ""}, id="a finish that failed and then ended"
+        ),
+        pytest.param(
+            {"events": [_finish(8), _finish(9, "ACTIVE")], "response": ""}, id="a finish that ended before one that did not"
         ),
         pytest.param({"events": [_finish(1), _step(9)], "response": ""}, id="a finish step before other steps"),
         pytest.param({"events": [], "response": json.dumps(ANSWER)}, id="a response that is the answer"),
@@ -159,6 +176,9 @@ def test_a_fresh_run_ignores_what_a_follow_up_would_check() -> None:
             id="a response that is the answer in another layout",
         ),
         pytest.param({"events": [_finish(8)], "response": "something else"}, id="a finish and another response"),
+        pytest.param(
+            {"events": [_finish(8, "ERROR")], "response": json.dumps(ANSWER)}, id="a failed finish and a response that is the answer"
+        ),
     ],
 )
 def test_a_follow_ups_structured_output_is_trusted_when_this_turn_produced_it(proof: dict) -> None:
@@ -238,6 +258,79 @@ def test_only_a_step_update_that_finishes_counts_as_a_finish(event: dict) -> Non
     stream = _resumed(event, _result(response="", structured_output=ANSWER, usage=TOTAL))
     outcome = read_outcome(stream, "", 0, interrupted=False, continued=CONTINUED)
     assert outcome.worker_result is None
+
+
+_FINISH_THAT_DID_NOT_COMPLETE = [
+    pytest.param([_finish(8, "ERROR")], id="a finish step that failed"),
+    pytest.param([_finish(8, "ACTIVE"), _finish(8, "ERROR")], id="a finish step that started and failed"),
+    pytest.param([_finish(8, "ACTIVE")], id="a finish step that never ended"),
+    pytest.param([_finish(8, None)], id="a finish step with no state"),
+    pytest.param([_finish(8, "CANCELED")], id="a finish step that was cancelled"),
+    pytest.param([_finish(8, "done")], id="a state in another case"),
+    pytest.param(
+        [_finish(8, "DONE", tool_info={"error": {"message": "output does not match the schema"}})],
+        id="a finish step that ended with an error",
+    ),
+    pytest.param([_finish(8), _finish(8, "ERROR")], id="a finish step whose last report is a failure"),
+    pytest.param([_finish(8, "ERROR"), _finish(9, "ACTIVE")], id="two finish steps, neither ended"),
+    pytest.param([_finish_tool(8, "ERROR")], id="a finish tool that failed"),
+    pytest.param([_finish_tool(8, "ACTIVE"), _finish_tool(8, "ERROR")], id="a finish tool that started and failed"),
+    pytest.param([_finish_tool(8, "ACTIVE")], id="a finish tool that never ended"),
+    pytest.param([_finish_tool(8, "DONE", error={"message": "denied"})], id="a finish tool that ended with an error"),
+    pytest.param([_finish_tool(8, None, at_step=True)], id="a finish tool named at the step, with no state"),
+    pytest.param([_finish_tool(8, "ERROR", at_step=True)], id="a finish tool named at the step that failed"),
+]
+
+
+@pytest.mark.parametrize("events", _FINISH_THAT_DID_NOT_COMPLETE)
+def test_a_finish_that_did_not_complete_is_no_proof_that_this_turn_answered(events: list) -> None:
+    """A failed ``finish`` call leaves the turn with an empty response and the previous turn's answer."""
+    stream = _resumed(*events, _result(response="", structured_output=ANSWER, usage=TOTAL))
+
+    outcome = read_outcome(stream, "", 0, interrupted=False, continued=CONTINUED)
+
+    assert outcome.worker_result is None
+    assert (outcome.error, outcome.stop_reason) == ("agy returned no output matching the worker schema", StopReason.ERROR)
+
+
+@pytest.mark.parametrize("events", _FINISH_THAT_DID_NOT_COMPLETE)
+def test_a_denied_finish_ends_a_follow_up_as_a_violation_not_the_continued_runs_answer(events: list) -> None:
+    stream = _resumed(
+        *events,
+        _result(response="", structured_output=ANSWER, usage=TOTAL, denied_actions=[{"action": "write_file"}]),
+    )
+
+    outcome = read_outcome(stream, "", 0, interrupted=False, continued=CONTINUED)
+
+    assert outcome.worker_result is None
+    assert outcome.stop_reason == StopReason.SANDBOX_VIOLATION
+    assert outcome.sandbox_violations == ("permission denied: write_file",)
+
+
+def test_a_finish_that_failed_in_a_fresh_run_is_judged_as_it_always_was() -> None:
+    """Only a follow-up can inherit an answer, so only a follow-up asks for proof of one."""
+    stream = _stream(_init(), _step(0), _finish(1, "ERROR"), _result(response="", structured_output=ANSWER, usage=TOTAL))
+
+    outcome = read_outcome(stream, "", 0, interrupted=False)
+
+    assert outcome.error is None and outcome.worker_result.summary == "answered"
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param([_finish(None, "ACTIVE"), _finish(None, "DONE")], id="reports with no index"),
+        pytest.param([_finish(None, "DONE"), _finish(None, "ERROR")], id="one that ended among reports with no index"),
+        pytest.param([_finish(True, "ERROR"), _finish(True, "DONE")], id="reports whose index is no integer"),
+    ],
+)
+def test_a_finish_report_with_no_step_index_stands_alone(events: list) -> None:
+    """Without an index it cannot be matched to a later report of the same call."""
+    stream = _resumed(*events, _result(response="", structured_output=ANSWER, usage=TOTAL))
+
+    outcome = read_outcome(stream, "", 0, interrupted=False, continued=CONTINUED)
+
+    assert outcome.error is None and outcome.worker_result.summary == "answered"
 
 
 # ------------------------------------------------------------------ hazard 2: a conversation's cumulative usage
@@ -750,3 +843,30 @@ def test_a_conversation_is_read_with_the_follow_ups_parent_usage_only_for_a_foll
         _stream(_init(), _step(7), _result(response="", structured_output=ANSWER, usage=TOTAL)), _exit(0), FOLLOW_UP,
     )
     assert outcome.worker_result is None
+
+
+def test_the_live_probe_reads_the_facts_a_real_stream_would_pin(tmp_path: Path) -> None:
+    """The live follow-up test prints these for the first real run; a bug in it would show only then."""
+    from test_live_gemini import _resumed_stream_facts
+
+    log = tmp_path / ".dobby" / "runs" / "t1" / "stdout.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        _stream(
+            _init(), _step(7), _finish(8, "ACTIVE"),
+            _finish(8, "ERROR", tool_info={"name": "x", "error": {"m": 1}}), _answered(),
+        ) + "not json\n[]\n",
+        encoding="utf-8",
+    )
+
+    facts = _resumed_stream_facts(tmp_path, "t1")
+
+    assert facts["first_step_index"] == 7
+    assert facts["steps_seen_as_type_tool_state"] == [
+        ("agent_response", "None", "None"), ("finish", "None", "ACTIVE"), ("finish", "x", "ERROR"),
+    ]
+    assert [report["state"] for report in facts["finish_reports"]] == ["ACTIVE", "ERROR"]
+    assert facts["finish_reports"][1]["tool_info_error"] == {"m": 1}
+    assert facts["result"] == {
+        "status": "SUCCESS", "conversation_id": CONVERSATION, "response_is_the_structured_output": True,
+    }

@@ -39,7 +39,8 @@ such file in the HOME it silently starts a new conversation instead, as does
 ``FAKE_AGY_COLD_START=1`` with one, and ``FAKE_AGY_STEP_RESET=1`` resumes it
 but numbers its steps from 0. ``FAKE_AGY_DENY=1`` ends the turn on a denied
 permission: the result then has an empty ``response`` and the conversation's
-previous ``structured_output``. ``FAKE_AGY_TURN_USAGE`` (JSON) is one turn's
+previous ``structured_output``, and so does ``FAKE_AGY_FINISH_ERROR=1``, whose
+``finish`` call starts and then fails, with no denial. ``FAKE_AGY_TURN_USAGE`` (JSON) is one turn's
 usage, ``FAKE_AGY_TURN_SECONDS`` its duration, ``FAKE_AGY_WAL=1`` leaves a
 journal file beside the database, ``FAKE_AGY_NO_DATABASE=1`` leaves none at all, and ``FAKE_AGY_VERSION`` replaces
 ``--version``'s answer (``1.5.25``).
@@ -413,6 +414,16 @@ if NAME == "agy" and CONVERSATION:
         }})
         CONVERSATION["steps"] += 1
         _answer = {"response": "", "structured_output": _previous, "denied_actions": [{"action": "write_file"}]}
+    elif os.environ.get("FAKE_AGY_FINISH_ERROR"):
+        # The model's finish call starts and then fails: the turn gives no answer, and the conversation still holds
+        # the last turn's.
+        for _state, _error in (("ACTIVE", None), ("ERROR", {"message": "output does not match the schema"})):
+            emit({"event": "step_update", "step_update": {
+                "step_index": CONVERSATION["steps"] + 1, "step_type": "tool", "state": _state,
+                "tool_info": {"name": "finish", **({"error": _error} if _error else {})},
+            }})
+        CONVERSATION["steps"] += 2
+        _answer = {"response": "", "structured_output": _previous}
     else:
         _answered = {**RESULT, "summary": f"fake done, turn {CONVERSATION['turns']}"}
         emit({"event": "step_update", "step_update": {
