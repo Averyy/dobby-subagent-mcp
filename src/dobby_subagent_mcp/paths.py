@@ -46,7 +46,11 @@ def resolve_repo_root(value: str) -> Path:
         raise PathResolutionError(f"Repo root is not a directory: {repo_root}")
     top_level = git_worktree_top_level(repo_root)
     if top_level is None:
-        raise PathResolutionError(f"Repo root is not inside a git worktree: {repo_root}")
+        raise PathResolutionError(
+            f"Repo root is not inside a git worktree: {repo_root}. "
+            "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
+            "repository and pass that."
+        )
     try:
         same = os.path.samefile(top_level, repo_root)
     except OSError:

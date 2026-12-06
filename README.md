@@ -29,7 +29,7 @@ A local stdio MCP server that lets Claude, or any MCP client, hand one scoped ta
 ## Requirements
 
 - Python 3.12+ and `uv`.
-- A git worktree for the target repository.
+- A git worktree for the target repository (a plain folder needs `git init`, or a scratch git copy).
 - The CLI of each provider you use; the other is not needed:
   - **Codex:** `codex-cli` 0.170.0 or newer (live-tested on 0.174.0), signed in with file-based credentials (`cli_auth_credentials_store = "file"`, the default) or `CODEX_API_KEY`. Codex keys keyring credentials by the `CODEX_HOME` path, which Dobby's private per-run home does not share, so credentials kept in the keyring or in memory (`"keyring"`, `"auto"` or `"ephemeral"`, set by your `config.toml`, `/etc/codex/config.toml`, `/etc/codex/requirements.toml` or a managed profile) fail before launch with that explanation.
   - **Gemini:** macOS and `agy` 1.5.24 or newer (live-tested on 1.5.24), signed in. 1.5.24 fixed `agy`'s `default` mode, which Dobby uses, skipping its built-in protection of paths such as `.git`.
@@ -106,7 +106,7 @@ Offload grunt work — build/test, code review, research, planning, implementati
 
 ## Calling the tools
 
-Every tool except `list_models` requires `repo_root`, the absolute path of the target git worktree's top level. A directory inside the worktree is rejected: git reports changes from the top level, so a subdirectory root would miss them. Dobby never infers it from MCP metadata or its own working directory, which is often Dobby's own checkout. `list_models` accepts `repo_root` and ignores it.
+Every tool except `list_models` requires `repo_root`, the absolute path of the target git worktree's top level. A directory inside the worktree is rejected: git reports changes from the top level, so a subdirectory root would miss them. A plain folder that is not a git repository is rejected too, with advice: run `git init` there, or copy the files into a scratch git repository and pass that. Dobby never infers it from MCP metadata or its own working directory, which is often Dobby's own checkout. `list_models` accepts `repo_root` and ignores it.
 
 Worker tools and `start_run` take:
 

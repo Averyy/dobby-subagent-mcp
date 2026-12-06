@@ -1152,3 +1152,15 @@ def test_llms_txt_names_the_released_version() -> None:
     llms = (Path(__file__).resolve().parents[1] / "llms.txt").read_text(encoding="utf-8")
 
     assert f"version {__version__}" in llms
+
+
+def test_a_folder_that_is_not_a_repository_is_explained_wherever_repo_root_is() -> None:
+    """A caller who passes a plain folder is told what to do before and after it fails."""
+    root = Path(__file__).resolve().parents[1]
+    server = create_server()
+    plan = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"]
+
+    assert "git init" in (root / "README.md").read_text(encoding="utf-8")
+    assert "git init" in (root / "llms.txt").read_text(encoding="utf-8")
+    assert "git init" in server.instructions
+    assert "git init" in plan.parameters["properties"]["repo_root"]["description"]

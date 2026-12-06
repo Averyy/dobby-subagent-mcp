@@ -355,6 +355,8 @@ RepoRootParam = Annotated[
     Field(
         description=(
             "Absolute path to the top level of the target git worktree, not a directory inside it. "
+            "It must be a git repository: for a plain folder, run `git init` there or copy the files into a "
+            "scratch git repository. "
             "Always pass the caller's active repository root; Dobby deliberately has no implicit repo fallback."
         )
     ),
@@ -651,7 +653,8 @@ def _build_server(
             "only), and get a structured result. Every worker call and start_run must name provider and model; "
             "neither has a default, and list_models shows the current options. Pass the absolute path of the "
             "top level of the caller's active git worktree as repo_root on every call except list_models; Dobby "
-            "never guesses it. "
+            "never guesses it, and a folder that is not a git repository is refused (git init it, or copy the "
+            "files into a scratch repository). "
             "Use each tool's default timeout_seconds or longer: a short timeout kills the run. Review is direct "
             "with zero or one lens; two or more canonical lenses fan out to one subagent each (Codex multi-agent "
             "v2 or Gemini agy subagents). Multi-agent start_run defaults to "

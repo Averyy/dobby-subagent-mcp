@@ -78,8 +78,14 @@ def test_resolve_repo_root_rejects_non_git_directory(tmp_path: Path, monkeypatch
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
 
-    with pytest.raises(PathResolutionError, match="^Repo root is not inside a git worktree: "):
+    with pytest.raises(PathResolutionError) as refused:
         resolve_repo_root(str(repo_root))
+
+    assert str(refused.value) == (
+        f"Repo root is not inside a git worktree: {repo_root.resolve()}. "
+        "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
+        "repository and pass that."
+    )
 
 
 def test_resolve_extra_roots_resolves_relative_paths_against_the_repo_root(tmp_path: Path) -> None:
