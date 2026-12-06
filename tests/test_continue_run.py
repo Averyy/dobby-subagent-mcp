@@ -541,6 +541,8 @@ async def test_a_store_gone_before_launch_fails_the_follow_up_without_starting_a
     assert (lookup.status.value, lookup.stop_reason) == ("error", StopReason.ERROR)
     assert lookup.summary.startswith(f"Dobby could not restore the session of run {parent} for this follow-up: ")
     assert lookup.result.raw_output_available is False and lookup.result.parent_task_id == parent
+    # A missing store is the caller's to fix, not a sandbox violation.
+    assert lookup.result.sandbox_violations == []
     assert worker_state(_run_dir(world, handle.task_id)) is None
 
 

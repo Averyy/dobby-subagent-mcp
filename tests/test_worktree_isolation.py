@@ -264,6 +264,32 @@ def test_isolation_needs_git_2_40(
     assert calls == [git_argv(tmp_path, "version")]
 
 
+def test_a_git_version_that_fails_is_refused_as_no_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing(argv, *args, check=False, **kwargs):  # type: ignore[no-untyped-def]
+        completed = subprocess.CompletedProcess(argv, 1, stdout="", stderr="git: command not usable")
+        if check:
+            completed.check_returncode()
+        return completed
+
+    monkeypatch.setattr(worktrees_module.subprocess, "run", failing)
+    # An input error saying what was found, never a CalledProcessError escaping the tool.
+    with pytest.raises(InvocationValidationError, match="Isolated builds need git 2.40 or newer") as raised:
+        require_isolation_git(tmp_path)
+    assert str(raised.value).endswith("found no version.")
+
+
+def test_looking_up_a_branch_prints_nothing(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    repo = _repo(tmp_path)
+    isolation = _isolation(repo)
+    _git(repo, "branch", isolation.branch)
+
+    # git prints the commit it found; the lookup keeps that to itself.
+    assert worktrees_module._branch_exists(isolation, 30) is True
+    assert tuple(capfd.readouterr()) == ("", "")
+    assert worktrees_module._branch_exists(_isolation(repo, "other"), 30) is False
+    assert tuple(capfd.readouterr()) == ("", "")
+
+
 def test_a_git_version_check_that_times_out_is_an_input_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def timing_out(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
         raise subprocess.TimeoutExpired(argv, 1)
@@ -948,6 +974,8 @@ async def test_a_root_overlapping_the_callers_checkout_refuses_the_run(
     assert result.summary.startswith(
         f"Isolation cannot keep the worker out of {repo}: its writable root {overlapping} overlaps it."
     )
+    # A configuration the caller can change, not a sandbox violation.
+    assert result.sandbox_violations == []
     assert result.isolation is not None and result.isolation.worktree_path is None
     _assert_removed(repo, result.task_id)
 
