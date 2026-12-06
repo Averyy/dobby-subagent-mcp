@@ -38,6 +38,33 @@ def add_tokens(parts: Iterable[TokenUsage]) -> TokenUsage | None:
     )
 
 
+def without_inherited(total: TokenUsage, inherited: TokenUsage) -> TokenUsage | None:
+    """``total`` less what a continued session had already used; None when ``total`` does not hold it.
+
+    A forked Codex thread's running totals and a resumed agy conversation's
+    usage both start from the continued session's. They only grow, so one
+    that started from ``inherited`` never reports less of any kind: one that
+    does was not continued from it.
+    """
+    input_tokens = total.input_tokens - inherited.input_tokens
+    cached_input_tokens = total.cached_input_tokens - inherited.cached_input_tokens
+    output_tokens = total.output_tokens - inherited.output_tokens
+    # Like add_tokens, reasoning is reported only when both totals report it.
+    reasoning_tokens = (
+        None
+        if total.reasoning_tokens is None or inherited.reasoning_tokens is None
+        else total.reasoning_tokens - inherited.reasoning_tokens
+    )
+    if min(input_tokens, cached_input_tokens, output_tokens, reasoning_tokens or 0) < 0:
+        return None
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_input_tokens=cached_input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+    )
+
+
 def _reset_by(resets_at: str | None, now: datetime) -> bool:
     """Whether a window that was to reset at ``resets_at`` has reset by ``now``.
 

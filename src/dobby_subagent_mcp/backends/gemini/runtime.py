@@ -15,8 +15,11 @@ caches.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 from dobby_subagent_mcp.binaries import ensure_minimum_version
@@ -29,6 +32,16 @@ from dobby_subagent_mcp.safeguards import looks_like_dobby_server
 
 
 MINIMUM_AGY_VERSION = (1, 5, 24)
+# A continue_run follow-up resumes a conversation with ``--conversation``, which
+# was probed on 1.5.25, the first version it was verified on.
+FOLLOW_UP_MINIMUM_AGY_VERSION = (1, 5, 25)
+# agy keeps a conversation in one SQLite file, ``<id>.db``, in the
+# ``conversations`` directory of its state directory in the private HOME.
+CONVERSATIONS_DIRNAME = "conversations"
+CONVERSATION_DATABASE_SUFFIX = ".db"
+# SQLite's journals, which a database left open by a crash would need; a clean exit leaves none.
+CONVERSATION_JOURNAL_SUFFIXES = ("-wal", "-journal")
+_SQLITE_HEADER = b"SQLite format 3\x00"
 # Per-run package caches inside the scratch directory, as (variable, name).
 # A worker may fill these freely: nothing it writes reaches a cache that is
 # used outside this run. They start empty and shell commands have no network,
@@ -55,6 +68,14 @@ class GeminiRuntime:
     user_home: Path
     # TMPDIR/TMP/TEMP and the per-run caches, every one inside scratch_root.
     scratch_env: dict[str, str]
+
+    @property
+    def state_root(self) -> Path:
+        """agy's state directory in the private HOME: its conversations, brain and caches."""
+        return self.home / ".gemini" / "antigravity-cli"
+
+    def conversation_database(self, conversation_id: str) -> Path:
+        return self.state_root / CONVERSATIONS_DIRNAME / f"{conversation_id}{CONVERSATION_DATABASE_SUFFIX}"
 
 
 def user_mcp_config_path(user_home: Path | None = None) -> Path:
@@ -173,10 +194,36 @@ def prepare_gemini_runtime(
     )
 
 
-async def ensure_agy_ready(binary: str, cwd: Path, env: dict[str, str], deadline: float) -> None:
+def check_conversation_database(path: Path) -> None:
+    """Raise a ``RunnerError`` unless ``path`` is a regular, non-empty SQLite file; reads only its header.
+
+    Opened without following a link or waiting on a FIFO. A restored
+    conversation that is missing or damaged would start a follow-up cold, so
+    it stops the run before launch instead.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        reason = "it is a symbolic link" if exc.errno == errno.ELOOP else (exc.strerror or str(exc))
+        raise RunnerError(f"The restored conversation {path.name} cannot be opened: {reason}.") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RunnerError(f"The restored conversation {path.name} is not a regular file.")
+        if os.read(fd, len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+            raise RunnerError(f"The restored conversation {path.name} is empty or not an SQLite database.")
+    except OSError as exc:
+        raise RunnerError(f"The restored conversation {path.name} cannot be read: {exc.strerror or exc}.") from None
+    finally:
+        os.close(fd)
+
+
+async def ensure_agy_ready(
+    binary: str, cwd: Path, env: dict[str, str], deadline: float, *, follow_up: bool = False
+) -> None:
     await ensure_minimum_version(
         binary,
-        minimum=MINIMUM_AGY_VERSION,
+        minimum=FOLLOW_UP_MINIMUM_AGY_VERSION if follow_up else MINIMUM_AGY_VERSION,
+        needed_for="a continue_run follow-up" if follow_up else None,
         product="agy",
         missing_message=f"Antigravity CLI not found: {binary}. Set AGY_BINARY or install `agy`.",
         cwd=cwd,

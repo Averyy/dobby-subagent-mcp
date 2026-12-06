@@ -377,6 +377,12 @@ def build_gemini_command(
         "--json-schema", str(runtime.output_schema_path),
         "--settings", str(runtime.settings_path),
     ]
+    if spec.follow_up is not None:
+        # A continue_run follow-up resumes the conversation the runner restored
+        # into this run's own private HOME; everything above is this run's,
+        # worked out again as for a new one. agy resumes in place, so only
+        # that private copy changes.
+        argv += ["--conversation", spec.follow_up.session_id]
     return GeminiCommand(argv=argv, env_overrides=env)
 
 

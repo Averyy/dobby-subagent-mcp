@@ -58,6 +58,7 @@ from dobby_subagent_mcp.models import (
     RunArtifacts,
     RunUsage,
     StopReason,
+    TokenUsage,
     ToolName,
     ToolResponse,
     WorktreeIsolation,
@@ -176,9 +177,11 @@ class ActiveRun:
     # ``(st_dev, st_ino)`` of an isolated build's worktree once Dobby created
     # it, so only that directory is ever handed to git for removal.
     worktree_identity: tuple[int, int] | None = None
-    # The worker's own Codex session, once its output named one: what
-    # continue_run can fork after the run.
+    # The worker's own session, once its output named one: what continue_run
+    # can continue after the run.
     session_id: str | None = None
+    # Gemini only: the conversation's token total when the run ended, kept with its session.
+    session_usage: TokenUsage | None = None
 
     @property
     def task_id(self) -> str:
@@ -322,8 +325,9 @@ class DobbyRunner:
         """Resolve a request; ``warnings``, found before the run, go into every response it persists.
 
         ``follow_up`` makes the run a continue_run follow-up of a finished
-        Codex run, forking that run's kept session. Everything else is
-        resolved exactly as for a new run. ``checked`` is the request's
+        run, continuing that run's kept session: a fork for Codex, a resumed
+        conversation for Gemini. Everything else is resolved exactly as for a
+        new run. ``checked`` is the request's
         ``check_request``, when the caller already ran it (off the event
         loop); it is run here otherwise.
         """
@@ -422,8 +426,8 @@ class DobbyRunner:
         cancelled = False
         try:
             response = _persist(spec, await self._check_cli_and_run(backend, spec, runtime, started, event_sink, run))
-            # Before the runtime goes: the session lives in its CODEX_HOME.
-            response = await self._keep_session(run, spec, runtime, response)
+            # Before the runtime goes: the session lives in it.
+            response = await self._keep_session(run, backend, spec, runtime, response)
         except asyncio.CancelledError:
             # The aborted stub describes cancellation accurately on its own,
             # but a cleanup failure during cancellation still has to surface.
@@ -440,22 +444,36 @@ class DobbyRunner:
         return response
 
     async def _keep_session(
-        self, run: ActiveRun, spec: ResolvedInvocation, runtime: PrivateRuntime, response: ToolResponse
+        self,
+        run: ActiveRun,
+        backend: WorkerBackend,
+        spec: ResolvedInvocation,
+        runtime: PrivateRuntime,
+        response: ToolResponse,
     ) -> ToolResponse:
-        """Keep a finished run's Codex session for continue_run; the response, with a warning if that failed.
+        """Keep a finished run's worker session for continue_run; the response, with a warning if that failed.
 
-        Only the session data moves, out of the private ``CODEX_HOME`` that
-        ``_release_runtime`` removes next. An ineligible run keeps nothing
-        and gets no warning. A cancel arriving meanwhile waits for the move,
-        then drops what it kept: a cancelled run is never continued.
+        Only the session data moves, out of the private runtime that
+        ``_release_runtime`` removes next: where it is and what it holds is
+        the backend's to say. An ineligible run keeps nothing and gets no
+        warning. A cancel arriving meanwhile waits for the move, then drops
+        what it kept: a cancelled run is never continued.
         """
-        if retained_sessions.retention_refusal(spec, response, run.session_id) is not None:
+        session_id = run.session_id
+        if session_id is None or retained_sessions.retention_refusal(spec, response, session_id) is not None:
             return response
-        codex_home = getattr(runtime, "codex_home", None)
-        if codex_home is None:
-            return response
+        data = backend.session_data(spec, runtime, session_id)
         issue = await _in_thread_to_completion(
-            lambda: retained_sessions.retain_and_sweep(spec, run.session_id, codex_home, logger=self.logger),
+            lambda: retained_sessions.retain_and_sweep(
+                spec,
+                session_id,
+                data.source,
+                entries=data.entries,
+                prefix=data.prefix,
+                required=data.required,
+                usage=run.session_usage,
+                logger=self.logger,
+            ),
             on_cancel=lambda: retained_sessions.discard(spec.artifacts.run_dir.name),
         )
         if issue is None:
@@ -624,17 +642,17 @@ class DobbyRunner:
             # The CLI is missing, too old, or lacks a feature: not a sandbox problem.
             return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
         if spec.follow_up is not None:
-            # The continued run's session goes into this run's own new
-            # CODEX_HOME, where `codex exec fork` finds it. A store that is
+            # The continued run's session goes into this run's own new private
+            # runtime, where the worker finds it: `codex exec fork` in its
+            # CODEX_HOME, `agy --conversation` in its HOME. A store that is
             # gone, expired or unusable stops the run: never a cold start.
-            codex_home = getattr(runtime, "codex_home", None)
-            parent_task_id = spec.follow_up.parent_task_id
+            follow_up = spec.follow_up
+            data = backend.session_data(spec, runtime, follow_up.session_id)
             try:
-                if codex_home is None:
-                    raise RunnerError(f"A {spec.provider.value} run cannot continue run {parent_task_id}.")
                 await _in_thread_to_completion(
-                    lambda: retained_sessions.restore(parent_task_id, spec.repo_root, codex_home)
+                    lambda: retained_sessions.restore(follow_up.parent_task_id, spec.repo_root, data.root)
                 )
+                backend.check_restored_session(spec, runtime, follow_up.session_id)
             except RunnerError as exc:
                 return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
         return await self._run_worker(
@@ -748,8 +766,9 @@ class DobbyRunner:
         if read_issues:
             run_exit = dataclasses.replace(run_exit, io_warnings=(*run_exit.io_warnings, *read_issues))
         outcome = await backend.read_outcome(spec, runtime, rendered, run_exit, stdout, stderr)
-        # What continue_run will fork, if the run is kept.
+        # What continue_run will continue, if the run is kept.
         active_run.session_id = outcome.session_id
+        active_run.session_usage = outcome.session_usage
         after = await _post_run_snapshot(
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
@@ -1022,8 +1041,6 @@ class DobbyRunner:
                 raise InvocationValidationError("A multi-agent review cannot be a follow-up")
             if request.danger:
                 raise InvocationValidationError("A follow-up never runs with danger=true")
-            if request.provider != Provider.CODEX:
-                raise InvocationValidationError("Only a Codex run can be a follow-up")
             if request.isolation != Isolation.NONE:
                 raise InvocationValidationError("A follow-up never runs in an isolated worktree")
         repo_root = resolve_repo_root(request.repo_root)

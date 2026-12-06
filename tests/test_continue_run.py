@@ -385,9 +385,19 @@ def _cannot(task_id: str, reason: str) -> str:
         ({"stop_reason": StopReason.SANDBOX_VIOLATION},
          "it ended in sandbox_violation. Inspect the files it names before running a worker in this repository "
          "again."),
-        ({"provider": "gemini"}, "Gemini runs cannot be continued yet. Start a new run."),
+        ({"provider": "gemini"}, "agy never reported a conversation, or exited without finishing its turn."),
+        ({"provider": "gemini", "stop_reason": StopReason.TIMEOUT},
+         "it ended on a timeout, and Dobby cannot tell that agy left its conversation whole. Start a new run."),
+        ({"provider": "gemini", "stop_reason": StopReason.CANCELLED}, "it was cancelled. Start a new run."),
+        ({"provider": "gemini", "orchestrated": True},
+         "it was a multi-agent review, whose findings come from reviewers that cannot be continued. "
+         "Start a new review."),
+        ({"provider": "gemini", "isolated": True}, "it ran in an isolated worktree. Start a new isolated build."),
+        ({"provider": "gemini", "warnings": (f"{retained_sessions.RETENTION_ISSUE_PREFIX}: disk full.",)},
+         "Dobby could not keep its session (see that run's warnings)."),
         ({"isolated": True}, "it ran in an isolated worktree. Start a new isolated build."),
         ({}, "its worker never started a session."),
+        # Codex keeps what a timed-out run wrote; only a Gemini run Dobby stopped is refused for it.
         ({"stop_reason": StopReason.TIMEOUT}, "its worker never started a session."),
         ({"warnings": (f"{retained_sessions.RETENTION_ISSUE_PREFIX}: disk full.",)},
          "Dobby could not keep its session (see that run's warnings)."),
@@ -638,7 +648,9 @@ async def test_a_session_that_could_not_be_kept_warns_and_explains_itself_later(
         (ToolName.BUILD, {"isolation": "worktree"}, "A follow-up never runs in an isolated worktree"),
         (ToolName.BUILD, {"isolation": "none"}, None),
         (ToolName.BUILD, {}, None),
-        (ToolName.PLAN, {"provider": "gemini", "model": "gemini-test"}, "Only a Codex run can be a follow-up"),
+        (ToolName.PLAN, {"provider": "gemini", "model": "gemini-test"}, None),
+        (ToolName.REVIEW, {"provider": "gemini", "model": "gemini-test", "agents": ["security", "correctness"]},
+         "A multi-agent review cannot be a follow-up"),
     ],
 )
 def test_the_runner_refuses_follow_ups_a_kept_session_never_allows(

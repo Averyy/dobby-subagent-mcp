@@ -41,6 +41,27 @@ class WriteRoots(NamedTuple):
     temp_roots: tuple[Path, ...] = ()
 
 
+class SessionData(NamedTuple):
+    """Where a finished run's worker session sits in its private runtime, for continue_run to keep.
+
+    A kept store's ``data/`` mirrors ``root``: a follow-up restores it into a
+    new runtime's ``root``. ``entries`` are the names kept, each inside
+    ``root`` joined with ``prefix``, the directories between the two (an agy
+    conversation lives in ``conversations/``). ``required`` are entries whose
+    absence is a failure to keep the session, not a run with nothing to keep.
+    """
+
+    root: Path
+    entries: tuple[str, ...]
+    prefix: tuple[str, ...] = ()
+    required: tuple[str, ...] = ()
+
+    @property
+    def source(self) -> Path:
+        """The directory that holds ``entries`` when the run ends."""
+        return self.root.joinpath(*self.prefix)
+
+
 @dataclass(frozen=True)
 class LaunchPlan:
     """How to start the worker process for one run."""
@@ -118,9 +139,13 @@ class WorkerOutcome:
     tokens: TokenUsage | None = None
     # Every session the run started was counted, so ``tokens`` is not a lower bound.
     tokens_complete: bool = False
-    # The worker's own session, a validated Codex thread id, that continue_run
-    # can fork; None when the worker never reported one (and for Gemini).
+    # The worker's own session that continue_run can continue: a validated
+    # Codex thread id, or an agy conversation id of a run that exited cleanly
+    # with a result. None when the worker never reported one.
     session_id: str | None = None
+    # Gemini only: the conversation's token total when this run ended, which a
+    # follow-up takes off its own, since agy reports the whole conversation's.
+    session_usage: TokenUsage | None = None
 
 
 class WorkerBackend(Protocol):
@@ -157,3 +182,11 @@ class WorkerBackend(Protocol):
         stdout: str,
         stderr: str,
     ) -> WorkerOutcome: ...
+
+    def session_data(self, spec: ResolvedInvocation, runtime: Any, session_id: str) -> SessionData:
+        """Where the session ``session_id`` is in the runtime, to keep it and to restore it."""
+        ...
+
+    def check_restored_session(self, spec: ResolvedInvocation, runtime: Any, session_id: str) -> None:
+        """Raise a ``RunnerError`` unless the restored session is usable, before the worker launches."""
+        ...

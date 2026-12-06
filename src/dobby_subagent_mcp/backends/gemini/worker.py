@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
-from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, WorkerOutcome, WriteRoots
+from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, SessionData, WorkerOutcome, WriteRoots
 from dobby_subagent_mcp.backends.gemini.command import (
     build_gemini_command,
     gemini_prompt,
@@ -15,7 +15,7 @@ from dobby_subagent_mcp.backends.gemini.command import (
     stdin_payload,
 )
 from dobby_subagent_mcp.backends.gemini.events import map_gemini_chunk
-from dobby_subagent_mcp.backends.gemini.results import read_outcome
+from dobby_subagent_mcp.backends.gemini.results import ContinuedConversation, read_outcome
 from dobby_subagent_mcp.backends.gemini.review import (
     ReviewEvidence,
     collect_review_evidence,
@@ -25,8 +25,11 @@ from dobby_subagent_mcp.backends.gemini.review import (
     write_lens_agents,
 )
 from dobby_subagent_mcp.backends.gemini.runtime import (
+    CONVERSATION_JOURNAL_SUFFIXES,
+    CONVERSATIONS_DIRNAME,
     GeminiRuntime,
     agy_environment,
+    check_conversation_database,
     ensure_agy_ready,
     ensure_gemini_platform,
     prepare_gemini_runtime,
@@ -76,7 +79,23 @@ class GeminiWorker:
             runtime.workspace,
             child_environment(without_secret_variables(os.environ)),
             deadline,
+            # Resuming a conversation needs a newer agy than every other run does.
+            **({"follow_up": True} if spec.follow_up is not None else {}),
         )
+
+    def session_data(self, spec: ResolvedInvocation, runtime: GeminiRuntime, session_id: str) -> SessionData:
+        # The one file the conversation is in, and the journals a run that left them would need.
+        database = runtime.conversation_database(session_id).name
+        return SessionData(
+            root=runtime.state_root,
+            entries=(database, *(database + suffix for suffix in CONVERSATION_JOURNAL_SUFFIXES)),
+            prefix=(CONVERSATIONS_DIRNAME,),
+            required=(database,),
+        )
+
+    def check_restored_session(self, spec: ResolvedInvocation, runtime: GeminiRuntime, session_id: str) -> None:
+        # agy resumes a conversation it cannot find as a new one, without a word.
+        check_conversation_database(runtime.conversation_database(session_id))
 
     def write_roots(self, spec: ResolvedInvocation, runtime: GeminiRuntime) -> WriteRoots:
         # The scratch root aside, which holds no repository; the system temp
@@ -139,7 +158,16 @@ class GeminiWorker:
         stdout: str,
         stderr: str,
     ) -> WorkerOutcome:
-        outcome = read_outcome(stdout, stderr, run.exit_code, interrupted=run.interrupted)
+        follow_up = spec.follow_up
+        outcome = read_outcome(
+            stdout,
+            stderr,
+            run.exit_code,
+            interrupted=run.interrupted,
+            continued=(
+                ContinuedConversation(follow_up.session_id, follow_up.parent_usage) if follow_up is not None else None
+            ),
+        )
         events = map_stream(map_gemini_chunk, stdout)
         worker = outcome.worker_result
         review = None
@@ -179,4 +207,11 @@ class GeminiWorker:
             events=tuple(events),
             tokens=tokens,
             tokens_complete=tokens_complete,
+            # Only a conversation agy finished a turn of and exited cleanly from is whole on disk.
+            session_id=(
+                outcome.conversation_id
+                if outcome.result_seen and run.exit_code == 0 and not run.interrupted
+                else None
+            ),
+            session_usage=outcome.conversation_tokens,
         )

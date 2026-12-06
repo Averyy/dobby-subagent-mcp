@@ -1,24 +1,31 @@
-"""What Dobby keeps of a finished Codex run, so that continue_run can fork its session.
+"""What Dobby keeps of a finished run's worker session, so that continue_run can continue it.
 
-A Codex run's private runtime is removed when the run ends, credentials and
-all. Just before that, an eligible run's session data, ``sessions/`` and
-``session_index.jsonl`` from its private ``CODEX_HOME`` and nothing else, is
-moved into a store of its own for ``RETAINED_SESSION_TTL_SECONDS``::
+A run's private runtime is removed when the run ends, credentials and all.
+Just before that, an eligible run's session data, and nothing else, is moved
+into a store of its own for ``RETAINED_SESSION_TTL_SECONDS``. A Codex run
+keeps ``sessions/`` and ``session_index.jsonl`` from its private
+``CODEX_HOME``; a Gemini run keeps ``conversations/<id>.db`` from agy's
+private ``HOME`` (``.gemini/antigravity-cli``), the one file its conversation
+is in::
 
     <private runtime base>/.sessions/<task id>/
       .lock          created with O_EXCL: held exclusively while the store is
                      written or removed, shared while a follow-up copies it
       session.json   written last: the run, its session id, and what a
                      follow-up inherits (tool, provider, model, effort, extra
-                     roots, review lens)
-      data/          the moved ``sessions/`` and ``session_index.jsonl``
+                     roots, review lens, and for Gemini the conversation's
+                     token total when the run ended)
+      data/          the moved session data, in the layout it has in a
+                     private runtime
 
-The store never holds credentials, config or Codex's state databases, which
-name the dead runtime's directories. Every directory is opened without
+The store never holds credentials, config or either CLI's other state, which
+names the dead runtime's directories. Every directory is opened without
 following a link and must belong to the user; a store is created fresh and
 never adopted, and is removed without following anything. A follow-up copies
-``data/`` into its own new ``CODEX_HOME`` under a shared lock, so any number of
-follow-ups, from any server, start from the same untouched session.
+``data/`` into its own new runtime under a shared lock, so any number of
+follow-ups, from any server, start from the same untouched session: agy
+resumes a conversation in place, so the copy, never the store, is what it
+mutates.
 
 The startup sweep, and every retention and continue_run, remove expired
 stores, never one whose lock is held.
@@ -63,6 +70,7 @@ from dobby_subagent_mcp.models import (
     ResultArtifactState,
     ReviewAgent,
     StopReason,
+    TokenUsage,
     ToolName,
     ToolResponse,
 )
@@ -102,9 +110,12 @@ DANGER_REASON = "it ran with danger=true. Start a new run."
 SANDBOX_VIOLATION_REASON = (
     "it ended in sandbox_violation. Inspect the files it names before running a worker in this repository again."
 )
-GEMINI_REASON = "Gemini runs cannot be continued yet. Start a new run."
+INTERRUPTED_REASON = (
+    "it ended on a timeout, and Dobby cannot tell that agy left its conversation whole. Start a new run."
+)
 ISOLATED_REASON = "it ran in an isolated worktree. Start a new isolated build."
 NO_SESSION_REASON = "its worker never started a session."
+NO_CONVERSATION_REASON = "agy never reported a conversation, or exited without finishing its turn."
 NOT_KEPT_REASON = "Dobby could not keep its session (see that run's warnings)."
 
 
@@ -176,6 +187,9 @@ class RetainedSessionRecord(BaseModel):
     repo_root: str = Field(..., min_length=1)
     extra_roots: list[str]
     agents: list[ReviewAgent]
+    # Gemini only: what agy reported for the whole conversation when the run
+    # ended. Absent from a Codex record, which keeps its format as it was.
+    usage: TokenUsage | None = None
     created_at: float
     expires_at: float
 
@@ -183,34 +197,45 @@ class RetainedSessionRecord(BaseModel):
     @classmethod
     def require_session_id(cls, value: str) -> str:
         if not is_session_id(value):
-            raise ValueError("session_id must be a lowercase Codex thread id")
+            raise ValueError("session_id must be a lowercase Codex thread id or agy conversation id")
         return value
 
 
 def is_session_id(value: object) -> bool:
-    """Whether ``value`` is a Codex thread id: a lowercase UUID, nothing around it."""
+    """Whether ``value`` is a worker session id: a lowercase UUID, nothing around it."""
     return isinstance(value, str) and SESSION_ID_PATTERN.fullmatch(value) is not None
+
+
+# Stop reasons of a run Dobby ended itself, which can leave agy's conversation half written.
+_INTERRUPTED = (StopReason.TIMEOUT, StopReason.STALL)
+
+
+def no_session_reason(provider: Provider) -> str:
+    return NO_CONVERSATION_REASON if provider == Provider.GEMINI else NO_SESSION_REASON
 
 
 def retention_refusal(spec: ResolvedInvocation, response: ToolResponse, session_id: str | None) -> str | None:
     """Why this finished run's session is not kept; None when it is.
 
-    Gemini sessions are not continuable yet. A danger run's worker could
-    write its own private home, an isolated build's session names a worktree
-    Dobby may already have removed, a multi-agent review's findings come from
-    reviewers a follow-up cannot reach, a cancelled run was stopped on
-    purpose, and a sandbox violation is a hazard to inspect, not to build on.
+    A danger run's worker could write its own private home, an isolated
+    build's session names a worktree Dobby may already have removed, a
+    multi-agent review's findings come from reviewers a follow-up cannot
+    reach, a cancelled run was stopped on purpose, and a sandbox violation is
+    a hazard to inspect, not to build on. Codex writes its session as it goes
+    and can fork what a stopped run left; agy's whole conversation is one
+    SQLite file a killed agy may not have closed, so a Gemini run that Dobby
+    stopped is never kept.
     """
-    if spec.provider != Provider.CODEX:
-        return GEMINI_REASON
     if spec.request.danger:
         return DANGER_REASON
     if spec.isolation is not None:
         return ISOLATED_REASON
     if is_orchestrated_review(spec):
         return MULTI_AGENT_REASON
+    if spec.provider == Provider.GEMINI and response.stop_reason in _INTERRUPTED:
+        return INTERRUPTED_REASON
     if not is_session_id(session_id):
-        return NO_SESSION_REASON
+        return no_session_reason(spec.provider)
     if response.stop_reason == StopReason.CANCELLED:
         return CANCELLED_REASON
     if response.stop_reason == StopReason.SANDBOX_VIOLATION:
@@ -250,7 +275,10 @@ def _exists(dir_fd: int, name: str) -> bool:
 
 def _write_record(store_fd: int, record: RetainedSessionRecord) -> None:
     """Write ``session.json`` through the store's descriptor, atomically, mode 0600."""
-    data = (json.dumps(record.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    # Without what is unset, so a Codex record is as it always was.
+    data = (json.dumps(record.model_dump(mode="json", exclude_none=True), indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
     temporary = f".{RECORD_FILENAME}.{uuid.uuid4().hex}.tmp"
     fd = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=store_fd
@@ -272,15 +300,23 @@ def retain(
     session_id: str,
     source_root: Path,
     *,
+    entries: tuple[str, ...] = CODEX_SESSION_ENTRIES,
+    prefix: tuple[str, ...] = (),
+    required: tuple[str, ...] = (),
+    usage: TokenUsage | None = None,
     clock: Callable[[], float] = time.time,
 ) -> str | None:
-    """Move the run's session out of its private ``CODEX_HOME`` (``source_root``) into a new store.
+    """Move the run's session out of its private runtime into a new store.
 
-    Returns the warning the run should carry when the session could not be
-    kept, None when it was kept or there was nothing to keep. Nothing is
-    kept unless every entry is a directory or regular file, looked at with
-    ``lstat`` alone, and all of it fits ``RETAINED_SESSION_MAX_BYTES``. Any
-    failure removes what was created, so a store is either whole or absent.
+    ``source_root`` is the directory holding ``entries`` (Codex's
+    ``CODEX_HOME``, agy's ``conversations/``); the store keeps them under
+    ``data/`` and ``prefix``. Returns the warning the run should carry when
+    the session could not be kept, None when it was kept or there was
+    nothing to keep. A ``required`` entry that is missing is a warning, not
+    nothing to keep. Nothing is kept unless every entry is a directory or
+    regular file, looked at with ``lstat`` alone, and all of it fits
+    ``RETAINED_SESSION_MAX_BYTES``. Any failure removes what was created, so a
+    store is either whole or absent.
     """
     task_id = spec.artifacts.run_dir.name
     try:
@@ -289,10 +325,13 @@ def retain(
         return f"{RETENTION_ISSUE_PREFIX}: {_describe(exc)}."
     try:
         try:
-            entries = [name for name in CODEX_SESSION_ENTRIES if _exists(source_fd, name)]
+            present = [name for name in entries if _exists(source_fd, name)]
+            missing = [name for name in required if name not in present]
+            if missing:
+                return f"{RETENTION_ISSUE_PREFIX}: {', '.join(missing)} is missing from {source_root}."
             files = 0
             size = 0
-            for name in entries:
+            for name in present:
                 found, measured = private_tree_size(source_fd, name, max_bytes=RETAINED_SESSION_MAX_BYTES - size)
                 files += found
                 size += measured
@@ -313,17 +352,20 @@ def retain(
                 repo_root=str(spec.repo_root),
                 extra_roots=list(spec.request.extra_roots),
                 agents=list(spec.request.agents),
+                usage=usage,
                 created_at=created_at,
                 expires_at=created_at + RETAINED_SESSION_TTL_SECONDS,
             )
         except ValidationError as exc:
             return f"{RETENTION_ISSUE_PREFIX}: {exc.errors()[0]['msg']}."
-        return _store(task_id, record, source_fd, entries)
+        return _store(task_id, record, source_fd, present, prefix)
     finally:
         os.close(source_fd)
 
 
-def _store(task_id: str, record: RetainedSessionRecord, source_fd: int, entries: list[str]) -> str | None:
+def _store(
+    task_id: str, record: RetainedSessionRecord, source_fd: int, entries: list[str], prefix: tuple[str, ...]
+) -> str | None:
     base = paths.private_runtime_base()
     store = base / RETAINED_SESSIONS_DIRNAME / task_id
     if paths.is_inside_temp(base):
@@ -356,6 +398,11 @@ def _store(task_id: str, record: RetainedSessionRecord, source_fd: int, entries:
         os.mkdir(DATA_DIRNAME, 0o700, dir_fd=store_fd)
         data_fd = open_tree_directory(DATA_DIRNAME, dir_fd=store_fd)
         opened.append(data_fd)
+        for name in prefix:
+            # The directories the entries sit in, below the store's data/.
+            os.mkdir(name, 0o700, dir_fd=data_fd)
+            data_fd = open_tree_directory(name, dir_fd=data_fd)
+            opened.append(data_fd)
         # The runtime is on the same file system, so each is a rename, not a
         # copy. The worker has exited, and a sandboxed one cannot write its
         # private home; a danger run's session is never kept.
@@ -401,12 +448,18 @@ def retain_and_sweep(
     session_id: str,
     source_root: Path,
     *,
+    entries: tuple[str, ...] = CODEX_SESSION_ENTRIES,
+    prefix: tuple[str, ...] = (),
+    required: tuple[str, ...] = (),
+    usage: TokenUsage | None = None,
     clock: Callable[[], float] = time.time,
     logger: logging.Logger | None = None,
 ) -> str | None:
     """``retain``, then sweep expired stores; the warning the run should carry, if any."""
     log = logger or _LOGGER
-    issue = retain(spec, session_id, source_root, clock=clock)
+    issue = retain(
+        spec, session_id, source_root, entries=entries, prefix=prefix, required=required, usage=usage, clock=clock
+    )
     if issue is not None:
         log.warning("%s", issue)
     sweep_quietly(clock=clock, logger=log)
@@ -462,7 +515,7 @@ def _read_record(store_fd: int, task_id: str) -> RetainedSessionRecord:
 def _check_record(
     record: RetainedSessionRecord, task_id: str, repo_root: Path, clock: Callable[[], float]
 ) -> None:
-    if record.task_id != task_id or record.provider != Provider.CODEX or len(record.agents) > 1:
+    if record.task_id != task_id or len(record.agents) > 1:
         raise NotContinuable(cannot_continue(task_id, NOT_KEPT_REASON), kind=UNUSABLE)
     if record.repo_root != str(repo_root):
         raise NotContinuable(not_found_message(task_id))
@@ -546,14 +599,12 @@ def _explain(
         if store_unusable or any(warning.startswith(RETENTION_ISSUE_PREFIX) for warning in result.warnings):
             reason = NOT_KEPT_REASON
         else:
-            reason = _expired_or_never_started(artifacts.result_json, clock)
+            reason = _expired_or_never_started(artifacts.result_json, result.provider, clock)
     return cannot_continue(task_id, reason)
 
 
 def _ineligible_reason(result: ToolResponse, request: dict) -> str | None:
     """Why a finished run was never kept, as ``retention_refusal`` decided it, read back from its records."""
-    if result.provider != Provider.CODEX:
-        return GEMINI_REASON
     raw_request = request.get("request")
     if isinstance(raw_request, dict) and raw_request.get("danger") is True:
         return DANGER_REASON
@@ -562,6 +613,8 @@ def _ineligible_reason(result: ToolResponse, request: dict) -> str | None:
         return ISOLATED_REASON
     if result.review_details is not None and result.review_details.orchestration_protocol is not None:
         return MULTI_AGENT_REASON
+    if result.provider == Provider.GEMINI and result.stop_reason in _INTERRUPTED:
+        return INTERRUPTED_REASON
     if result.stop_reason == StopReason.CANCELLED:
         return CANCELLED_REASON
     if result.stop_reason == StopReason.SANDBOX_VIOLATION:
@@ -569,7 +622,7 @@ def _ineligible_reason(result: ToolResponse, request: dict) -> str | None:
     return None
 
 
-def _expired_or_never_started(result_json: Path, clock: Callable[[], float]) -> str:
+def _expired_or_never_started(result_json: Path, provider: Provider, clock: Callable[[], float]) -> str:
     """An eligible run with no store: kept and since swept, when it ended longer ago than sessions are kept.
 
     The store is written as the run's final result is, so that result's age
@@ -578,10 +631,10 @@ def _expired_or_never_started(result_json: Path, clock: Callable[[], float]) -> 
     try:
         ended = os.lstat(result_json).st_mtime
     except OSError:
-        return NO_SESSION_REASON
+        return no_session_reason(provider)
     if clock() >= ended + RETAINED_SESSION_TTL_SECONDS:
         return expired_reason(ended + RETAINED_SESSION_TTL_SECONDS)
-    return NO_SESSION_REASON
+    return no_session_reason(provider)
 
 
 # ------------------------------------------------------------------ restoring
@@ -613,11 +666,14 @@ def _lock_shared(lock_fd: int, task_id: str) -> None:
 def restore(
     task_id: str,
     repo_root: Path,
-    codex_home: Path,
+    destination: Path,
     *,
     clock: Callable[[], float] = time.time,
 ) -> RetainedSessionRecord:
-    """Copy run ``task_id``'s kept session into a follow-up's new ``codex_home``.
+    """Copy run ``task_id``'s kept session into a follow-up's new private runtime.
+
+    ``destination`` is the runtime directory the store's ``data/`` mirrors:
+    Codex's ``CODEX_HOME``, agy's ``.gemini/antigravity-cli``.
 
     Under a shared lock, so no sweep removes the store meanwhile and any
     number of follow-ups copy it at once. ``session.json`` is checked again,
@@ -636,11 +692,11 @@ def restore(
                 _check_record(record, task_id, repo_root, clock)
                 data_fd = open_tree_directory(DATA_DIRNAME, dir_fd=store_fd)
                 try:
-                    home_fd = open_tree_directory(codex_home)
+                    destination_fd = open_tree_directory(destination)
                     try:
-                        copy_private_tree(data_fd, home_fd, max_bytes=RETAINED_SESSION_MAX_BYTES)
+                        copy_private_tree(data_fd, destination_fd, max_bytes=RETAINED_SESSION_MAX_BYTES)
                     finally:
-                        os.close(home_fd)
+                        os.close(destination_fd)
                 finally:
                     os.close(data_fd)
             finally:

@@ -208,7 +208,7 @@ MAX_WAIT_RUN_TIMEOUT_SECONDS = 100_000
 # The longest `base` a review accepts: git's own ref names are far shorter,
 # and a revision expression longer than this is no ref a caller types.
 REVIEW_BASE_MAX_LENGTH = 255
-# How long a finished Codex run's session is kept for continue_run, from the
+# How long a finished run's session is kept for continue_run, from the
 # moment the run ended. The continue_run description, the server instructions
 # and the README interpolate it rather than restate it.
 RETAINED_SESSION_TTL_SECONDS = 86_400
@@ -218,7 +218,8 @@ RETAINED_SESSION_TTL_SECONDS = 86_400
 RETAINED_SESSIONS_DIRNAME = ".sessions"
 # A store larger than this is not kept: real rollouts are a few MB.
 RETAINED_SESSION_MAX_BYTES = 512 * 1024 * 1024
-# A Codex thread id as `thread.started` reports it: a lowercase UUID.
+# A worker's session id: a Codex thread id as `thread.started` reports it, or an
+# agy conversation id as its `init` event does, both lowercase UUIDs.
 # `codex exec fork` also takes a thread name, so only this shape is ever passed.
 SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 PARENT_TASK_ID_DESCRIPTION = "For a continue_run follow-up, the task_id of the run it continued; null otherwise."
@@ -759,12 +760,17 @@ class WorktreeIsolation(BaseModel):
 
 
 class FollowUp(BaseModel):
-    """What a continue_run follow-up continues: the finished run and its Codex session."""
+    """What a continue_run follow-up continues: the finished run and its worker session."""
 
     model_config = ConfigDict(extra="forbid")
 
     parent_task_id: str = Field(..., min_length=1)
+    # A Codex thread id or an agy conversation id.
     session_id: str
+    # Gemini only: the conversation's token total when the continued run ended.
+    # agy reports a resumed conversation's usage for the whole conversation, so
+    # the follow-up's own use is what is left after taking this off.
+    parent_usage: TokenUsage | None = None
 
     @field_validator("session_id")
     @classmethod
@@ -772,7 +778,7 @@ class FollowUp(BaseModel):
         # `codex exec fork` also resolves a thread name, so anything but a
         # Codex thread id could pick another session.
         if not SESSION_ID_PATTERN.fullmatch(value):
-            raise ValueError("session_id must be a lowercase Codex thread id")
+            raise ValueError("session_id must be a lowercase Codex thread id or agy conversation id")
         return value
 
 

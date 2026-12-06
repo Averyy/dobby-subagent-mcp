@@ -267,16 +267,17 @@ FollowUpReasoningEffortParam = Annotated[
 ]
 
 CONTINUE_RUN_DESCRIPTION = (
-    "Continue a finished Codex run with a follow-up prompt. The worker picks up its own earlier session with the "
-    "context it already has, instead of starting cold. Starts a new background run and returns its AsyncRunHandle "
+    "Continue a finished Codex or Gemini run with a follow-up prompt. The worker picks up its own earlier session "
+    "with the context it already has, instead of starting cold. Starts a new background run and returns its AsyncRunHandle "
     "at once; block with wait_run(task_id=...), peek with get_run, stop with cancel_run. The follow-up keeps the "
     "continued run's tool, provider, model, extra roots, review lens and MCP servers. It gets the same sandbox and "
     "protections, recomputed for the repository as it is now, and its parent_task_id names the continued run. A "
     f"run's session is kept for {RETAINED_SESSION_TTL_SECONDS // 3600} hours after the run ends (get_run and "
     "list_runs show continuable_until). Any Dobby server can continue it, any number of times. Each follow-up "
     "starts from that run's own session, so follow-ups of the same run never see each other. These runs cannot be "
-    "continued: a Gemini run, one still running (or left unfinished by a server that died), one that was cancelled, a multi-agent review, a danger=true run, "
-    "a run that ended in sandbox_violation, and an isolated build (isolation='worktree'). A follow-up to build, validate or reverse_engineer sees the "
+    "continued: one still running (or left unfinished by a server that died), one that was cancelled, a multi-agent review, a danger=true run, "
+    "a run that ended in sandbox_violation, an isolated build (isolation='worktree'), and a Gemini run that ended on "
+    "a timeout or never reported its conversation (a Gemini follow-up needs agy 1.5.25 or newer). A follow-up to build, validate or reverse_engineer sees the "
     "working tree as it is now, the earlier edits included, and its files_changed lists only its own changes."
 )
 
@@ -663,7 +664,7 @@ def _build_server(
             "working instead of blocking, a Claude Code caller can schedule get_run polls with /loop or "
             "ScheduleWakeup. get_run and list_runs peek without blocking and recover task ids after a "
             "caller-side timeout. cancel_run(repo_root, task_id) stops a background run and returns it as "
-            "get_run would, with stop_reason cancelled. A running run accepts no further input. Once a Codex run "
+            "get_run would, with stop_reason cancelled. A running run accepts no further input. Once a run "
             "has finished, continue_run(repo_root, task_id, prompt) starts a background follow-up in its session "
             f"within {RETAINED_SESSION_TTL_SECONDS // 3600} hours. In "
             "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
@@ -1076,7 +1077,7 @@ def _build_server(
             record.tool,
             request,
             warnings=usage_warnings,
-            follow_up=FollowUp(parent_task_id=task_id, session_id=record.session_id),
+            follow_up=FollowUp(parent_task_id=task_id, session_id=record.session_id, parent_usage=record.usage),
         )
         return background_runs.start(spec)
 

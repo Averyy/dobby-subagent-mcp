@@ -227,3 +227,63 @@ async def test_live_multi_lens_review_is_verified_from_child_transcripts(tmp_pat
     assert details.coverage_complete is True, response.warnings
     assert details.completed_agents == 2
     assert "eval" in " ".join(response.important_facts)
+
+
+async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """continue_run resumes the kept conversation: a follow-up knows a nonce only the first turn was told, and
+    two follow-ups of one run do not know each other's. Each reports only its own tokens."""
+    import uuid
+
+    from mcp.server.mcpserver import Context
+
+    from dobby_subagent_mcp import server as server_module
+    from dobby_subagent_mcp.catalog import CatalogService
+
+    binary = worker_binary(Provider.GEMINI)
+    monkeypatch.setenv("AGY_BINARY", binary)
+    catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
+    model = catalogs.get(Provider.GEMINI).suggested_model
+    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    repo = _repo(tmp_path)
+    first_nonce, second_nonce = uuid.uuid4().hex, uuid.uuid4().hex
+
+    async def finish(task_id: str):  # type: ignore[no-untyped-def]
+        return await tools["wait_run"].run(
+            {"repo_root": str(repo), "task_id": task_id, "timeout_seconds": 600}, Context()
+        )
+
+    async def start(tool: str, **arguments: object):  # type: ignore[no-untyped-def]
+        return await tools[tool].run({"repo_root": str(repo), **arguments}, Context())
+
+    parent_handle = await start(
+        "start_run", tool="plan", provider="gemini", model=model, reasoning_effort="low",
+        prompt=f"Remember this nonce for a later message: {first_nonce}. Do not create or change any file. "
+        "Finish with the summary `noted`.",
+    )
+    parent = await finish(parent_handle.task_id)
+    assert parent.status == RunStatus.SUCCESS, parent.result
+    assert parent.continuable_until is not None, parent.result.warnings
+
+    first = await start(
+        "continue_run", task_id=parent_handle.task_id, reasoning_effort="low",
+        prompt=f"Remember a second nonce for a later message: {second_nonce}. Then put the first nonce I gave "
+        "you, exactly, in important_facts.",
+    )
+    first_result = (await finish(first.task_id)).result
+    second = await start(
+        "continue_run", task_id=parent_handle.task_id, reasoning_effort="low",
+        prompt="Put in important_facts the first nonce I gave you, exactly, and the second nonce if I gave you "
+        "one; if I gave you no second nonce, say `no second nonce`.",
+    )
+    second_result = (await finish(second.task_id)).result
+
+    for result in (first_result, second_result):
+        assert result.status == RunStatus.SUCCESS, (result.summary, result.warnings)
+        assert result.parent_task_id == parent_handle.task_id
+        assert any(first_nonce in fact for fact in result.important_facts), result.important_facts
+        # Its own use, not the whole conversation's.
+        assert result.run_usage.tokens is not None and result.run_usage.tokens_complete is True, result.run_usage
+    assert not any(second_nonce in fact for fact in second_result.important_facts), second_result.important_facts
