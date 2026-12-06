@@ -386,55 +386,126 @@ def _runner_with(home: Path, usage, codex_binary: str | None = None) -> DobbyRun
     )
 
 
+class _Worker:
+    """Stands for a launched worker: only its pid is read."""
+
+    pid = 4242
+
+
+def _register(runner: DobbyRunner, repo: Path, provider: str) -> ActiveRun:
+    return runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, provider)))
+
+
+def _launch(runner: DobbyRunner, run: ActiveRun) -> None:
+    runner._record_worker(run.spec, _Worker())
+
+
+def _unregister_all(runner: DobbyRunner) -> None:
+    for run in runner.active_runs():
+        runner._unregister_run(run)
+
+
 @pytest.mark.asyncio
-async def test_runs_on_the_same_provider_overlap_and_runs_on_another_do_not(world) -> None:
+async def test_runs_on_the_same_provider_overlap_once_a_worker_launches_and_runs_on_another_do_not(world) -> None:
     repo, runner, _home, _groups = world
-    first = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    first = _register(runner, repo, "codex")
     try:
-        assert first.concurrent is False
-        other = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "gemini")))
-        assert (first.concurrent, other.concurrent) == (False, False)
-        second = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        other = _register(runner, repo, "gemini")
+        second = _register(runner, repo, "codex")
+        # Registering uses nothing: a run that fails its checks never launches.
+        assert (first.concurrent, second.concurrent, other.concurrent) == (False, False, False)
+
+        # The first worker's use falls in the second run's measurement, which is open; the first run saw no other worker.
+        _launch(runner, first)
+        assert (first.concurrent, second.concurrent, other.concurrent) == (False, True, False)
+
+        # The second worker meets the first one running, and the first run's measurement is still open.
+        _launch(runner, second)
+        assert (first.concurrent, second.concurrent, other.concurrent) == (True, True, False)
+
+        _launch(runner, other)
         assert (first.concurrent, second.concurrent, other.concurrent) == (True, True, False)
     finally:
-        for run in runner.active_runs():
-            runner._unregister_run(run)
+        _unregister_all(runner)
 
 
 @pytest.mark.asyncio
-async def test_a_settled_run_no_longer_overlaps_a_newcomer(world) -> None:
+async def test_a_run_that_never_launches_a_worker_overlaps_no_one(world) -> None:
     repo, runner, _home, _groups = world
-    settled = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    early = _register(runner, repo, "codex")
+    running = _register(runner, repo, "codex")
     try:
+        _launch(runner, running)
+        late = _register(runner, repo, "codex")
+        # Two runs registered before and one after the worker started, and none of them ever launched.
+        assert running.concurrent is False
+        runner._unregister_run(early)
+        runner._unregister_run(late)
+        assert running.concurrent is False
+        # Registered and unregistered without a launch, the same for the next worker.
+        another = _register(runner, repo, "codex")
+        runner._unregister_run(another)
+        assert (running.concurrent, another.concurrent) == (False, False)
+    finally:
+        _unregister_all(runner)
+
+
+@pytest.mark.asyncio
+async def test_a_settled_run_no_longer_overlaps_a_launching_worker(world) -> None:
+    repo, runner, _home, _groups = world
+    settled = _register(runner, repo, "codex")
+    try:
+        _launch(runner, settled)
         settled.settled = True
-        newcomer = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        newcomer = _register(runner, repo, "codex")
+        _launch(runner, newcomer)
         assert (settled.concurrent, newcomer.concurrent) == (False, False)
-        # Any run still measuring overlaps the next one.
-        latest = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        # Any run still measuring overlaps the next worker.
+        latest = _register(runner, repo, "codex")
+        _launch(runner, latest)
         assert (settled.concurrent, newcomer.concurrent, latest.concurrent) == (False, True, True)
     finally:
-        for run in runner.active_runs():
-            runner._unregister_run(run)
+        _unregister_all(runner)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_ran_and_settled_before_another_launched_overlaps_only_the_one_waiting(world) -> None:
+    repo, runner, _home, _groups = world
+    waiting = _register(runner, repo, "codex")
+    try:
+        done = _register(runner, repo, "codex")
+        _launch(runner, done)
+        # Its use landed after the waiting run's reading, which is still open.
+        assert (waiting.concurrent, done.concurrent) == (True, False)
+        done.settled = True
+        _launch(runner, waiting)
+        # The finished worker's measurement is over, so the one launching now is not in it: the flag the waiting
+        # run already carries is the only overlap, and the finished run gets none.
+        assert (waiting.concurrent, done.concurrent) == (True, False)
+    finally:
+        _unregister_all(runner)
 
 
 @pytest.mark.asyncio
 async def test_measuring_a_run_settles_it_and_reports_its_overlap(world) -> None:
     repo, runner, _home, _groups = world
     run_exit = RunExit(exit_code=0, timeout_hit=False, stall_hit=False, duration_ms=1)
-    first = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
-    second = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+    first = _register(runner, repo, "codex")
+    second = _register(runner, repo, "codex")
     try:
+        _launch(runner, first)
+        _launch(runner, second)
         cost = await runner._run_cost(first, run_exit, WorkerOutcome(worker_result=None), None, "why")
         assert (cost.concurrent_runs, cost.usage_note, first.settled) == (True, "why", True)
         lone = await runner._run_cost(second, run_exit, WorkerOutcome(worker_result=None), None, None)
         assert lone.concurrent_runs is True
-        later = runner._register_run(runner.prepare(ToolName.PLAN, _request(repo, "codex")))
+        later = _register(runner, repo, "codex")
+        _launch(runner, later)
         # Both earlier runs have settled: the newcomer overlaps neither.
         assert later.concurrent is False
         assert (await runner._run_cost(later, run_exit, WorkerOutcome(worker_result=None), None, None)).concurrent_runs is False
     finally:
-        for run in runner.active_runs():
-            runner._unregister_run(run)
+        _unregister_all(runner)
 
 
 @pytest.mark.asyncio

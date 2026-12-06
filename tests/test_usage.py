@@ -582,7 +582,7 @@ class _Recorder:
             artifact_paths={}, repo_root=request.repo_root,
         )
 
-    def prepare(self, tool, request, *, warnings=(), follow_up=None):  # type: ignore[no-untyped-def]
+    async def prepare_async(self, tool, request, *, warnings=(), follow_up=None):  # type: ignore[no-untyped-def]
         self.calls.append((tool, list(warnings)))
         return request
 

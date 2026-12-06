@@ -19,6 +19,7 @@ from dobby_subagent_mcp.git_commands import git_argv, git_directories, git_metad
 from dobby_subagent_mcp.models import WorktreeIsolation
 from dobby_subagent_mcp.paths import git_worktree_top_level
 from dobby_subagent_mcp.worktrees import (
+    WorktreeRemoval,
     branch_name,
     create_worktree,
     remove_worktree,
@@ -176,7 +177,7 @@ def test_every_git_command_an_isolated_build_runs_is_hardened(tmp_path: Path, mo
         start_commit=commit,
     )
     identity = create_worktree(isolation, timeout=60)
-    assert remove_worktree(isolation, identity) is None
+    assert remove_worktree(isolation, identity) == WorktreeRemoval()
 
     assert [call[8] for call in calls] == [
         "version",

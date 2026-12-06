@@ -19,9 +19,11 @@ is pruned.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 
@@ -172,13 +174,25 @@ def create_worktree(isolation: WorktreeIsolation, *, timeout: float) -> tuple[in
     return info.st_dev, info.st_ino
 
 
+@dataclass(frozen=True)
+class WorktreeRemoval:
+    """What ``remove_worktree`` did: ``issue`` says why anything stayed, and ``branch_kept`` whether the branch did.
+
+    ``branch_kept`` is git's own word: the branch was not deleted, or Dobby
+    never tried. Whether the worktree stayed is on the disk.
+    """
+
+    issue: str | None = None
+    branch_kept: bool = False
+
+
 def remove_worktree(
     isolation: WorktreeIsolation,
     expected_identity: tuple[int, int] | None,
     *,
     timeout: float = WORKTREE_REMOVE_TIMEOUT_SECONDS,
-) -> str | None:
-    """Remove the worktree and its branch; why either could not be removed, or None.
+) -> WorktreeRemoval:
+    """Remove the worktree and its branch; what could not be removed is in the result.
 
     The worktree is handed to git only while it is the directory Dobby
     created (``expected_identity``, when known), never through a symlink. The
@@ -192,29 +206,30 @@ def remove_worktree(
     except FileNotFoundError:
         info = None
     except OSError as exc:
-        return f"Dobby did not remove {worktree}: {exc}"
+        return WorktreeRemoval(f"Dobby did not remove {worktree}: {exc}", branch_kept=True)
     if info is not None:
         if not stat.S_ISDIR(info.st_mode):
-            return f"Dobby did not remove {worktree}: it is no longer a directory."
+            return WorktreeRemoval(f"Dobby did not remove {worktree}: it is no longer a directory.", branch_kept=True)
         if expected_identity is not None and (info.st_dev, info.st_ino) != expected_identity:
-            return f"Dobby did not remove {worktree}: it is not the worktree Dobby created."
+            return WorktreeRemoval(
+                f"Dobby did not remove {worktree}: it is not the worktree Dobby created.", branch_kept=True
+            )
         issues.extend(
             _git_step(
                 isolation, f"remove the worktree {worktree}", timeout, "worktree", "remove", "--force", "--", str(worktree)
             )
         )
-    issues.extend(
-        _git_step(
-            isolation,
-            f"delete the branch {isolation.branch}",
-            GIT_COMMAND_TIMEOUT_SECONDS,
-            "update-ref",
-            "-d",
-            _branch_ref(isolation),
-            isolation.start_commit,
-        )
+    branch_issues = _git_step(
+        isolation,
+        f"delete the branch {isolation.branch}",
+        GIT_COMMAND_TIMEOUT_SECONDS,
+        "update-ref",
+        "-d",
+        _branch_ref(isolation),
+        isolation.start_commit,
     )
-    return " ".join(issues) if issues else None
+    issues.extend(branch_issues)
+    return WorktreeRemoval(" ".join(issues) if issues else None, branch_kept=bool(branch_issues))
 
 
 def _git_step(isolation: WorktreeIsolation, action: str, timeout: float, *args: str) -> list[str]:
@@ -235,24 +250,42 @@ def _git_step(isolation: WorktreeIsolation, action: str, timeout: float, *args: 
     return []
 
 
-def isolation_details(spec: ResolvedInvocation, *, removed: bool) -> IsolationDetails | None:
-    """The response's ``isolation``: None for a run that is not isolated, null paths once Dobby removed them."""
+def isolation_details(
+    spec: ResolvedInvocation, *, worktree_kept: bool, branch_kept: bool
+) -> IsolationDetails | None:
+    """The response's ``isolation``: None for a run that is not isolated, null for what Dobby removed."""
     isolation = spec.isolation
     if isolation is None:
         return None
     return IsolationDetails(
-        worktree_path=None if removed else str(isolation.worktree),
-        branch=None if removed else isolation.branch,
+        worktree_path=str(isolation.worktree) if worktree_kept else None,
+        branch=isolation.branch if branch_kept else None,
         start_commit=isolation.start_commit,
     )
 
 
 def current_isolation_details(spec: ResolvedInvocation) -> IsolationDetails | None:
-    """``isolation_details`` as the disk stands: the worktree is reported while it exists."""
+    """``isolation_details`` as the disk stands: the worktree and its branch are reported while the worktree exists."""
     isolation = spec.isolation
     if isolation is None:
         return None
-    return isolation_details(spec, removed=not os.path.lexists(isolation.worktree))
+    kept = os.path.lexists(isolation.worktree)
+    return isolation_details(spec, worktree_kept=kept, branch_kept=kept)
+
+
+def removal_isolation_details(spec: ResolvedInvocation, removal: WorktreeRemoval) -> IsolationDetails | None:
+    """``isolation_details`` after ``remove_worktree`` ran: what stayed is reported, and only that.
+
+    A worktree can be gone while its branch could not be deleted (the branch
+    moved, or git timed out), and the caller then needs the branch and
+    not a path that no longer exists. A worktree that stayed is on its
+    branch, so it brings the branch name with it.
+    """
+    isolation = spec.isolation
+    if isolation is None:
+        return None
+    worktree_kept = os.path.lexists(isolation.worktree)
+    return isolation_details(spec, worktree_kept=worktree_kept, branch_kept=worktree_kept or removal.branch_kept)
 
 
 def isolation_overlap(spec: ResolvedInvocation, roots: Iterable[Path]) -> str | None:
@@ -280,10 +313,11 @@ def isolation_overlap(spec: ResolvedInvocation, roots: Iterable[Path]) -> str | 
 def review_next_step(isolation: WorktreeIsolation) -> str:
     """The ``next_steps`` entry of an isolated build that left changes in its worktree."""
     worktree = isolation.worktree
+    quoted = shlex.quote(str(worktree))
     return (
-        f"Review and commit the changes in {worktree} (git -C {worktree} add -A && git -C {worktree} commit), "
+        f"Review and commit the changes in {worktree} (git -C {quoted} add -A && git -C {quoted} commit), "
         f"merge branch {isolation.branch}, then remove the worktree and branch with "
-        f"`git worktree remove --force {worktree}` and `git update-ref -d refs/heads/{isolation.branch}` "
+        f"`git worktree remove --force {quoted}` and `git update-ref -d refs/heads/{isolation.branch}` "
         "(not `git branch -D`, which rewrites .git/config and fails concurrent Dobby runs)."
     )
 
@@ -293,6 +327,6 @@ def unverified_warning(isolation: WorktreeIsolation) -> str:
     return (
         f"Dobby kept the worktree {isolation.worktree} and branch {isolation.branch}: the post-run snapshot "
         "timed out, so it could not tell whether the run changed anything there. Review it, then remove both "
-        f"with `git worktree remove --force {isolation.worktree}` and "
+        f"with `git worktree remove --force {shlex.quote(str(isolation.worktree))}` and "
         f"`git update-ref -d refs/heads/{isolation.branch}`."
     )

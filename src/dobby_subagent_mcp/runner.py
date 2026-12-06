@@ -54,6 +54,7 @@ from dobby_subagent_mcp.models import (
     RepoSnapshot,
     ResolvedInvocation,
     ResultArtifactState,
+    ReviewScope,
     RunArtifacts,
     RunCost,
     StopReason,
@@ -104,11 +105,12 @@ from dobby_subagent_mcp.run_cost import window_costs
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
 from dobby_subagent_mcp.usage import _PROVIDER_NAMES, USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
 from dobby_subagent_mcp.worktrees import (
+    WorktreeRemoval,
     branch_name,
     create_worktree,
-    isolation_details,
     isolation_overlap,
     remove_worktree,
+    removal_isolation_details,
     resolve_start_commit,
     review_next_step,
     unverified_warning,
@@ -136,6 +138,21 @@ CLIENT_CANCEL_REASON = (
 )
 
 
+@dataclass(frozen=True)
+class CheckedRequest:
+    """What ``DobbyRunner.check_request`` found out about a request before anything exists for it.
+
+    Nothing here is created or written: the repository, the extra roots,
+    and the commits that ``isolation`` and ``base`` name, which git has to
+    resolve and so may take a while.
+    """
+
+    repo_root: Path
+    extra_roots: list[Path]
+    start_commit: str | None
+    review_scope: ReviewScope | None
+
+
 @dataclass
 class ActiveRun:
     """A run in progress: what shutdown and cancel_run need to stop it and clean up after it."""
@@ -151,7 +168,8 @@ class ActiveRun:
     # The provider's usage as the run's check read it, which its cost compares
     # with a reading taken after the worker exits; None when there was none.
     usage_before: UsageReading | None = None
-    # Another run on the same provider overlapped this one's measurement.
+    # Another run on the same provider that launched its worker overlapped
+    # this one's measurement; a run that never launched used nothing.
     concurrent: bool = False
     # The run's measurement is over: a run registered later no longer overlaps it.
     settled: bool = False
@@ -259,11 +277,9 @@ class DobbyRunner:
             if self._usage is not None:
                 # The reading the run's check just used; it never loads.
                 run.usage_before = self._usage.reading(spec.provider)
-            for other in self._active.values():
-                # Each one's use shows in the other's measurement.
-                if other.spec.provider == spec.provider and not other.settled:
-                    other.concurrent = True
-                    run.concurrent = True
+            # Registering flags nothing: a run uses its provider's limits only
+            # once its worker launches (_record_worker), and one that fails
+            # its checks first never does.
             self._active[run.task_id] = run
         return run
 
@@ -276,7 +292,17 @@ class DobbyRunner:
         run = self.active_run(spec.artifacts.run_dir.name)
         if run is None:
             return
-        run.process = process
+        with self._active_lock:
+            run.process = process
+            for other in self._active.values():
+                if other is run or other.spec.provider != spec.provider or other.settled:
+                    continue
+                # This worker's use falls in the measurement of every run on
+                # its provider that is still measuring, launched or not.
+                other.concurrent = True
+                # And a worker already running there falls in this one's.
+                if other.process is not None:
+                    run.concurrent = True
         pid = getattr(process, "pid", None)
         if not isinstance(pid, int):
             return
@@ -291,17 +317,41 @@ class DobbyRunner:
         *,
         warnings: Sequence[str] = (),
         follow_up: FollowUp | None = None,
+        checked: CheckedRequest | None = None,
     ) -> ResolvedInvocation:
         """Resolve a request; ``warnings``, found before the run, go into every response it persists.
 
         ``follow_up`` makes the run a continue_run follow-up of a finished
         Codex run, forking that run's kept session. Everything else is
-        resolved exactly as for a new run.
+        resolved exactly as for a new run. ``checked`` is the request's
+        ``check_request``, when the caller already ran it (off the event
+        loop); it is run here otherwise.
         """
         ensure_not_recursive()
-        return self._resolve(tool, request, follow_up=follow_up).model_copy(
+        return self._resolve(tool, request, follow_up=follow_up, checked=checked).model_copy(
             update={"launch_warnings": list(warnings)}
         )
+
+    async def prepare_async(
+        self,
+        tool: ToolName,
+        request: InvocationRequest,
+        *,
+        warnings: Sequence[str] = (),
+        follow_up: FollowUp | None = None,
+    ) -> ResolvedInvocation:
+        """``prepare`` for the event loop: git's lookups run in a thread, and only they.
+
+        Resolving ``base`` and ``start_point`` can take seconds on a large
+        history, and the loop must keep streaming other runs meanwhile. They
+        create nothing, so a cancel during them leaves nothing behind. The
+        run's directory is created afterwards without yielding to the loop,
+        so a cancel never lands between its creation and the run's first
+        artifact.
+        """
+        ensure_not_recursive()
+        checked = await asyncio.to_thread(self.check_request, tool, request, follow_up=follow_up)
+        return self.prepare(tool, request, warnings=warnings, follow_up=follow_up, checked=checked)
 
     async def run(
         self,
@@ -311,7 +361,7 @@ class DobbyRunner:
         event_sink: EventSink | None = None,
         warnings: Sequence[str] = (),
     ) -> ToolResponse:
-        spec = self.prepare(tool, request, warnings=warnings)
+        spec = await self.prepare_async(tool, request, warnings=warnings)
         return await self.run_resolved(spec, event_sink=event_sink)
 
     async def run_resolved(
@@ -518,14 +568,14 @@ class DobbyRunner:
             response = await self._checked_run(backend, spec, runtime, started, deadline, event_sink, active_run)
         except Exception:
             if not self._worker_launched(spec):
-                issue = await asyncio.to_thread(remove_worktree, isolation, identity)
-                if issue is not None:
-                    self.logger.warning("%s", issue)
+                removal = await asyncio.to_thread(remove_worktree, isolation, identity)
+                if removal.issue is not None:
+                    self.logger.warning("%s", removal.issue)
             raise
         if self._worker_launched(spec):
             return response
-        issue = await asyncio.to_thread(remove_worktree, isolation, identity)
-        return _with_worktree_removal(spec, response, issue)
+        removal = await asyncio.to_thread(remove_worktree, isolation, identity)
+        return _with_worktree_removal(spec, response, removal)
 
     def _worker_launched(self, spec: ResolvedInvocation) -> bool:
         run = self.active_run(spec.artifacts.run_dir.name)
@@ -553,8 +603,8 @@ class DobbyRunner:
             )
         run = self.active_run(spec.artifacts.run_dir.name)
         identity = run.worktree_identity if run is not None else None
-        issue = await asyncio.to_thread(remove_worktree, isolation, identity)
-        return _with_worktree_removal(spec, response, issue)
+        removal = await asyncio.to_thread(remove_worktree, isolation, identity)
+        return _with_worktree_removal(spec, response, removal)
 
     async def _checked_run(
         self,
@@ -940,9 +990,15 @@ class DobbyRunner:
         )
 
     # ------------------------------------------------------------ resolution
-    def _resolve(
+    def check_request(
         self, tool: ToolName, request: InvocationRequest, *, follow_up: FollowUp | None = None
-    ) -> ResolvedInvocation:
+    ) -> CheckedRequest:
+        """Refuse a request that cannot run, and look up what it names, before anything exists for it.
+
+        Reads and runs git, and may block on it, but creates and writes
+        nothing, so a refusal leaves no run directory behind and ``prepare_async``
+        can run it in a thread.
+        """
         if tool != ToolName.REVIEW and request.agents:
             raise InvocationValidationError("agents is only supported when tool=review")
         if request.base is not None and tool != ToolName.REVIEW:
@@ -959,6 +1015,17 @@ class DobbyRunner:
             raise InvocationValidationError(f"isolation is only supported for build, not {tool.value}")
         if request.start_point is not None and request.isolation == Isolation.NONE:
             raise InvocationValidationError("start_point is only used with isolation=worktree")
+        # continue_run inherits only what a kept session allows, so none of
+        # these can reach here from it; refused all the same.
+        if follow_up is not None:
+            if tool == ToolName.REVIEW and review_uses_orchestrator(request.agents):
+                raise InvocationValidationError("A multi-agent review cannot be a follow-up")
+            if request.danger:
+                raise InvocationValidationError("A follow-up never runs with danger=true")
+            if request.provider != Provider.CODEX:
+                raise InvocationValidationError("Only a Codex run can be a follow-up")
+            if request.isolation != Isolation.NONE:
+                raise InvocationValidationError("A follow-up never runs in an isolated worktree")
         repo_root = resolve_repo_root(request.repo_root)
         # Relative extra roots stay relative to the caller's checkout, so the
         # overlap check refuses them for an isolated build.
@@ -970,6 +1037,24 @@ class DobbyRunner:
         review_scope = (
             resolve_review_scope(repo_root, request.base, request.files) if request.base is not None else None
         )
+        return CheckedRequest(
+            repo_root=repo_root, extra_roots=extra_roots, start_commit=start_commit, review_scope=review_scope
+        )
+
+    def _resolve(
+        self,
+        tool: ToolName,
+        request: InvocationRequest,
+        *,
+        follow_up: FollowUp | None = None,
+        checked: CheckedRequest | None = None,
+    ) -> ResolvedInvocation:
+        if checked is None:
+            checked = self.check_request(tool, request, follow_up=follow_up)
+        repo_root = checked.repo_root
+        extra_roots = checked.extra_roots
+        start_commit = checked.start_commit
+        review_scope = checked.review_scope
         if tool in MUTATING_TOOLS:
             ensure_dobby_ignored(repo_root)
         # Always in the caller's checkout, where lookups find them.
@@ -1039,16 +1124,6 @@ class DobbyRunner:
         else:
             reasoning_effort = request.reasoning_effort or default_reasoning_effort(tool)
 
-        # continue_run inherits only what a kept session allows, so none of
-        # these can reach here from it; refused all the same.
-        if follow_up is not None and tool == ToolName.REVIEW and review_uses_orchestrator(request.agents):
-            raise InvocationValidationError("A multi-agent review cannot be a follow-up")
-        if follow_up is not None and request.danger:
-            raise InvocationValidationError("A follow-up never runs with danger=true")
-        if follow_up is not None and request.provider != Provider.CODEX:
-            raise InvocationValidationError("Only a Codex run can be a follow-up")
-        if follow_up is not None and request.isolation != Isolation.NONE:
-            raise InvocationValidationError("A follow-up never runs in an isolated worktree")
         return ResolvedInvocation(
             tool=tool,
             request=request,
@@ -1148,11 +1223,15 @@ def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
 
-def _with_worktree_removal(spec: ResolvedInvocation, response: ToolResponse, issue: str | None) -> ToolResponse:
-    """``response`` once Dobby tried to remove the run's worktree and branch; ``issue`` says what it could not."""
-    update: dict[str, object] = {"isolation": isolation_details(spec, removed=issue is None)}
-    if issue is not None:
-        update["warnings"] = _merge_preserving_order(response.warnings, [issue])
+def _with_worktree_removal(spec: ResolvedInvocation, response: ToolResponse, removal: WorktreeRemoval) -> ToolResponse:
+    """``response`` once Dobby tried to remove the run's worktree and branch; the warning says what it could not.
+
+    ``isolation`` names what is left, the worktree and the branch each on
+    its own account.
+    """
+    update: dict[str, object] = {"isolation": removal_isolation_details(spec, removal)}
+    if removal.issue is not None:
+        update["warnings"] = _merge_preserving_order(response.warnings, [removal.issue])
     return response.model_copy(update=update)
 
 

@@ -875,14 +875,18 @@ def test_a_store_dobby_cannot_use_reads_as_not_kept(base: Path, repo: Path) -> N
 
 
 @pytest.mark.parametrize("record", ["missing", "placeholder"])
-def test_a_run_with_no_final_result_reads_as_still_running(repo: Path, record: str) -> None:
+def test_a_run_with_no_final_result_may_be_live_elsewhere_or_dead(repo: Path, record: str) -> None:
     from dobby_subagent_mcp.models import ResultArtifactState
 
     result_json = _finished(repo, result_state=ResultArtifactState.PLACEHOLDER)
     if record == "missing":
         result_json.unlink()
+    # Not "still running": a server that died after this one started leaves
+    # the same placeholder, and nothing in the run's records says which it is.
     assert _explained(repo) == (
-        "Run run-1 is still running; wait for it to finish (wait_run) before continuing it."
+        "Run run-1 has no final result yet: it is still running in another Dobby server, or that server died and "
+        "left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is running, "
+        "wait for it with wait_run, then continue it."
     )
 
 

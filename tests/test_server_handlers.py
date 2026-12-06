@@ -47,7 +47,7 @@ class _RecordingRunner:
         self.calls.append({"tool": tool, "request": request, "event_sink": event_sink, "warnings": list(warnings)})
         return _response(tool)
 
-    def prepare(self, tool, request, *, warnings=(), follow_up=None):
+    async def prepare_async(self, tool, request, *, warnings=(), follow_up=None):
         self.calls.append(
             {"tool": tool, "request": request, "prepared": True, "warnings": list(warnings), "follow_up": follow_up}
         )

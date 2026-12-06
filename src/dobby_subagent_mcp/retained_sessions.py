@@ -131,6 +131,20 @@ def running_message(task_id: str) -> str:
     return f"Run {task_id} is still running; wait for it to finish (wait_run) before continuing it."
 
 
+def unfinished_message(task_id: str) -> str:
+    """A run with no final result that this server is not running.
+
+    It is live in another Dobby server, or that server died: only a server's
+    next start marks the dead one's runs, and the run's records cannot tell
+    the two apart.
+    """
+    return (
+        f"Run {task_id} has no final result yet: it is still running in another Dobby server, or that server died "
+        "and left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is "
+        "running, wait for it with wait_run, then continue it."
+    )
+
+
 def cannot_continue(task_id: str, reason: str) -> str:
     return f"Run {task_id} cannot be continued: {reason}"
 
@@ -524,8 +538,9 @@ def _explain(
     request = BackgroundRunManager._load_request(artifacts)
     if result is None or result.result_state == ResultArtifactState.PLACEHOLDER:
         # Written when a run starts and replaced when it ends: a run live in
-        # another server, or one whose server died, which the next start marks.
-        return running_message(task_id)
+        # another server, or one whose server died, which the next start
+        # marks. Nothing here can tell which, so the message names both.
+        return unfinished_message(task_id)
     reason = _ineligible_reason(result, request)
     if reason is None:
         if store_unusable or any(warning.startswith(RETENTION_ISSUE_PREFIX) for warning in result.warnings):

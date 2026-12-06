@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -42,12 +43,16 @@ from dobby_subagent_mcp.repo_state import _build_repo_snapshot, _protected_path_
 from dobby_subagent_mcp.review_agents import review_agent_assets_root
 from dobby_subagent_mcp.runner import DobbyRunner
 from dobby_subagent_mcp.worktrees import (
+    WorktreeRemoval,
     branch_name,
     create_worktree,
     isolation_overlap,
     remove_worktree,
+    removal_isolation_details,
     require_isolation_git,
     resolve_start_commit,
+    review_next_step,
+    unverified_warning,
     worktree_path,
 )
 
@@ -545,7 +550,7 @@ def test_creating_and_removing_a_worktree_changes_nothing_another_run_compares(t
     assert config_identity() == before
     assert _protected_path_fingerprints(repo, [repo]) == fingerprints
 
-    assert remove_worktree(isolation, identity) is None
+    assert remove_worktree(isolation, identity) == WorktreeRemoval()
     assert config_identity() == before
     assert _protected_path_fingerprints(repo, [repo]) == fingerprints
 
@@ -560,7 +565,7 @@ def test_removal_takes_the_worktree_and_its_branch(tmp_path: Path, known: bool) 
     identity = create_worktree(isolation, timeout=60)
     (isolation.worktree / "scratch.txt").write_text("left behind\n", encoding="utf-8")
 
-    assert remove_worktree(isolation, identity if known else None) is None
+    assert remove_worktree(isolation, identity if known else None) == WorktreeRemoval()
 
     _assert_removed(repo, "gone")
     assert (repo / "tracked.txt").read_text(encoding="utf-8") == "one\n"
@@ -574,9 +579,11 @@ def test_a_worktree_replaced_since_it_was_created_is_never_removed(tmp_path: Pat
     isolation.worktree.mkdir()
     (isolation.worktree / "keep.txt").write_text("mine\n", encoding="utf-8")
 
-    issue = remove_worktree(isolation, identity)
+    removal = remove_worktree(isolation, identity)
 
-    assert issue == f"Dobby did not remove {isolation.worktree}: it is not the worktree Dobby created."
+    assert removal == WorktreeRemoval(
+        f"Dobby did not remove {isolation.worktree}: it is not the worktree Dobby created.", branch_kept=True
+    )
     assert (isolation.worktree / "keep.txt").read_text(encoding="utf-8") == "mine\n"
     assert _branch_exists(repo, isolation.branch)
 
@@ -589,11 +596,36 @@ def test_a_symlink_in_place_of_the_worktree_is_never_followed(tmp_path: Path) ->
     isolation.worktree.rename(target)
     isolation.worktree.symlink_to(target)
 
-    issue = remove_worktree(isolation, None)
+    removal = remove_worktree(isolation, None)
 
-    assert issue == f"Dobby did not remove {isolation.worktree}: it is no longer a directory."
+    assert removal == WorktreeRemoval(
+        f"Dobby did not remove {isolation.worktree}: it is no longer a directory.", branch_kept=True
+    )
     assert (target / "tracked.txt").read_text(encoding="utf-8") == "one\n"
     assert _branch_exists(repo, isolation.branch)
+
+
+def test_a_worktree_that_cannot_be_looked_at_is_left_with_its_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    isolation = _isolation(repo)
+    create_worktree(isolation, timeout=60)
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if os.fspath(path) == str(isolation.worktree):
+            raise PermissionError(13, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    removal = remove_worktree(isolation, None)
+    monkeypatch.undo()
+
+    assert removal == WorktreeRemoval(
+        f"Dobby did not remove {isolation.worktree}: [Errno 13] Permission denied", branch_kept=True
+    )
+    assert isolation.worktree.is_dir() and _branch_exists(repo, isolation.branch)
 
 
 def test_a_branch_that_moved_is_left_where_it_is(tmp_path: Path) -> None:
@@ -604,9 +636,10 @@ def test_a_branch_that_moved_is_left_where_it_is(tmp_path: Path) -> None:
     (repo / "tracked.txt").write_text("two\n", encoding="utf-8")
     _git(repo, "commit", "-qam", "second")
 
-    issue = remove_worktree(isolation.model_copy(update={"start_commit": _head(repo)}), identity)
+    removal = remove_worktree(isolation.model_copy(update={"start_commit": _head(repo)}), identity)
 
-    assert issue is not None and issue.startswith(f"Dobby could not delete the branch {isolation.branch}: ")
+    assert removal.issue is not None and removal.issue.startswith(f"Dobby could not delete the branch {isolation.branch}: ")
+    assert removal.branch_kept is True
     assert not os.path.lexists(isolation.worktree)
     assert _git(repo, "rev-parse", f"refs/heads/{isolation.branch}") == first
 
@@ -617,7 +650,7 @@ def test_a_worktree_already_gone_still_has_its_branch_deleted(tmp_path: Path) ->
     identity = create_worktree(isolation, timeout=60)
     shutil.rmtree(isolation.worktree)
 
-    assert remove_worktree(isolation, identity) is None
+    assert remove_worktree(isolation, identity) == WorktreeRemoval()
     assert not _branch_exists(repo, isolation.branch)
 
 
@@ -633,10 +666,47 @@ def test_a_removal_that_times_out_says_so(tmp_path: Path, monkeypatch: pytest.Mo
         return real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", timing_out)
-    issue = remove_worktree(isolation, identity)
+    removal = remove_worktree(isolation, identity)
 
-    assert issue == f"Dobby could not remove the worktree {isolation.worktree}: git timed out."
+    assert removal.issue == f"Dobby could not remove the worktree {isolation.worktree}: git timed out."
+    # The branch step still ran and succeeded: only the worktree stayed.
+    assert removal.branch_kept is False
     assert isolation.worktree.is_dir()
+
+
+# ------------------------------------------------------------------ the commands it tells the caller to run
+
+
+def test_the_cleanup_commands_quote_a_path_with_spaces(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, "My Project")
+    isolation = _isolation(repo)
+    worktree = str(isolation.worktree)
+    assert " " in worktree
+    quoted = shlex.quote(worktree)
+    assert quoted != worktree
+
+    next_step = review_next_step(isolation)
+    warning = unverified_warning(isolation)
+
+    # The commands are quoted for a shell; the prose around them names the path as it is.
+    assert f"Review and commit the changes in {worktree} (git -C {quoted} add -A && git -C {quoted} commit)," in next_step
+    assert f"`git worktree remove --force {quoted}` and `git update-ref -d refs/heads/{isolation.branch}`" in next_step
+    assert f"Dobby kept the worktree {worktree} and branch {isolation.branch}: " in warning
+    assert f"with `git worktree remove --force {quoted}` and `git update-ref -d refs/heads/{isolation.branch}`." in warning
+
+
+def test_the_cleanup_commands_leave_a_plain_path_alone(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    isolation = _isolation(repo)
+    worktree = isolation.worktree
+
+    assert shlex.quote(str(worktree)) == str(worktree)
+    assert f"`git worktree remove --force {worktree}` and `git update-ref -d refs/heads/{isolation.branch}`" in (
+        review_next_step(isolation)
+    )
+    assert f"with `git worktree remove --force {worktree}` and `git update-ref -d refs/heads/{isolation.branch}`." in (
+        unverified_warning(isolation)
+    )
 
 
 # ------------------------------------------------------------------ the overlap check
@@ -858,13 +928,102 @@ async def test_a_removal_that_fails_before_launch_is_reported(tmp_path: Path, mo
         raise RunnerError("codex is too old")
 
     monkeypatch.setattr(codex_worker_module, "ensure_codex_ready", too_old)
-    monkeypatch.setattr(runner_module, "remove_worktree", lambda *_args, **_kwargs: "could not remove it")
+    monkeypatch.setattr(
+        runner_module, "remove_worktree", lambda *_args, **_kwargs: WorktreeRemoval("could not remove it", branch_kept=True)
+    )
 
     result = await _runner().run(ToolName.BUILD, _isolated(repo))
 
     worktree = repo / ".dobby" / "worktrees" / result.task_id
     assert "could not remove it" in result.warnings
-    assert result.isolation is not None and result.isolation.worktree_path == str(worktree)
+    # Nothing was removed, so both are still there and both are reported.
+    assert result.isolation is not None
+    assert (result.isolation.worktree_path, result.isolation.branch) == (str(worktree), f"dobby/{result.task_id}")
+
+
+@pytest.mark.asyncio
+async def test_a_branch_that_could_not_be_deleted_is_reported_without_its_removed_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    _install_fake_codex(monkeypatch, payload=_payload())
+    real_run = subprocess.run
+
+    def failing_update_ref(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if "update-ref" in argv:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="fatal: cannot lock ref")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", failing_update_ref)
+    result = await _runner().run(ToolName.BUILD, _isolated(repo))
+
+    branch = f"dobby/{result.task_id}"
+    assert result.status == RunStatus.SUCCESS
+    assert f"Dobby could not delete the branch {branch}: fatal: cannot lock ref" in result.warnings
+    # The worktree is gone from the disk, so no path to it; the branch is what is left to clean up.
+    assert not os.path.lexists(worktree_path(repo, result.task_id))
+    assert result.isolation is not None
+    assert result.isolation.model_dump() == {"worktree_path": None, "branch": branch, "start_commit": _head(repo)}
+    persisted = json.loads((repo / ".dobby" / "runs" / result.task_id / "result.json").read_text(encoding="utf-8"))
+    assert (persisted["isolation"]["worktree_path"], persisted["isolation"]["branch"]) == (None, branch)
+    assert _branch_exists(repo, branch)
+
+
+@pytest.mark.asyncio
+async def test_a_worktree_that_could_not_be_removed_is_reported_with_its_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    _install_fake_codex(monkeypatch, payload=_payload())
+    real_run = subprocess.run
+
+    def timing_out(argv, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if "worktree" in argv and "remove" in argv:
+            raise subprocess.TimeoutExpired(argv, 1)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", timing_out)
+    result = await _runner().run(ToolName.BUILD, _isolated(repo))
+
+    worktree = worktree_path(repo, result.task_id)
+    assert f"Dobby could not remove the worktree {worktree}: git timed out." in result.warnings
+    # The branch was deleted, but the worktree that stayed is on it: both are named, as before.
+    assert worktree.is_dir() and not _branch_exists(repo, f"dobby/{result.task_id}")
+    assert result.isolation is not None
+    assert (result.isolation.worktree_path, result.isolation.branch) == (str(worktree), f"dobby/{result.task_id}")
+
+
+@pytest.mark.parametrize(
+    ("worktree_stays", "branch_kept", "expected"),
+    [
+        (False, False, (None, None)),
+        (False, True, (None, "dobby/t1")),
+        (True, False, ("worktree", "dobby/t1")),
+        (True, True, ("worktree", "dobby/t1")),
+    ],
+)
+def test_a_removal_reports_the_worktree_and_the_branch_that_stayed(
+    tmp_path: Path, worktree_stays: bool, branch_kept: bool, expected: tuple[str | None, str | None]
+) -> None:
+    repo = _repo(tmp_path)
+    spec = _runner().prepare(ToolName.BUILD, _isolated(repo))
+    assert spec.isolation is not None
+    # Same shape as the task's own, under a fixed branch name.
+    spec = spec.model_copy(update={"isolation": spec.isolation.model_copy(update={"branch": "dobby/t1"})})
+    assert spec.isolation is not None
+    if worktree_stays:
+        spec.isolation.worktree.mkdir(parents=True)
+
+    details = removal_isolation_details(spec, WorktreeRemoval(branch_kept=branch_kept))
+
+    assert details is not None
+    path = str(spec.isolation.worktree) if expected[0] == "worktree" else None
+    assert (details.worktree_path, details.branch, details.start_commit) == (path, expected[1], spec.isolation.start_commit)
+
+
+def test_a_removal_of_no_isolation_reports_none(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    assert removal_isolation_details(_runner().prepare(ToolName.BUILD, _request(repo)), WorktreeRemoval()) is None
 
 
 @pytest.mark.asyncio
@@ -895,7 +1054,9 @@ async def test_a_removal_that_fails_after_a_raise_is_logged(tmp_path: Path, monk
         raise RunnerError("launch broke")
 
     monkeypatch.setattr(CodexWorker, "launch", broken_launch)
-    monkeypatch.setattr(runner_module, "remove_worktree", lambda *_args, **_kwargs: "could not remove it")
+    monkeypatch.setattr(
+        runner_module, "remove_worktree", lambda *_args, **_kwargs: WorktreeRemoval("could not remove it", branch_kept=True)
+    )
     runner = _runner()
     logged: list[str] = []
     monkeypatch.setattr(runner, "logger", type("L", (), {"warning": lambda _self, fmt, *a: logged.append(fmt % a)})())

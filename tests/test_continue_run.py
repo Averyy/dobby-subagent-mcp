@@ -381,14 +381,17 @@ async def test_an_expired_store_is_refused_naming_when_it_expired(world: World, 
 
 
 @pytest.mark.asyncio
-async def test_a_placeholder_result_reads_as_still_running(world: World) -> None:
+async def test_a_placeholder_result_may_be_a_run_elsewhere_or_one_whose_server_died(world: World) -> None:
     _fabricate(world.repo, "live-elsewhere", placeholder=True)
 
     with pytest.raises(ToolError) as caught:
         await world.follow("live-elsewhere")
 
     assert str(caught.value) == _refusal(
-        "continue_run", "Run live-elsewhere is still running; wait for it to finish (wait_run) before continuing it."
+        "continue_run",
+        "Run live-elsewhere has no final result yet: it is still running in another Dobby server, or that server "
+        "died and left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is "
+        "running, wait for it with wait_run, then continue it.",
     )
 
 
@@ -593,6 +596,9 @@ def test_the_runner_refuses_follow_ups_a_kept_session_never_allows(
     else:
         with pytest.raises(InvocationValidationError, match=refused):
             world.runner.prepare(tool, request, follow_up=follow_up)
+        # Refused before anything exists: no run directory without a request.json or result.json.
+        runs = world.repo / ".dobby" / "runs"
+        assert not runs.exists() or list(runs.iterdir()) == []
     # Without a follow-up the same request is a new run as before.
     assert world.runner.prepare(tool, request).parent_task_id is None
 

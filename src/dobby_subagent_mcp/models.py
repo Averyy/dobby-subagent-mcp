@@ -516,8 +516,9 @@ class RunCost(BaseModel):
         default=False,
         description=(
             "True when another run on the same provider in this Dobby server overlapped this one's measurement, so "
-            "used_percent includes its use. Use of the account elsewhere, such as another Dobby server or your own "
-            "Codex or agy sessions, is not detected."
+            "used_percent includes its use. Only a run that started its worker counts: one that failed its checks "
+            "first used nothing. Use of the account elsewhere, such as another Dobby server or your own Codex or "
+            "agy sessions, is not detected."
         ),
     )
 
@@ -530,7 +531,10 @@ class IsolationDetails(BaseModel):
         )
     )
     branch: str | None = Field(
-        description="dobby/<task_id>, checked out in the worktree; null when Dobby removed it."
+        description=(
+            "dobby/<task_id>, checked out in the worktree; null when Dobby deleted it. It is still named, with a null "
+            "worktree_path, when Dobby removed the worktree but could not delete the branch (a warning says why)."
+        )
     )
     start_commit: str = Field(description="The commit the worktree and branch started from.")
 

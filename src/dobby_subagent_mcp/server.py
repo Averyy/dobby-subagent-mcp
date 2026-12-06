@@ -275,7 +275,7 @@ CONTINUE_RUN_DESCRIPTION = (
     f"run's session is kept for {RETAINED_SESSION_TTL_SECONDS // 3600} hours after the run ends (get_run and "
     "list_runs show continuable_until). Any Dobby server can continue it, any number of times. Each follow-up "
     "starts from that run's own session, so follow-ups of the same run never see each other. These runs cannot be "
-    "continued: a Gemini run, one still running, one that was cancelled, a multi-agent review, a danger=true run, "
+    "continued: a Gemini run, one still running (or left unfinished by a server that died), one that was cancelled, a multi-agent review, a danger=true run, "
     "a run that ended in sandbox_violation, and an isolated build (isolation='worktree'). A follow-up to build, validate or reverse_engineer sees the "
     "working tree as it is now, the earlier edits included, and its files_changed lists only its own changes."
 )
@@ -1027,7 +1027,7 @@ def _build_server(
             isolation=isolation,
             start_point=start_point,
         )
-        spec = runner.prepare(tool, request, warnings=usage_warnings)
+        spec = await runner.prepare_async(tool, request, warnings=usage_warnings)
         return background_runs.start(spec)
 
     @server.tool(name="continue_run", structured_output=True, description=CONTINUE_RUN_DESCRIPTION)
@@ -1072,7 +1072,7 @@ def _build_server(
             agents=record.agents,
             danger=False,
         )
-        spec = runner.prepare(
+        spec = await runner.prepare_async(
             record.tool,
             request,
             warnings=usage_warnings,

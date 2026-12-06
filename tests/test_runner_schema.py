@@ -1234,7 +1234,10 @@ async def test_runner_cancellation_terminates_spawned_process(
     async def fake_exec(*args, **kwargs):  # type: ignore[no-untyped-def]
         return process
 
+    streaming = asyncio.Event()
+
     async def fake_execute(*args, **kwargs):  # type: ignore[no-untyped-def]
+        streaming.set()
         await asyncio.sleep(3600)
         return (0, False, False)
 
@@ -1244,7 +1247,8 @@ async def test_runner_cancellation_terminates_spawned_process(
     task = asyncio.create_task(
         runner.run(ToolName.PLAN, _request(repo_root=str(repo_root), prompt="inspect", timeout_seconds=60))
     )
-    await asyncio.sleep(0)
+    # The request's checks run in a thread first, so the worker starts a few loop turns later.
+    await asyncio.wait_for(streaming.wait(), 60)
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
