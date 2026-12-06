@@ -10,6 +10,7 @@ cancel while they run leaves no run directory behind.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import subprocess
 import threading
 from pathlib import Path
@@ -181,3 +182,13 @@ async def test_prepare_async_resolves_what_prepare_does(repo: Path) -> None:
     assert asynchronous.isolation.start_commit == sync.isolation.start_commit
     assert asynchronous.artifacts.run_dir != sync.artifacts.run_dir
     assert asynchronous.sandbox_roots == [asynchronous.isolation.worktree]
+
+
+def test_a_checked_request_cannot_be_changed_after_the_check(repo: Path) -> None:
+    checked = _runner().check_request(ToolName.REVIEW, _request(repo))
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        checked.start_commit = "elsewhere"  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        checked.review_scope = None  # type: ignore[misc]
+    assert checked.repo_root == repo

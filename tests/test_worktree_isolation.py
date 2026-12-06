@@ -8,6 +8,7 @@ directory its ``-C`` names.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import os
@@ -553,6 +554,16 @@ def test_creating_and_removing_a_worktree_changes_nothing_another_run_compares(t
     assert remove_worktree(isolation, identity) == WorktreeRemoval()
     assert config_identity() == before
     assert _protected_path_fingerprints(repo, [repo]) == fingerprints
+
+
+def test_a_worktree_removal_is_a_fixed_record_of_what_stayed() -> None:
+    removal = WorktreeRemoval("could not remove it", branch_kept=True)
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        removal.issue = None  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        removal.branch_kept = False  # type: ignore[misc]
+    assert removal == WorktreeRemoval("could not remove it", branch_kept=True)
 
 
 # ------------------------------------------------------------------ removing it

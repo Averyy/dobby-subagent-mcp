@@ -6,8 +6,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import threading
+import time
+from contextlib import suppress
+from typing import IO
 
 import pytest
+from stop_harness import kill_group_quietly, pid_alive, wait_for
 
 from dobby_subagent_mcp.backends.codex.command import build_codex_command
 from dobby_subagent_mcp.models import InvocationRequest, ToolName
@@ -142,8 +148,7 @@ def test_fork_finds_a_kept_rollout_in_a_fresh_codex_home(codex_binary: str, tmp_
 
     No credentials and a model provider at a closed local port: the fork
     must get past finding the session (`Session not found` otherwise) and
-    start its new thread, then fail on the unreachable provider, spending no
-    quota.
+    start its new thread; the unreachable provider then spends no quota.
     """
     home = tmp_path / "codex-home"
     shutil.copytree(_FIXTURE_SESSIONS, home / "sessions")
@@ -161,21 +166,98 @@ def test_fork_finds_a_kept_rollout_in_a_fresh_codex_home(codex_binary: str, tmp_
         'wire_api="responses",request_max_retries=0,stream_max_retries=0}'
     )
 
-    forked = subprocess.run(
+    stdout, stderr = _run_until_thread_started(
         [codex_binary, "exec", "-C", str(repo_root), "--color", "never", "-s", "read-only", "--json",
          "--skip-git-repo-check", "-c", provider, "-c", 'model_provider="unreachable"',
          "fork", _FIXTURE_SESSION, "-"],
-        input="say hello", capture_output=True, text=True, timeout=180, env=env,
+        env=env, prompt="say hello", seconds=180,
     )
 
-    output = forked.stdout + forked.stderr
+    output = stdout + stderr
     assert "Session not found" not in output, output
     started = [
         event["thread_id"]
-        for event in map(_json_or_none, forked.stdout.splitlines())
+        for event in map(_json_or_none, stdout.splitlines())
         if isinstance(event, dict) and event.get("type") == "thread.started"
     ]
     assert started and started[0] != _FIXTURE_SESSION, output
+
+
+def _run_until_thread_started(
+    argv: list[str], *, env: dict[str, str], prompt: str, seconds: float
+) -> tuple[str, str]:
+    """Run codex until its JSON stream announces the new thread or it exits, then stop its whole group.
+
+    From 0.174, codex answers a provider it cannot reach with "Reconnecting...
+    waiting for network" for as long as it runs, whatever the retry settings,
+    so waiting for it to exit would only ever time out.
+    """
+    process = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        start_new_session=True,
+    )
+    lines: dict[str, list[str]] = {"stdout": [], "stderr": []}
+    started = threading.Event()
+
+    def pump(name: str, stream: IO[str]) -> None:
+        for line in stream:
+            lines[name].append(line)
+            event = _json_or_none(line) if name == "stdout" else None
+            if isinstance(event, dict) and event.get("type") == "thread.started":
+                started.set()
+
+    assert process.stdout is not None and process.stderr is not None
+    pumps = [
+        threading.Thread(target=pump, args=(name, stream), daemon=True)
+        for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))
+    ]
+    try:
+        for thread in pumps:
+            thread.start()
+        assert process.stdin is not None
+        with suppress(BrokenPipeError):  # codex may exit before it reads the prompt
+            process.stdin.write(prompt)
+            process.stdin.close()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not started.is_set() and process.poll() is None:
+            time.sleep(0.05)
+    finally:
+        kill_group_quietly(process.pid)
+        process.wait()
+        for thread in pumps:
+            thread.join(timeout=10)
+    return "".join(lines["stdout"]), "".join(lines["stderr"])
+
+
+def test_the_fork_helper_stops_a_codex_that_keeps_waiting_for_the_network() -> None:
+    waiting = (
+        "import json, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+        "print(json.dumps({'type': 'pid', 'pid': child.pid}), flush=True)\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'new-thread'}), flush=True)\n"
+        "print('Reconnecting... waiting for network', file=sys.stderr, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    began = time.monotonic()
+
+    stdout, stderr = _run_until_thread_started([sys.executable, "-c", waiting], env=dict(os.environ), prompt="hi", seconds=120)
+
+    assert time.monotonic() - began < 100
+    events = [_json_or_none(line) for line in stdout.splitlines()]
+    assert {"type": "thread.started", "thread_id": "new-thread"} in events
+    assert "Reconnecting" in stderr
+    pids = [event["pid"] for event in events if isinstance(event, dict) and event.get("type") == "pid"]
+    assert len(pids) == 1
+    wait_for(lambda: not pid_alive(pids[0]), 30)
+
+
+def test_the_fork_helper_returns_what_a_codex_that_exits_wrote() -> None:
+    failing = "import sys; print('Session not found: x', file=sys.stderr); sys.exit(1)"
+
+    stdout, stderr = _run_until_thread_started([sys.executable, "-c", failing], env=dict(os.environ), prompt="hi", seconds=120)
+
+    assert stdout == ""
+    assert stderr == "Session not found: x\n"
 
 
 def _json_or_none(line: str) -> object:
