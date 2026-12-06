@@ -3712,6 +3712,6 @@ async def test_a_direct_gemini_run_counts_the_results_usage(
     response = await create_runner().run(ToolName.PLAN, _request(repo))
 
     assert response.status == RunStatus.SUCCESS
-    assert (response.cost.tokens, response.cost.tokens_complete) == (tokens, complete)
+    assert (response.run_usage.tokens, response.run_usage.tokens_complete) == (tokens, complete)
     # This runner has no usage service, so the run's share of the limits is not measured.
-    assert response.cost.usage_note == "Dobby had no reading of Gemini's usage from just before the run."
+    assert response.run_usage.note == "Dobby had no reading of Gemini's usage from just before the run."

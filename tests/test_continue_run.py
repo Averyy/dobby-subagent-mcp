@@ -209,19 +209,19 @@ async def test_a_follow_ups_cost_counts_its_own_session_not_the_restored_one(
         "FAKE_FORK_ROLLOUT_TOKENS", json.dumps({"input_tokens": 70, "cached_input_tokens": 60, "output_tokens": 7})
     )
     parent = await world.parent()
-    parent_cost = (await world.call("get_run", {"repo_root": str(world.repo), "task_id": parent})).result.cost
+    parent_cost = (await world.call("get_run", {"repo_root": str(world.repo), "task_id": parent})).result.run_usage
     assert parent_cost.tokens == TokenUsage(input_tokens=500, cached_input_tokens=400, output_tokens=50)
     assert parent_cost.tokens_complete is True
 
     handle = await world.follow(parent)
     lookup = await world.finish(handle.task_id)
 
-    # The continued run's rollout was in the follow-up's CODEX_HOME at launch, and is not its cost.
+    # The continued run's rollout was in the follow-up's CODEX_HOME at launch, and is not its usage.
     assert worker_state(_run_dir(world, handle.task_id))["fork_rollouts"]
     # The fork's own rollout ends on the continued session's total plus its own use, as Codex's does.
     assert _rollout_total(handle.task_id) == {"input_tokens": 570, "cached_input_tokens": 460, "output_tokens": 57}
-    assert lookup.result.cost.tokens == TokenUsage(input_tokens=70, cached_input_tokens=60, output_tokens=7)
-    assert lookup.result.cost.tokens_complete is True
+    assert lookup.result.run_usage.tokens == TokenUsage(input_tokens=70, cached_input_tokens=60, output_tokens=7)
+    assert lookup.result.run_usage.tokens_complete is True
 
 
 @pytest.mark.asyncio
@@ -242,7 +242,7 @@ async def test_a_follow_ups_cost_never_adds_its_ancestry_again_down_a_chain(
         monkeypatch.setenv("FAKE_FORK_ROLLOUT_TOKENS", json.dumps(own))
         handle = await world.follow(previous)
         lookup = await world.finish(handle.task_id)
-        costs.append((lookup.result.cost.tokens, lookup.result.cost.tokens_complete))
+        costs.append((lookup.result.run_usage.tokens, lookup.result.run_usage.tokens_complete))
         previous = handle.task_id
 
     # Each one's total holds every ancestor's; each reports only what it used itself.
@@ -261,14 +261,14 @@ async def test_a_follow_up_of_a_run_whose_total_is_unknown_reports_no_tokens(
     # The continued run's rollout holds no total, so what the fork inherited cannot be taken off.
     monkeypatch.setenv("FAKE_FORK_ROLLOUT_TOKENS", json.dumps({"input_tokens": 70, "output_tokens": 7}))
     parent = await world.parent()
-    parent_cost = (await world.call("get_run", {"repo_root": str(world.repo), "task_id": parent})).result.cost
+    parent_cost = (await world.call("get_run", {"repo_root": str(world.repo), "task_id": parent})).result.run_usage
     assert parent_cost.tokens == TokenUsage(input_tokens=1, cached_input_tokens=0, output_tokens=1)  # from the stream
 
     handle = await world.follow(parent)
     lookup = await world.finish(handle.task_id)
 
     assert lookup.status.value == "success"
-    assert lookup.result.cost.tokens is None and lookup.result.cost.tokens_complete is False
+    assert lookup.result.run_usage.tokens is None and lookup.result.run_usage.tokens_complete is False
 
 
 @pytest.mark.asyncio

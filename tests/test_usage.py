@@ -840,15 +840,15 @@ def test_a_codex_run_reports_what_it_cost_and_leaves_a_fresh_reading(harness, tm
 
     assert result["status"] == "success", result
     assert ledger.read_text(encoding="utf-8") == "codex\n"
-    cost = result["cost"]
-    assert cost["usage_windows"][0] == {
+    run_usage = result["run_usage"]
+    assert run_usage["windows"][0] == {
         "window": "5h", "used_percent": 3, "remaining_percent": 87, "resets_at": usage_module._utc(resets),
     }
-    assert cost["usage_windows"][1]["used_percent"] == 0
+    assert run_usage["windows"][1]["used_percent"] == 0
     # The fake writes no rollout, so the stream's turn.completed is counted.
-    assert cost["tokens"] == {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": None}
-    assert (cost["tokens_complete"], cost["usage_note"], cost["concurrent_runs"]) == (True, None, False)
-    assert persisted["cost"] == cost == looked_up["cost"]
+    assert run_usage["tokens"] == {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": None}
+    assert (run_usage["tokens_complete"], run_usage["note"], run_usage["concurrent_runs"]) == (True, None, False)
+    assert persisted["run_usage"] == run_usage == looked_up["run_usage"]
     # The reading taken after the run, not the one from before it, though that is under a minute old.
     assert listed["providers"][0]["usage"]["windows"][0]["remaining_percent"] == 87
 
@@ -867,14 +867,14 @@ def test_a_gemini_run_reports_what_it_cost(harness, tmp_path: Path) -> None:  # 
     listed = server.result(server.call("list_models", {"provider": "gemini"}))
 
     assert result["status"] == "success", result
-    cost = result["cost"]
-    assert [(w["window"], w["used_percent"], w["remaining_percent"]) for w in cost["usage_windows"]] == [
+    run_usage = result["run_usage"]
+    assert [(w["window"], w["used_percent"], w["remaining_percent"]) for w in run_usage["windows"]] == [
         ("weekly", 0, 100), ("5h", 4, 86),
     ]
     # agy's input count leaves out its cache reads.
-    assert cost["tokens"] == {"input_tokens": 7, "cached_input_tokens": 4, "output_tokens": 2, "reasoning_tokens": 1}
-    assert (cost["tokens_complete"], cost["usage_note"], cost["concurrent_runs"]) == (True, None, False)
-    assert persisted["cost"] == cost == looked_up["cost"]
+    assert run_usage["tokens"] == {"input_tokens": 7, "cached_input_tokens": 4, "output_tokens": 2, "reasoning_tokens": 1}
+    assert (run_usage["tokens_complete"], run_usage["note"], run_usage["concurrent_runs"]) == (True, None, False)
+    assert persisted["run_usage"] == run_usage == looked_up["run_usage"]
     assert listed["providers"][0]["usage"]["windows"][1]["remaining_percent"] == 86
 
 
@@ -904,23 +904,23 @@ def test_the_docs_restate_the_usage_threshold_and_cache_time() -> None:
     assert "cached 1 min" in llms and "under 10% left runs with a warning" in llms
 
 
-def test_the_docs_describe_what_a_run_cost() -> None:
+def test_the_docs_describe_what_a_run_used() -> None:
     root = Path(__file__).resolve().parents[1]
     readme = (root / "README.md").read_text(encoding="utf-8")
     llms = (root / "llms.txt").read_text(encoding="utf-8")
 
     assert usage_module.USAGE_AFTER_RUN_WAIT_SECONDS == 10
     for document in (readme, llms):
-        assert "`cost`" in document and "whole percents" in document
+        assert "`run_usage`" in document and "whole percents" in document
     assert "at most 10 seconds" in readme
     assert "refreshed right after each run" in llms
     server = server_module.create_server(catalogs=static_catalogs(), usage=_service(None))
     assert (
-        "carries a warning. Every worker response's cost reports the tokens the run used and the share of each "
-        "usage window it took, in whole percents." in server.instructions
+        "carries a warning. Every worker response's run_usage reports how much of each usage window the run took, "
+        "in whole percents, and the tokens behind it; it is usage, not money." in server.instructions
     )
     plan_output = {tool.name: tool for tool in server._tool_manager.list_tools()}["plan"].output_schema
-    assert set(plan_output["$defs"]["RunCost"]["properties"]) == {
-        "tokens", "tokens_complete", "usage_windows", "usage_note", "concurrent_runs",
+    assert set(plan_output["$defs"]["RunUsage"]["properties"]) == {
+        "tokens", "tokens_complete", "windows", "note", "concurrent_runs",
     }
-    assert "cost" in plan_output["properties"]
+    assert "run_usage" in plan_output["properties"]

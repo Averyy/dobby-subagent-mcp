@@ -1,4 +1,4 @@
-"""A run's cost as the runner measures it: the usage reading before and after the worker, and its tokens.
+"""A run's usage as the runner measures it: the usage reading before and after the worker, and its tokens.
 
 The worker is a fake process and the usage service a real one with scripted
 readings, so each way a measurement can go is pinned without a provider.
@@ -21,13 +21,13 @@ from dobby_subagent_mcp.models import (
     InvocationRequest,
     Provider,
     ProviderUsage,
-    RunCost,
+    RunUsage,
     StopReason,
     TokenUsage,
     ToolName,
     ToolResponse,
     UsageWindow,
-    UsageWindowCost,
+    RunUsageWindow,
 )
 from dobby_subagent_mcp.repo_state import _build_repo_snapshot
 from dobby_subagent_mcp.review_agents import review_agent_assets_root
@@ -52,8 +52,8 @@ AFTER = ProviderUsage(
              UsageWindow(window="weekly", remaining_percent=50, resets_at=RESETS)]
 )
 MEASURED = [
-    UsageWindowCost(window="5h", used_percent=3, remaining_percent=87, resets_at=RESETS),
-    UsageWindowCost(window="weekly", used_percent=0, remaining_percent=50, resets_at=RESETS),
+    RunUsageWindow(window="5h", used_percent=3, remaining_percent=87, resets_at=RESETS),
+    RunUsageWindow(window="weekly", used_percent=0, remaining_percent=50, resets_at=RESETS),
 ]
 
 
@@ -167,15 +167,15 @@ async def test_a_run_reports_its_tokens_and_the_share_of_each_window_it_used(
 
     response = await _runner(service).run(ToolName.PLAN, _request(repo))
 
-    assert response.cost == RunCost(
+    assert response.run_usage == RunUsage(
         tokens=TokenUsage(input_tokens=40, cached_input_tokens=10, output_tokens=6),
         tokens_complete=True,
-        usage_windows=MEASURED,
-        usage_note=None,
+        windows=MEASURED,
+        note=None,
         concurrent_runs=False,
     )
     assert loader.calls == 2
-    assert _persisted(response)["cost"] == response.cost.model_dump(mode="json")
+    assert _persisted(response)["run_usage"] == response.run_usage.model_dump(mode="json")
     # The reading after the run is cached: the next check needs no new one.
     assert service.get(Provider.CODEX) == AFTER and loader.calls == 2
 
@@ -186,8 +186,8 @@ async def test_a_run_with_no_token_report_counts_nothing(repo: Path, monkeypatch
 
     response = await _runner(_checked(_Readings(BEFORE, AFTER))).run(ToolName.PLAN, _request(repo))
 
-    assert (response.cost.tokens, response.cost.tokens_complete) == (None, False)
-    assert response.cost.usage_windows == MEASURED
+    assert (response.run_usage.tokens, response.run_usage.tokens_complete) == (None, False)
+    assert response.run_usage.windows == MEASURED
 
 
 @pytest.mark.asyncio
@@ -212,11 +212,11 @@ async def test_without_a_good_reading_from_before_the_run_nothing_is_measured(
 
     response = await _runner(service).run(ToolName.PLAN, _request(repo))
 
-    assert (response.cost.usage_windows, response.cost.usage_note) == (None, note)
+    assert (response.run_usage.windows, response.run_usage.note) == (None, note)
     # Never read again after the run.
     assert (loader.calls if loader is not None else 0) == calls
     # The tokens are reported all the same.
-    assert response.cost.tokens == TokenUsage(input_tokens=40, cached_input_tokens=10, output_tokens=6)
+    assert response.run_usage.tokens == TokenUsage(input_tokens=40, cached_input_tokens=10, output_tokens=6)
 
 
 @pytest.mark.asyncio
@@ -235,7 +235,7 @@ async def test_a_failed_reading_after_the_run_is_explained(
 
     response = await _runner(_checked(loader)).run(ToolName.PLAN, _request(repo))
 
-    assert (response.cost.usage_windows, response.cost.usage_note) == (None, note)
+    assert (response.run_usage.windows, response.run_usage.note) == (None, note)
     assert loader.calls == 2
 
 
@@ -262,8 +262,8 @@ async def test_a_slow_reading_after_the_run_is_not_waited_for_but_still_cached(
     finally:
         release.set()
 
-    assert response.cost.usage_windows is None
-    assert response.cost.usage_note == "Codex's usage reading after the run took longer than 0.01 seconds."
+    assert response.run_usage.windows is None
+    assert response.run_usage.note == "Codex's usage reading after the run took longer than 0.01 seconds."
     reading = await asyncio.to_thread(wait_for, lambda: service.reading(Provider.CODEX), 30)
     assert reading.usage == AFTER
 
@@ -283,9 +283,9 @@ async def test_a_timed_out_run_is_measured_but_its_tokens_are_a_lower_bound(
     response = await _runner(_checked(_Readings(BEFORE, AFTER))).run(ToolName.PLAN, _request(repo))
 
     assert response.stop_reason == StopReason.TIMEOUT
-    assert response.cost.tokens == TokenUsage(input_tokens=40, cached_input_tokens=10, output_tokens=6)
-    assert response.cost.tokens_complete is False
-    assert response.cost.usage_windows == MEASURED
+    assert response.run_usage.tokens == TokenUsage(input_tokens=40, cached_input_tokens=10, output_tokens=6)
+    assert response.run_usage.tokens_complete is False
+    assert response.run_usage.windows == MEASURED
 
 
 @pytest.mark.asyncio
@@ -322,7 +322,7 @@ async def test_a_run_cancelled_while_its_usage_is_read_is_not_held_and_reports_n
     (run_dir,) = (repo / ".dobby" / "runs").iterdir()
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
     assert result["stop_reason"] == "cancelled" and result["result_state"] == "final"
-    assert result["cost"] is None
+    assert result["run_usage"] is None
 
 
 @pytest.mark.asyncio
@@ -338,7 +338,7 @@ async def test_a_run_whose_cli_check_fails_reports_no_cost_and_reads_nothing(
     response = await _runner(_checked(loader)).run(ToolName.PLAN, _request(repo))
 
     assert response.summary == "codex-cli 0.1 is too old"
-    assert response.cost is None and _persisted(response)["cost"] is None
+    assert response.run_usage is None and _persisted(response)["run_usage"] is None
     assert loader.calls == 1
 
 
@@ -368,5 +368,5 @@ async def test_rollouts_already_there_at_launch_are_left_out_of_the_run_tokens(
 
     response = await _runner(None).run(ToolName.PLAN, _request(repo))
 
-    assert response.cost.tokens == TokenUsage(input_tokens=500, cached_input_tokens=100, output_tokens=20, reasoning_tokens=4)
-    assert response.cost.tokens_complete is True
+    assert response.run_usage.tokens == TokenUsage(input_tokens=500, cached_input_tokens=100, output_tokens=20, reasoning_tokens=4)
+    assert response.run_usage.tokens_complete is True

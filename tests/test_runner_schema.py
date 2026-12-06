@@ -641,8 +641,8 @@ def test_a_result_written_before_costs_were_reported_reads_back_without_one() ->
 
     result = ToolResponse.model_validate(old)
 
-    assert result.cost is None
-    assert ToolResponse.model_validate_json(result.model_dump_json()).cost is None
+    assert result.run_usage is None
+    assert ToolResponse.model_validate_json(result.model_dump_json()).run_usage is None
 
 
 def test_ghidra_usage_mode_distinguishes_direct_helper_and_startup_only() -> None:

@@ -495,15 +495,15 @@ async def test_measuring_a_run_settles_it_and_reports_its_overlap(world) -> None
     try:
         _launch(runner, first)
         _launch(runner, second)
-        cost = await runner._run_cost(first, run_exit, WorkerOutcome(worker_result=None), None, "why")
-        assert (cost.concurrent_runs, cost.usage_note, first.settled) == (True, "why", True)
-        lone = await runner._run_cost(second, run_exit, WorkerOutcome(worker_result=None), None, None)
+        usage = await runner._run_usage(first, run_exit, WorkerOutcome(worker_result=None), None, "why")
+        assert (usage.concurrent_runs, usage.note, first.settled) == (True, "why", True)
+        lone = await runner._run_usage(second, run_exit, WorkerOutcome(worker_result=None), None, None)
         assert lone.concurrent_runs is True
         later = _register(runner, repo, "codex")
         _launch(runner, later)
         # Both earlier runs have settled: the newcomer overlaps neither.
         assert later.concurrent is False
-        assert (await runner._run_cost(later, run_exit, WorkerOutcome(worker_result=None), None, None)).concurrent_runs is False
+        assert (await runner._run_usage(later, run_exit, WorkerOutcome(worker_result=None), None, None)).concurrent_runs is False
     finally:
         _unregister_all(runner)
 

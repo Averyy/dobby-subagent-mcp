@@ -36,7 +36,7 @@ from dobby_subagent_mcp.models import (
     ResolvedInvocation,
     ReviewAgent,
     ReviewDetails,
-    RunCost,
+    RunUsage,
     RunStatus,
     StopReason,
     TokenUsage,
@@ -431,26 +431,26 @@ async def test_a_provider_stop_reason_survives_unless_dobby_stopped_the_run(tmp_
     ],
 )
 async def test_cost_is_reported_as_it_is_and_never_judges_the_run(tmp_path: Path, outcome: WorkerOutcome) -> None:
-    cost = RunCost(
+    run_usage = RunUsage(
         tokens=TokenUsage(input_tokens=5, cached_input_tokens=1, output_tokens=2, reasoning_tokens=None),
         tokens_complete=False,
-        usage_note="Codex reports no usage limits for this sign-in.",
+        note="Codex reports no usage limits for this sign-in.",
         concurrent_runs=True,
     )
     spec = _spec(tmp_path)
 
-    with_cost = await finalize_run(
+    with_usage = await finalize_run(
         spec, _run(), outcome, write_guard=GUARD, baseline=_snapshot(), after=_snapshot(), baseline_dirty_contents={},
-        cost=cost,
+        run_usage=run_usage,
     )
     without = await _finalize(spec, outcome)
 
-    assert with_cost.cost == cost and without.cost is None
-    assert with_cost.model_dump(exclude={"cost", "duration_ms"}) == without.model_dump(exclude={"cost", "duration_ms"})
+    assert with_usage.run_usage == run_usage and without.run_usage is None
+    assert with_usage.model_dump(exclude={"run_usage", "duration_ms"}) == without.model_dump(exclude={"run_usage", "duration_ms"})
 
 
 def test_a_run_without_a_worker_result_has_no_cost(tmp_path: Path) -> None:
-    assert blocked_response(_spec(tmp_path), "stopped", stop_reason=StopReason.CANCELLED).cost is None
+    assert blocked_response(_spec(tmp_path), "stopped", stop_reason=StopReason.CANCELLED).run_usage is None
 
 
 @pytest.mark.asyncio

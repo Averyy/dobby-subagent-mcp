@@ -3,7 +3,7 @@
 Codex reports them through ``codex app-server`` (``account/read``, then
 ``account/rateLimits/read``) for a ChatGPT sign-in; ``agy usage --json``
 reports Gemini's. Both have a 5-hour and a weekly window. Readings are
-cached for ``USAGE_TTL_SECONDS``. A run's ``cost`` compares the reading its
+cached for ``USAGE_TTL_SECONDS``. A run's ``run_usage`` compares the reading its
 check used with a fresh one taken right after its worker exits.
 
 Only a limit the provider reports as used up refuses a run, before any

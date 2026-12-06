@@ -447,7 +447,7 @@ def create_usage() -> UsageService:
 
 
 def create_runner(usage: UsageService | None = None) -> DobbyRunner:
-    """The runner; with ``usage``, each run's cost also measures its share of the provider's limits."""
+    """The runner; with ``usage``, each run's ``run_usage`` also measures its share of the provider's limits."""
     assets_root = _assets_root()
     return DobbyRunner(
         prompts_root=assets_root / "prompts",
@@ -633,7 +633,7 @@ def _build_server(
 ) -> tuple[MCPServer, DobbyRunner, BackgroundRunManager]:
     """The server, with the runner and background-run manager that shutdown needs to stop its runs."""
     catalogs = catalogs or create_catalogs()
-    # Before the runner, which reads it to measure each run's cost.
+    # Before the runner, which reads it to measure each run's usage.
     usage = usage or create_usage()
     runner = create_runner(usage)
     options = (
@@ -670,8 +670,8 @@ def _build_server(
             "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
             "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
             f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
-            "Every worker response's cost reports the tokens the run used and the share of each usage window it "
-            "took, in whole percents. "
+            "Every worker response's run_usage reports how much of each usage window the run took, in whole "
+            "percents, and the tokens behind it; it is usage, not money. "
             "Pass base to review (a git ref such as origin/main, or HEAD for uncommitted changes only) to review "
             "only what changed; every reviewer gets the changed files and a bounded diff from Dobby. "
             # Read-only tools only: two mutating runs in one worktree would

@@ -10,7 +10,7 @@ seconds before answering.
 ``FAKE_IGNORE_TERM=1`` makes the worker and its grandchild ignore SIGTERM, so
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
 The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
-used and ``FAKE_GEMINI_REMAINING`` of Gemini's left; the run-cost knobs below
+used and ``FAKE_GEMINI_REMAINING`` of Gemini's left; the run-usage knobs below
 make each finished worker run use some more.
 
 continue_run: ``FAKE_SESSION_ID`` makes a Codex run report that thread id and
@@ -54,7 +54,7 @@ RESULT = {
 }
 
 
-# ---------------------------------------------------------------- run-cost knobs
+# ---------------------------------------------------------------- run-usage knobs
 # All unset by default. ``FAKE_USAGE_LEDGER`` names a file each worker run
 # appends a line to when it exits normally; the usage probes then report
 # ``FAKE_CODEX_RUN_PERCENT`` more of Codex's 5-hour window used, and
@@ -92,7 +92,7 @@ GEMINI_RUN_FRACTION = float(os.environ.get("FAKE_GEMINI_RUN_FRACTION", "0"))
 AGY_RESULT_USAGE = {
     "input_tokens": 3, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 4, "total_tokens": 5,
 }
-# ---------------------------------------------------------------- end of run-cost knobs
+# ---------------------------------------------------------------- end of run-usage knobs
 
 
 def _probe_pause() -> None:

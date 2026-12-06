@@ -23,7 +23,7 @@ from dobby_subagent_mcp.models import (
     RepoSnapshot,
     ResolvedInvocation,
     ResultArtifactState,
-    RunCost,
+    RunUsage,
     RunStatus,
     StopReason,
     ToolName,
@@ -347,11 +347,11 @@ async def finalize_run(
     baseline: RepoSnapshot,
     after: RepoSnapshot | None,
     baseline_dirty_contents: dict[str, str | None],
-    cost: RunCost | None = None,
+    run_usage: RunUsage | None = None,
 ) -> ToolResponse:
     """The response for a run whose worker ran. ``after`` is None when the post-run snapshot timed out.
 
-    ``cost`` is reported as it is: nothing here judges the run by it.
+    ``run_usage`` is reported as it is: nothing here judges the run by it.
     """
     mutating = spec.tool in MUTATING_TOOLS
     worker = outcome.worker_result
@@ -438,7 +438,7 @@ async def finalize_run(
         stop_reason=verdict.stop_reason,
         review_details=details,
         reverse_engineer_details=reverse_engineer_details_for_run(spec, events=outcome.events),
-        cost=cost,
+        run_usage=run_usage,
         isolation=current_isolation_details(spec),
         parent_task_id=spec.parent_task_id,
     )

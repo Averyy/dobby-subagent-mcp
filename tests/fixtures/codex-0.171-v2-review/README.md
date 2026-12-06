@@ -29,7 +29,7 @@ and the rollout agree and that the stream leaves out the reviewers.
 - Records that the review evidence does not read
   (`_is_consumed_rollout_record` is false) keep their keys and short values.
   The `token_count` events among them keep their numbers unchanged: a run's
-  `cost` sums the last `info.total_token_usage` in each rollout
+  `run_usage` sums the last `info.total_token_usage` in each rollout
   (`backends/codex/tokens.py`). Any string over 200 characters was
   replaced with `<omitted from fixture: N characters>`. That covers prompts,
   AGENTS.md text, skill lists, tool descriptions, command output with file
@@ -71,4 +71,4 @@ The fixture is static on purpose. Tests in
 `tests/test_codex_v2_compatibility.py` run it through the production
 evidence path, tamper with copies of it, and check that the synthetic
 rollout writer still models every field the parser reads from it.
-`tests/test_run_cost.py` counts its tokens.
+`tests/test_run_usage.py` counts its tokens.

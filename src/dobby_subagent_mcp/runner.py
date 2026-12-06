@@ -56,7 +56,7 @@ from dobby_subagent_mcp.models import (
     ResultArtifactState,
     ReviewScope,
     RunArtifacts,
-    RunCost,
+    RunUsage,
     StopReason,
     ToolName,
     ToolResponse,
@@ -101,7 +101,7 @@ from dobby_subagent_mcp.review_scope import (
     resolve_review_scope,
     write_review_scope,
 )
-from dobby_subagent_mcp.run_cost import window_costs
+from dobby_subagent_mcp.run_usage import window_usage
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
 from dobby_subagent_mcp.usage import _PROVIDER_NAMES, USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
 from dobby_subagent_mcp.worktrees import (
@@ -165,7 +165,7 @@ class ActiveRun:
     process: object | None = None
     # Why Dobby is stopping the run; the first reason given wins.
     stop_reason: str | None = None
-    # The provider's usage as the run's check read it, which its cost compares
+    # The provider's usage as the run's check read it, which its usage measurement compares
     # with a reading taken after the worker exits; None when there was none.
     usage_before: UsageReading | None = None
     # Another run on the same provider that launched its worker overlapped
@@ -211,7 +211,7 @@ class DobbyRunner:
         self._active: dict[str, ActiveRun] = {}
         self._active_lock = threading.Lock()
         self._finalize_lock = threading.Lock()
-        # The server's usage readings, for each run's cost; without it no
+        # The server's usage readings, for each run's usage; without it no
         # run measures what it used of its provider's limits.
         self._usage = usage
 
@@ -741,7 +741,7 @@ class DobbyRunner:
         plan = backend.launch(spec, runtime, rendered, prompt_text)
         run_exit = await self._launch(spec, plan, started, deadline, io_label=backend.io_label, event_sink=event_sink)
         # Started now, so the reading overlaps reading the run and verifying it.
-        usage_after, usage_note = self._start_usage_reading(active_run, spec)
+        usage_after, note = self._start_usage_reading(active_run, spec)
 
         # Off the loop: the logs can be hundreds of MB.
         stdout, stderr, read_issues = await asyncio.to_thread(_read_worker_logs, spec.artifacts)
@@ -753,7 +753,7 @@ class DobbyRunner:
         after = await _post_run_snapshot(
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
-        cost = await self._run_cost(active_run, run_exit, outcome, usage_after, usage_note)
+        run_usage = await self._run_usage(active_run, run_exit, outcome, usage_after, note)
         response = await finalize_run(
             spec,
             run_exit,
@@ -762,7 +762,7 @@ class DobbyRunner:
             baseline=baseline,
             after=after,
             baseline_dirty_contents=baseline_dirty_contents,
-            cost=cost,
+            run_usage=run_usage,
         )
         return await self._settle_worktree(spec, response, after)
 
@@ -784,15 +784,15 @@ class DobbyRunner:
             return None, f"Dobby could not read {name}'s usage before the run ({before.usage.error})."
         return asyncio.create_task(asyncio.to_thread(self._usage.refresh, spec.provider)), None
 
-    async def _run_cost(
+    async def _run_usage(
         self,
         active_run: ActiveRun,
         run_exit: RunExit,
         outcome: WorkerOutcome,
         usage_after: asyncio.Task | None,
-        usage_note: str | None,
-    ) -> RunCost:
-        """What the run cost. Only this waits for the post-run reading, and never for long.
+        note: str | None,
+    ) -> RunUsage:
+        """What the run used. Only this waits for the post-run reading, and never for long.
 
         A reading still going when the wait ends finishes on its own and
         refreshes the cache; a cancel never waits for it.
@@ -803,28 +803,28 @@ class DobbyRunner:
             done, _pending = await asyncio.wait({usage_after}, timeout=USAGE_AFTER_RUN_WAIT_SECONDS)
             after = usage_after.result() if done else None
             if not done:
-                usage_note = (
+                note = (
                     f"{name}'s usage reading after the run took longer than {USAGE_AFTER_RUN_WAIT_SECONDS:g} seconds."
                 )
             elif after is None:
-                usage_note = f"{name} reported no usage limits after the run."
+                note = f"{name} reported no usage limits after the run."
             elif after.error is not None:
-                usage_note = f"Dobby could not read {name}'s usage after the run ({after.error})."
+                note = f"Dobby could not read {name}'s usage after the run ({after.error})."
             else:
                 # The reading started only after a good one from before the run.
                 before = active_run.usage_before.usage  # type: ignore[union-attr]
-                windows = window_costs(before, after, datetime.now(timezone.utc))  # type: ignore[arg-type]
+                windows = window_usage(before, after, datetime.now(timezone.utc))  # type: ignore[arg-type]
         with self._active_lock:
             # Settled together with the read, so a run registered from now on
             # is not counted as overlapping this measurement.
             concurrent = active_run.concurrent
             active_run.settled = True
-        return RunCost(
+        return RunUsage(
             tokens=outcome.tokens,
             # A worker Dobby stopped never reports its last request.
             tokens_complete=outcome.tokens_complete and not run_exit.interrupted,
-            usage_windows=windows,
-            usage_note=usage_note,
+            windows=windows,
+            note=note,
             concurrent_runs=concurrent,
         )
 

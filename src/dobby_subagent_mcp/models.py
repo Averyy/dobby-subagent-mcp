@@ -468,7 +468,7 @@ class TokenUsage(BaseModel):
     )
 
 
-class UsageWindowCost(BaseModel):
+class RunUsageWindow(BaseModel):
     window: str = Field(description="The limit's window: `5h`, `weekly`, or its length.")
     used_percent: int | None = Field(
         default=None,
@@ -484,35 +484,22 @@ class UsageWindowCost(BaseModel):
     )
 
 
-class RunCost(BaseModel):
-    tokens: TokenUsage | None = Field(
+class RunUsage(BaseModel):
+    """What a run used of the provider's subscription limits. Usage, never money: only an API key has a price."""
+
+    windows: list[RunUsageWindow] | None = Field(
         default=None,
         description=(
-            "Tokens the run used, a multi-agent review's reviewers included and a continue_run follow-up's own use "
-            "only, never the continued run's; null when the provider reported none, or when a follow-up's inherited "
-            "total could not be taken off."
+            "How much of each of the provider's usage windows the run used: the main figure on a subscription. It "
+            "compares Dobby's reading before the run, at most a minute old, with a fresh one taken right after it. "
+            "Null when not measured; note says why. The readings are account-wide, so other use of the same account "
+            "in that time counts too."
         ),
     )
-    tokens_complete: bool = Field(
-        default=False,
-        description=(
-            "False when part of the run could not be counted, so tokens is a lower bound: a run stopped on timeout "
-            "or stall, whose last request is never reported; a session or reviewer whose usage could not be read; "
-            "or a Gemini run stopped before agy's final result."
-        ),
-    )
-    usage_windows: list[UsageWindowCost] | None = Field(
+    note: str | None = Field(
         default=None,
         description=(
-            "How much of each of the provider's usage windows the run used. It compares Dobby's reading before the "
-            "run, at most a minute old, with a fresh one taken right after it. Null when not measured; usage_note "
-            "says why. The readings are account-wide, so other use of the same account in that time counts too."
-        ),
-    )
-    usage_note: str | None = Field(
-        default=None,
-        description=(
-            "Why usage_windows is null: the provider reports no limits for this sign-in (a Codex API key), a reading "
+            "Why windows is null: the provider reports no limits for this sign-in (a Codex API key), a reading "
             "failed or took too long, or Dobby had no reading from just before the run."
         ),
     )
@@ -523,6 +510,22 @@ class RunCost(BaseModel):
             "used_percent includes its use. Only a run that started its worker counts: one that failed its checks "
             "first used nothing. Use of the account elsewhere, such as another Dobby server or your own Codex or "
             "agy sessions, is not detected."
+        ),
+    )
+    tokens: TokenUsage | None = Field(
+        default=None,
+        description=(
+            "Tokens the run used, to size it rather than to bill it: a multi-agent review's reviewers included and a "
+            "continue_run follow-up's own use only, never the continued run's; null when the provider reported none, "
+            "or when a follow-up's inherited total could not be taken off."
+        ),
+    )
+    tokens_complete: bool = Field(
+        default=False,
+        description=(
+            "False when part of the run could not be counted, so tokens is a lower bound: a run stopped on timeout "
+            "or stall, whose last request is never reported; a session or reviewer whose usage could not be read; "
+            "or a Gemini run stopped before agy's final result."
         ),
     )
 
@@ -588,12 +591,13 @@ class ToolResponse(BaseModel):
     reverse_engineer_details: ReverseEngineerDetails | None = Field(
         default=None, description="reverse_engineer only: whether and how Ghidra was used."
     )
-    cost: RunCost | None = Field(
+    run_usage: RunUsage | None = Field(
         default=None,
         description=(
-            "What the run cost: the tokens its model calls used and how much of each of the provider's usage "
-            "windows it took. Null when Dobby did not finish reading a launched worker: the run failed before "
-            "launch, was cancelled, or failed inside Dobby."
+            "What the run used of the provider's subscription limits: how much of each usage window it took, and "
+            "the tokens behind that. Usage, not money: only an API key has a price, and Dobby computes none. Null "
+            "when Dobby did not finish reading a launched worker: the run failed before launch, was cancelled, or "
+            "failed inside Dobby."
         ),
     )
     isolation: IsolationDetails | None = Field(

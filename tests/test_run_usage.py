@@ -1,4 +1,4 @@
-"""What a run cost: token counts from each provider, and the share of each usage window a run took."""
+"""What a run used: token counts from each provider, and the share of each usage window a run took."""
 
 from __future__ import annotations
 
@@ -24,12 +24,12 @@ from dobby_subagent_mcp.backends.codex.tokens import (
 from dobby_subagent_mcp.backends.gemini.results import agy_usage_tokens, read_outcome, transcript_tokens
 from dobby_subagent_mcp.models import (
     ProviderUsage,
-    RunCost,
+    RunUsage,
     TokenUsage,
     UsageWindow,
-    UsageWindowCost,
+    RunUsageWindow,
 )
-from dobby_subagent_mcp.run_cost import add_tokens, token_count, window_costs
+from dobby_subagent_mcp.run_usage import add_tokens, token_count, window_usage
 from dobby_subagent_mcp.usage import UsageReading
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -60,9 +60,9 @@ def test_adding_tokens_sums_every_part_and_reasoning_only_when_all_report_it() -
 
 
 def test_cost_defaults_say_nothing_was_counted_or_overlapped() -> None:
-    cost = RunCost()
+    usage = RunUsage()
 
-    assert (cost.tokens, cost.tokens_complete, cost.usage_windows, cost.usage_note, cost.concurrent_runs) == (
+    assert (usage.tokens, usage.tokens_complete, usage.windows, usage.note, usage.concurrent_runs) == (
         None, False, None, None, False,
     )
     assert WorkerOutcome(worker_result=None).tokens is None
@@ -587,9 +587,9 @@ def test_a_window_costs_what_was_left_before_minus_after() -> None:
     before = _usage(("5h", 90, LATER), ("weekly", 50, "2026-12-10T00:00:00Z"))
     after = _usage(("5h", 87, "2026-12-05T17:00:03Z"), ("weekly", 50, "2026-12-10T00:00:01Z"))
 
-    assert window_costs(before, after, NOW) == [
-        UsageWindowCost(window="5h", used_percent=3, remaining_percent=87, resets_at="2026-12-05T17:00:03Z"),
-        UsageWindowCost(window="weekly", used_percent=0, remaining_percent=50, resets_at="2026-12-10T00:00:01Z"),
+    assert window_usage(before, after, NOW) == [
+        RunUsageWindow(window="5h", used_percent=3, remaining_percent=87, resets_at="2026-12-05T17:00:03Z"),
+        RunUsageWindow(window="weekly", used_percent=0, remaining_percent=50, resets_at="2026-12-10T00:00:01Z"),
     ]
 
 
@@ -597,8 +597,8 @@ def test_more_left_after_or_a_window_missing_before_is_unmeasured() -> None:
     before = _usage(("5h", 80, LATER))
     after = _usage(("5h", 81, LATER), ("weekly", 70, None))
 
-    assert [cost.used_percent for cost in window_costs(before, after, NOW)] == [None, None]
-    assert [cost.remaining_percent for cost in window_costs(before, after, NOW)] == [81, 70]
+    assert [w.used_percent for w in window_usage(before, after, NOW)] == [None, None]
+    assert [w.remaining_percent for w in window_usage(before, after, NOW)] == [81, 70]
 
 
 @pytest.mark.parametrize(
@@ -610,7 +610,7 @@ def test_a_window_that_reset_during_the_run_is_unmeasured(reset_offset: timedelt
     before = _usage(("5h", 90, reset))
     after = _usage(("5h", 86, None))
 
-    assert window_costs(before, after, NOW)[0].used_percent == used
+    assert window_usage(before, after, NOW)[0].used_percent == used
 
 
 @pytest.mark.parametrize(
@@ -619,4 +619,4 @@ def test_a_window_that_reset_during_the_run_is_unmeasured(reset_offset: timedelt
 )
 def test_a_reset_time_that_says_nothing_never_counts_as_a_reset(reset: str | None, used: int | None) -> None:
     # Without a zone a time is UTC, as the providers report it.
-    assert window_costs(_usage(("5h", 90, reset)), _usage(("5h", 86, None)), NOW)[0].used_percent == used
+    assert window_usage(_usage(("5h", 90, reset)), _usage(("5h", 86, None)), NOW)[0].used_percent == used

@@ -1,4 +1,4 @@
-"""What a run cost: its tokens, summed across sessions, and the share of each usage window it took.
+"""What a run used: the share of each usage window it took, and its tokens, summed across sessions.
 
 Pure helpers. The backends read each provider's token counts into
 ``TokenUsage``; the runner compares the usage reading taken before a run with
@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
-from dobby_subagent_mcp.models import ProviderUsage, TokenUsage, UsageWindowCost
+from dobby_subagent_mcp.models import ProviderUsage, TokenUsage, RunUsageWindow
 
 
 def token_count(value: object) -> int | None:
@@ -55,7 +55,7 @@ def _reset_by(resets_at: str | None, now: datetime) -> bool:
     return moment <= now
 
 
-def window_costs(before: ProviderUsage, after: ProviderUsage, now: datetime) -> list[UsageWindowCost]:
+def window_usage(before: ProviderUsage, after: ProviderUsage, now: datetime) -> list[RunUsageWindow]:
     """Each window in ``after``, with the percentage points the run used of it.
 
     ``used_percent`` is what was left before minus what is left after, and is
@@ -73,7 +73,7 @@ def window_costs(before: ProviderUsage, after: ProviderUsage, now: datetime) -> 
             delta = previous.remaining_percent - window.remaining_percent
             used = delta if delta >= 0 else None
         costs.append(
-            UsageWindowCost(
+            RunUsageWindow(
                 window=window.window,
                 used_percent=used,
                 remaining_percent=window.remaining_percent,

@@ -144,7 +144,7 @@ class LensEvidence:
     coverage_issue: str | None = None
     reported_paths: tuple[str, ...] = ()
     # The tokens the child's transcript records, whatever its verdict. Only
-    # the run's cost reads them: never status, integrity or coverage.
+    # the run's usage reads them: never status, integrity or coverage.
     tokens: TokenUsage | None = None
 
     @property
