@@ -21,8 +21,10 @@ thread of its own. ``FAKE_FORK_SILENCE`` replaces ``FAKE_SILENCE`` for a fork,
 ``FAKE_WRITES`` (a JSON object of path to text) writes files relative to the
 worker's working directory, and ``FAKE_EXIT_CODE`` ends the run with that
 status and no answer. ``FAKE_ROLLOUT_TOKENS`` and ``FAKE_FORK_ROLLOUT_TOKENS``
-(JSON usage objects) add a ``token_count`` total to a new session's rollout
-and to a fork's, as Codex logs them.
+(JSON usage objects) are what a new session and a fork use; each adds a
+``token_count`` total to its rollout, as Codex logs them. A fork's running
+total starts from the continued session's last one, as Codex's does, so its
+rollout holds that plus ``FAKE_FORK_ROLLOUT_TOKENS``.
 """
 
 from __future__ import annotations
@@ -190,10 +192,26 @@ def _rollouts(thread_id: str) -> list[str]:
     return sorted(glob.glob(pattern, recursive=True))
 
 
+def _last_total(thread_id: str) -> dict:
+    """The running total the last ``token_count`` in a thread's rollout reports; empty when it has none."""
+    total: dict = {}
+    for path in _rollouts(thread_id):
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                payload = json.loads(line).get("payload") or {}
+                if payload.get("type") == "token_count":
+                    total = payload["info"]["total_token_usage"]
+    return total
+
+
 def _write_rollout(thread_id: str) -> None:
     day = os.path.join(CODEX_HOME_DIR, "sessions", "2026", "12", "05")
     os.makedirs(day, exist_ok=True)
     usage = os.environ.get("FAKE_FORK_ROLLOUT_TOKENS" if FORK_ID is not None else "FAKE_ROLLOUT_TOKENS")
+    if usage and FORK_ID is not None:
+        inherited = _last_total(FORK_ID)
+        own = json.loads(usage)
+        usage = json.dumps({key: own.get(key, 0) + inherited.get(key, 0) for key in {*own, *inherited}})
     with open(os.path.join(day, f"rollout-2026-12-05T00-00-00-{thread_id}.jsonl"), "w", encoding="utf-8") as handle:
         handle.write(json.dumps({"type": "session_meta", "payload": {"id": thread_id, "forked_from": FORK_ID}}) + "\n")
         if usage:

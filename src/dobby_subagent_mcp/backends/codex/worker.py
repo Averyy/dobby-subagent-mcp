@@ -224,7 +224,8 @@ class CodexWorker:
             fork_session_id=spec.follow_up.session_id if spec.follow_up is not None else None,
         )
         # Sessions this worker did not start, such as ones copied in for it to
-        # continue, never count toward its tokens.
+        # continue, never count toward its tokens. The fork's own totals start
+        # from the continued session's, which run_tokens takes off.
         self._preexisting_rollouts = frozenset(rollout_paths(runtime.codex_home))
         return LaunchPlan(
             argv=command.argv,
@@ -287,6 +288,8 @@ class CodexWorker:
             stdout,
             skip=self._preexisting_rollouts,
             orchestrated=is_orchestrated_review(spec),
+            # A fork's running totals start from the continued session's.
+            continued_session=spec.follow_up.session_id if spec.follow_up is not None else None,
         )
         return WorkerOutcome(
             worker_result=worker,

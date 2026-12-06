@@ -487,7 +487,11 @@ class UsageWindowCost(BaseModel):
 class RunCost(BaseModel):
     tokens: TokenUsage | None = Field(
         default=None,
-        description="Tokens the run used, a multi-agent review's reviewers included; null when the provider reported none.",
+        description=(
+            "Tokens the run used, a multi-agent review's reviewers included and a continue_run follow-up's own use "
+            "only, never the continued run's; null when the provider reported none, or when a follow-up's inherited "
+            "total could not be taken off."
+        ),
     )
     tokens_complete: bool = Field(
         default=False,

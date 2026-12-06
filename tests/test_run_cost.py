@@ -279,6 +279,224 @@ def test_a_run_falls_back_to_the_stream_only_when_no_rollout_counted(tmp_path: P
     )
 
 
+# A continue_run follow-up is a fork: Codex starts its running totals from the continued session's, so
+# its rollout and its stream both count everything the continued session used. The ids and totals below
+# are what a live codex-cli 0.174.0 follow-up logged (the fork's last_token_usage was 15564 in, 47 out).
+PARENT = "01a24ae8-56c3-7d33-93ad-4e1ed08e993e"
+FORK = "01a24ae8-6a25-7b01-8c2e-110f799d8da1"
+GRANDCHILD = "01a24af0-1111-7222-8333-444455556666"
+PARENT_TOTAL = {"input_tokens": 14433, "cached_input_tokens": 0, "output_tokens": 47, "reasoning_output_tokens": 0}
+FORK_TOTAL = {"input_tokens": 29997, "cached_input_tokens": 0, "output_tokens": 94, "reasoning_output_tokens": 0}
+FORK_OWN = _tokens(15564, 0, 47, 0)
+
+
+def _session(home: Path, session_id: str, *totals: dict, stamp: str = "2026-12-06T05-31-10") -> Path:
+    """A rollout for ``session_id`` in ``home`` with a ``token_count`` for each of ``totals``."""
+    day = home / "sessions" / "2026" / "12" / "06"
+    day.mkdir(parents=True, exist_ok=True)
+    path = day / f"rollout-{stamp}-{session_id}.jsonl"
+    records = [{"type": "session_meta", "payload": {"id": session_id}}]
+    records += [
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}}
+        for total in totals
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    return path
+
+
+def _stream(usage: dict) -> str:
+    return json.dumps({"type": "turn.completed", "usage": usage})
+
+
+def test_a_follow_ups_tokens_leave_out_the_total_it_inherited(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+
+    # What the unadjusted sum reports is the follow-up plus the whole continued run.
+    assert session_tokens(home, skip={parent}) == (_tokens(29997, 0, 94, 0), True)
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (FORK_OWN, True)
+
+
+def test_a_chain_of_follow_ups_takes_off_only_the_session_each_one_forked(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    root = _session(home, PARENT, PARENT_TOTAL)
+    fork = _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+    # The grandchild forked FORK, whose total already holds PARENT's.
+    grandchild_total = {"input_tokens": 29997 + 16000, "cached_input_tokens": 8, "output_tokens": 94 + 50,
+                        "reasoning_output_tokens": 5}
+    _session(home, GRANDCHILD, grandchild_total, stamp="2026-12-06T05-40-00")
+
+    tokens = run_tokens(home, "", skip={root, fork}, orchestrated=False, continued_session=FORK)
+
+    assert tokens == (_tokens(16000, 8, 50, 5), True)
+
+
+def test_a_follow_up_that_used_nothing_yet_reports_zero_not_nothing(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, PARENT_TOTAL)
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (_tokens(0, 0, 0, 0), True)
+
+
+def test_a_run_that_continues_nothing_keeps_every_total_it_reads(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, FORK_TOTAL)
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False) == (_tokens(29997, 0, 94, 0), True)
+
+
+def test_a_follow_up_is_counted_by_the_session_it_forked_not_by_any_earlier_one(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    older = _session(home, GRANDCHILD, {"input_tokens": 900, "output_tokens": 9}, stamp="2026-12-05T01-00-00")
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+
+    assert run_tokens(home, "", skip={older, parent}, orchestrated=False, continued_session=PARENT) == (FORK_OWN, True)
+
+
+def test_a_follow_up_stays_a_lower_bound_when_another_of_its_rollouts_went_uncounted(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, FORK_TOTAL)
+    (home / "sessions" / "2026" / "12" / "06" / "rollout-extra.jsonl").write_text("{}\n", encoding="utf-8")
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (FORK_OWN, False)
+
+
+def _with_continued_rollouts(tmp_path: Path, *, matching: int) -> tuple[Path, set[Path]]:
+    home = tmp_path / "home"
+    skipped = {_session(home, PARENT, PARENT_TOTAL, stamp=f"2026-12-06T05-31-1{index}") for index in range(matching)}
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+    return home, skipped
+
+
+@pytest.mark.parametrize("matching", [0, 2])
+def test_a_follow_up_reports_nothing_unless_exactly_one_rollout_is_the_continued_session(
+    tmp_path: Path, matching: int
+) -> None:
+    home, skipped = _with_continued_rollouts(tmp_path, matching=matching)
+    stream = _stream(FORK_TOTAL)
+
+    # Neither the rollouts nor the stream, which inherits the same total, can then be told apart from it.
+    assert run_tokens(home, stream, skip=skipped, orchestrated=False, continued_session=PARENT) == (None, False)
+
+
+def test_a_continued_rollout_the_worker_started_with_is_the_only_one_that_counts(tmp_path: Path) -> None:
+    home, _ = _with_continued_rollouts(tmp_path, matching=1)
+
+    # Not among the rollouts present at launch: it is then one of the run's own.
+    assert run_tokens(home, "", skip=(), orchestrated=False, continued_session=PARENT) == (None, False)
+
+
+def test_a_follow_up_whose_continued_rollout_cannot_be_read_reports_nothing(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    real = _session(home, PARENT, PARENT_TOTAL)
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+    stash = tmp_path / "elsewhere.jsonl"
+    real.rename(stash)
+    real.symlink_to(stash)
+
+    assert run_tokens(home, "", skip={real}, orchestrated=False, continued_session=PARENT) == (None, False)
+
+
+@pytest.mark.parametrize("content", ['{"type": "session_meta", "payload": {}}\n', "", "not json\n"])
+def test_a_follow_up_whose_continued_rollout_holds_no_total_reports_nothing(tmp_path: Path, content: str) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT)
+    parent.write_text(content, encoding="utf-8")
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (None, False)
+
+
+def test_only_the_tail_of_a_large_continued_rollout_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, {"input_tokens": 1, "output_tokens": 1})
+    with parent.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "response_item", "payload": {"text": "x" * 6000}}) + "\n")
+        handle.write(
+            json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": PARENT_TOTAL}}})
+            + "\n"
+        )
+    _session(home, FORK, FORK_TOTAL, stamp="2026-12-06T05-31-15")
+    monkeypatch.setattr(tokens_module, "ROLLOUT_TAIL_MAX_BYTES", 4096)
+    assert parent.stat().st_size > 4096
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (FORK_OWN, True)
+
+
+def test_a_follow_ups_stream_stands_in_with_the_inherited_total_taken_off(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, PARENT_TOTAL)
+    (home / "sessions" / "2026" / "12" / "06" / "rollout-fork.jsonl").write_text("{}\n", encoding="utf-8")
+    stream = _stream(FORK_TOTAL)
+
+    # The fork's rollout holds no total, so the stream's, which started from the parent's too, is used.
+    assert run_tokens(home, stream, skip={parent}, orchestrated=False, continued_session=PARENT) == (FORK_OWN, True)
+    assert session_tokens(home, skip={parent}) == (None, False)
+    assert run_tokens(home, stream, skip={parent}, orchestrated=True, continued_session=PARENT) == (FORK_OWN, False)
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (None, False)
+
+
+_INHERITED = {"input_tokens": 10, "cached_input_tokens": 5, "output_tokens": 4, "reasoning_output_tokens": 2}
+
+
+@pytest.mark.parametrize("short", list(_INHERITED))
+def test_a_total_that_falls_short_of_what_was_inherited_was_not_forked_from_it(tmp_path: Path, short: str) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, _INHERITED)
+    # Running totals only grow: one that is lower in any kind started from somewhere else.
+    lower = {**{k: v + 3 for k, v in _INHERITED.items()}, short: _INHERITED[short] - 1}
+    fork = _session(home, FORK, lower)
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (None, False)
+    # The same holds for the stream standing in for a rollout that holds no total.
+    fork.write_text("{}\n", encoding="utf-8")
+    assert run_tokens(home, _stream(lower), skip={parent}, orchestrated=False, continued_session=PARENT) == (
+        None, False
+    )
+
+
+@pytest.mark.parametrize("equal", list(_INHERITED))
+def test_a_total_equal_to_what_was_inherited_in_one_kind_is_not_short_of_it(tmp_path: Path, equal: str) -> None:
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, _INHERITED)
+    _session(home, FORK, {**{k: v + 3 for k, v in _INHERITED.items()}, equal: _INHERITED[equal]})
+
+    expected = {"input_tokens": 3, "cached_input_tokens": 3, "output_tokens": 3, "reasoning_output_tokens": 3}
+    expected[equal] = 0
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (
+        _tokens(
+            expected["input_tokens"], expected["cached_input_tokens"], expected["output_tokens"],
+            expected["reasoning_output_tokens"],
+        ),
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("total_reasoning", "inherited_reasoning", "expected"),
+    [(9, 2, 7), (None, 2, None), (9, None, None), (None, None, None), (2, 2, 0), (0, 0, 0)],
+)
+def test_a_follow_ups_reasoning_is_reported_only_when_both_totals_report_it(
+    tmp_path: Path, total_reasoning: int | None, inherited_reasoning: int | None, expected: int | None
+) -> None:
+    def usage(input_tokens: int, reasoning: int | None) -> dict:
+        record = {"input_tokens": input_tokens, "cached_input_tokens": 1, "output_tokens": 3}
+        return record if reasoning is None else {**record, "reasoning_output_tokens": reasoning}
+
+    home = tmp_path / "home"
+    parent = _session(home, PARENT, usage(10, inherited_reasoning))
+    _session(home, FORK, usage(25, total_reasoning), stamp="2026-12-06T05-31-15")
+
+    assert run_tokens(home, "", skip={parent}, orchestrated=False, continued_session=PARENT) == (
+        _tokens(15, 0, 0, expected), True
+    )
+
+
 # ---------------------------------------------------------------- agy
 
 

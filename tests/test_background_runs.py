@@ -17,6 +17,7 @@ from dobby_subagent_mcp.models import (
     Completeness,
     GhidraUsageMode,
     InvocationRequest,
+    Provider,
     ResultArtifactState,
     ResolvedInvocation,
     RunArtifacts,
@@ -1388,6 +1389,44 @@ async def test_a_new_runs_handle_continues_nothing(tmp_path: Path) -> None:
     assert manager.is_running(repo_root, "other") is False
     release.set()
     await manager.wait(repo_root, task_id="new-task", task_ids=None, timeout_seconds=5)
+
+
+@pytest.mark.asyncio
+async def test_every_lookup_of_a_running_run_names_its_provider(tmp_path: Path) -> None:
+    """The provider is known from the start, so a run still going names it as the start_run handle did."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    gemini = _spec(repo_root, "gemini-run").model_copy(update={"provider": Provider.GEMINI})
+    codex = _spec(repo_root, "codex-run")
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            await release.wait()
+            return _result(resolved).model_copy(update={"provider": resolved.provider})
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    assert manager.start(gemini).provider == Provider.GEMINI
+    assert manager.start(codex).provider == Provider.CODEX
+
+    assert manager.get(repo_root, "gemini-run").provider == Provider.GEMINI
+    assert manager.get(repo_root, "codex-run").provider == Provider.CODEX
+    single = await manager.wait(repo_root, task_id="gemini-run", task_ids=None, timeout_seconds=0.01)
+    assert (single.state, single.provider) == (AsyncRunState.RUNNING, Provider.GEMINI)
+    # A wait on several runs describes the first one still running.
+    multi = await manager.wait(repo_root, task_id=None, task_ids=["gemini-run", "codex-run"], timeout_seconds=0.01)
+    assert (multi.state, multi.task_id, multi.provider) == (AsyncRunState.RUNNING, "gemini-run", Provider.GEMINI)
+    multi = await manager.wait(repo_root, task_id=None, task_ids=["codex-run", "gemini-run"], timeout_seconds=0.01)
+    assert (multi.task_id, multi.provider) == ("codex-run", Provider.CODEX)
+    assert {run.task_id: run.provider for run in manager.list(repo_root).runs} == {
+        "gemini-run": Provider.GEMINI,
+        "codex-run": Provider.CODEX,
+    }
+
+    release.set()
+    done = await manager.wait(repo_root, task_id="gemini-run", task_ids=None, timeout_seconds=5)
+    assert (done.state, done.provider) == (AsyncRunState.FINISHED, Provider.GEMINI)
+    await manager.wait(repo_root, task_id="codex-run", task_ids=None, timeout_seconds=5)
 
 
 @pytest.mark.parametrize(

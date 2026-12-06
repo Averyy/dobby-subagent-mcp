@@ -131,6 +131,7 @@ class BackgroundRunManager:
                         "get_run again later for another non-blocking check."
                     ),
                     repo_root=str(repo_root),
+                    provider=entry.spec.provider,
                     tool=entry.spec.tool,
                     artifact_paths=entry.spec.artifacts.as_public_dict(),
                     parent_task_id=entry.spec.parent_task_id,
@@ -221,6 +222,7 @@ class BackgroundRunManager:
                             "is lost by re-calling)."
                         ),
                         repo_root=str(repo_root),
+                        provider=entry.spec.provider,
                         tool=entry.spec.tool,
                         artifact_paths=entry.spec.artifacts.as_public_dict(),
                         pending_task_ids=[task_id],
@@ -344,6 +346,7 @@ class BackgroundRunManager:
                 "so nothing is lost by re-calling). Or use get_run per id for a non-blocking peek."
             ),
             repo_root=str(repo_root),
+            provider=primary_entry.spec.provider,
             tool=primary_entry.spec.tool,
             artifact_paths=primary_entry.spec.artifacts.as_public_dict(),
             pending_task_ids=list(still_running.keys()),
