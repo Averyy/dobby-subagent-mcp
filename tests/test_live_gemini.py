@@ -315,8 +315,8 @@ async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_
             {"repo_root": str(repo), "task_id": task_id, "timeout_seconds": 600}, Context()
         )
 
-    async def start(tool: str, **arguments: object):  # type: ignore[no-untyped-def]
-        return await tools[tool].run({"repo_root": str(repo), **arguments}, Context())
+    async def start(mcp_tool: str, **arguments: object):  # type: ignore[no-untyped-def]
+        return await tools[mcp_tool].run({"repo_root": str(repo), **arguments}, Context())
 
     parent_handle = await start(
         "start_run", tool="plan", provider="gemini", model=model, reasoning_effort="low",
@@ -381,8 +381,8 @@ async def test_live_build_follow_ups_run_commands_in_the_first_runs_workspace(
             {"repo_root": str(repo), "task_id": task_id, "timeout_seconds": 600}, Context()
         )
 
-    async def start(tool: str, **arguments: object):  # type: ignore[no-untyped-def]
-        return await tools[tool].run({"repo_root": str(repo), **arguments}, Context())
+    async def start(mcp_tool: str, **arguments: object):  # type: ignore[no-untyped-def]
+        return await tools[mcp_tool].run({"repo_root": str(repo), **arguments}, Context())
 
     handle = await start(
         "start_run", tool="build", provider="gemini", model=model, reasoning_effort="low",
