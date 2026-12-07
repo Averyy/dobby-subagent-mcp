@@ -35,6 +35,13 @@ def _write(root: Path, relative: str, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def test_a_mutant_gets_a_multiple_of_the_measured_suite_time_and_never_under_the_floor(tool) -> None:
+    assert tool.mutant_timeout(60.0) == tool.SUITE_TIMEOUT_SECONDS
+    assert tool.mutant_timeout(520.0) == tool.MUTANT_TIMEOUT_FACTOR * 520.0
+    # Unmutated runs measure that time, so their own limit must be well past the floor.
+    assert tool.BASELINE_TIMEOUT_SECONDS > tool.SUITE_TIMEOUT_SECONDS
+
+
 def test_package_key_is_relative_to_the_package(tool, tmp_path: Path) -> None:
     nested = tool.PACKAGE_DIR / "backends" / "codex" / "events.py"
 

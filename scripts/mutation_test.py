@@ -70,7 +70,14 @@ REPO = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = Path("src/dobby_subagent_mcp")
 EXCLUDED_FILES = {"__init__.py", "__main__.py", "_version.py"}
 DEFAULT_BASELINE = REPO / "scripts" / "mutation_baseline.json"
+# The least a mutant's run is given. The limit grows with the unmutated suite's
+# own measured time (a timeout counts as a kill, so a limit near that time would
+# call every slow survivor killed), and unmutated runs, which measure it, get a
+# generous one of their own.
 SUITE_TIMEOUT_SECONDS = 600
+BASELINE_TIMEOUT_SECONDS = 1800
+MUTANT_TIMEOUT_FACTOR = 3
+_mutant_timeout: float = SUITE_TIMEOUT_SECONDS
 
 CMP_SWAP: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Eq: ast.NotEq,
@@ -321,7 +328,7 @@ _STOPPING = Event()
 def _run_pytest(
     wt: Path,
     extra_args: list[str],
-    timeout: int = SUITE_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     *,
     coverage_data: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -368,7 +375,7 @@ def _run_pytest(
         )
         _LIVE_GROUPS.add(process.pid)
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = process.communicate(timeout=_mutant_timeout if timeout is None else timeout)
     except BaseException:
         _kill_group(process.pid)
         process.communicate()
@@ -424,7 +431,7 @@ def _collect_test_files(wt: Path) -> list[str]:
             cwd=wt,
             capture_output=True,
             text=True,
-            timeout=SUITE_TIMEOUT_SECONDS,
+            timeout=BASELINE_TIMEOUT_SECONDS,
             env=_test_env(),
         )
     except subprocess.TimeoutExpired:
@@ -434,14 +441,22 @@ def _collect_test_files(wt: Path) -> list[str]:
     return sorted({line.split("::", 1)[0] for line in proc.stdout.splitlines() if "::" in line})
 
 
+def mutant_timeout(baseline_seconds: float) -> float:
+    """How long a mutant's run may take, given how long the unmutated suite took."""
+    return max(SUITE_TIMEOUT_SECONDS, MUTANT_TIMEOUT_FACTOR * baseline_seconds)
+
+
 def _suite_passes(wt: Path) -> str:
     """Run the whole unmutated suite; its summary line."""
+    global _mutant_timeout
+    started = time.monotonic()
     try:
-        proc = _run_pytest(wt, [])
+        proc = _run_pytest(wt, [], BASELINE_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         raise BaselineBroken("the whole suite timed out") from None
     if proc.returncode != 0:
         raise BaselineBroken(f"the whole suite fails:\n{_tail(proc.stdout)}")
+    _mutant_timeout = mutant_timeout(time.monotonic() - started)
     return _tail(proc.stdout, 1)
 
 
@@ -449,7 +464,7 @@ def _file_coverage(wt: Path, test_file: str) -> dict[str, set[int]]:
     """Run one unmutated test file alone under coverage; the package lines it executed."""
     data = wt / ".coverage-baseline"
     try:
-        proc = _run_pytest(wt, [test_file], coverage_data=data)
+        proc = _run_pytest(wt, [test_file], BASELINE_TIMEOUT_SECONDS, coverage_data=data)
     except subprocess.TimeoutExpired:
         raise BaselineBroken(f"{test_file} timed out on its own") from None
     if proc.returncode != 0:
@@ -1028,7 +1043,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         # this gate a simply-broken test scores as a kill for every mutation —
         # the exact failure mode this whole exercise exists to catch.
         try:
-            baseline = _run_pytest(wt, pytest_args)
+            baseline = _run_pytest(wt, pytest_args, BASELINE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             print("BASELINE TIMED OUT on unmutated source — results would be meaningless.", file=sys.stderr)
             return 2

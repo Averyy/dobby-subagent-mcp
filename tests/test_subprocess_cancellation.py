@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -75,11 +76,18 @@ async def _read_pids(pidfile: Path, task: asyncio.Task) -> list[int] | None:
 
 
 async def _assert_gone(pids: list[int]) -> None:
-    for _ in range(200):
+    # A loaded three-core runner can take seconds to reap a killed grandchild. One never killed sleeps for 30 s.
+    for _ in range(1000):
         if not any(_alive(pid) for pid in pids):
             return
         await asyncio.sleep(0.01)
-    raise AssertionError(f"processes still running: {[pid for pid in pids if _alive(pid)]}")
+    left = [pid for pid in pids if _alive(pid)]
+    # What each is: a live process (state S or R), or a dead one nothing has reaped yet (Z).
+    listing = subprocess.run(
+        ["ps", "-ww", "-o", "pid=,ppid=,pgid=,stat=,command=", "-p", ",".join(map(str, left))],
+        capture_output=True, text=True,
+    ).stdout
+    raise AssertionError(f"processes still running: {left} of {pids} (shell, then grandchild)\n{listing}")
 
 
 def _kill_leftovers(pidfile: Path) -> None:

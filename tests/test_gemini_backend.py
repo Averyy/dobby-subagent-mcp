@@ -1448,7 +1448,7 @@ async def _assert_gone(pid: int) -> None:
     grandchild can still be found for tens of milliseconds after a run
     returns. One that was never killed sleeps for 60 s and is still there.
     """
-    for _ in range(200):
+    for _ in range(1000):
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
