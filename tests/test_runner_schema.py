@@ -1013,8 +1013,8 @@ async def test_multi_agent_review_uses_effective_timeout_for_process_budget(
     assert result.status == RunStatus.SUCCESS
     assert 1170 <= captured_timeout["value"] <= 1200
     assert result.important_facts == [
-        "correctness independently verified finding",
-        "regression independently verified finding",
+        "[correctness] correctness independently verified finding",
+        "[regression and patterns] regression independently verified finding",
     ]
     assert result.review_details is not None
     # The parent reports no manifest; each lens's status is what its rollouts prove.
@@ -1826,8 +1826,8 @@ def test_same_result_delivered_through_both_channels_is_one_delivery(
     assert diagnostics.manifest_validated is True
     assert diagnostics.usable_count == 2
     assert _verified_review_worker_result_from_rollouts(evidence).important_facts == [
-        "correctness finding",
-        "regression finding",
+        "[correctness] correctness finding",
+        "[regression and patterns] regression finding",
     ]
 
 
@@ -1928,7 +1928,7 @@ def test_v2_review_partial_coverage_survives_a_lens_that_never_delivered(
 
     # The surviving lens's independently verified findings are still returned.
     assert worker_result.completeness == Completeness.PARTIAL
-    assert "correctness finding" in worker_result.important_facts
+    assert "[correctness] correctness finding" in worker_result.important_facts
     assert diagnostics.manifest.agents[1].status == ReviewAgentExecutionStatus.FAILED
 
 
@@ -1992,7 +1992,7 @@ def test_failed_lens_prose_never_reaches_the_caller_through_review_details(
     assert entry.status == ReviewAgentExecutionStatus.FAILED
     assert "No usable delivered child result" in entry.summary
     # The lens that did pass is still reported in full.
-    assert "correctness finding" in verified.important_facts
+    assert "[correctness] correctness finding" in verified.important_facts
 
 
 def test_v2_review_survives_a_lens_the_parent_never_spawned(
@@ -2043,7 +2043,7 @@ def test_v2_review_survives_a_lens_the_parent_never_spawned(
     assert diagnostics.manifest_validated is True
     assert diagnostics.usable_count == 1
     assert any("spawn_attempts=0" in issue for issue in diagnostics.coverage_issues)
-    assert "correctness finding" in worker_result.important_facts
+    assert "[correctness] correctness finding" in worker_result.important_facts
 
 
 def test_v2_review_rollouts_verify_child_role_delivery_and_blocked_status(
@@ -2383,7 +2383,8 @@ def test_duplicate_spawn_of_one_lens_keeps_the_other_lenses_findings(
     result = _verified_review_worker_result_from_rollouts(evidence)
     assert result.summary != _quarantined_review_worker_result().summary
     assert regression.child_result is not None
-    assert set(regression.child_result.important_facts) <= set(result.important_facts)
+    labelled = {f"[regression and patterns] {fact}" for fact in regression.child_result.important_facts}
+    assert labelled <= set(result.important_facts)
 
     # ...and the duplicated lens's findings do not reach the caller. Asserted on
     # the caller-visible result, not only on `_rollout_validation_issues`:
@@ -3148,7 +3149,7 @@ def test_verified_review_payload_is_built_only_from_child_results(
 
     verified = _verified_review_worker_result_from_rollouts(evidence)
 
-    assert verified.important_facts == ["correctness finding", "regression finding"]
+    assert verified.important_facts == ["[correctness] correctness finding", "[regression and patterns] regression finding"]
     assert verified.next_steps == ["correctness next step", "regression next step"]
     manifest = _review_execution_diagnostics([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], evidence).manifest
     assert [entry.summary for entry in manifest.agents] == [
@@ -3198,7 +3199,7 @@ def test_v2_review_rollouts_salvage_delivered_child_results_after_parent_timeout
 
     assert salvaged is not None
     assert salvaged.completeness == Completeness.PARTIAL
-    assert salvaged.important_facts == ["correctness finding", "regression finding"]
+    assert salvaged.important_facts == ["[correctness] correctness finding", "[regression and patterns] regression finding"]
     manifest = _review_execution_diagnostics([ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION], evidence).manifest
     assert [entry.status for entry in manifest.agents] == [
         ReviewAgentExecutionStatus.COMPLETED,
@@ -5405,7 +5406,7 @@ async def test_review_run_returns_partial_success_when_timeout_has_valid_v2_mani
         "delivered v2 child results."
     )
     assert result.completeness == Completeness.PARTIAL
-    assert result.important_facts == ["correctness independently verified finding"]
+    assert result.important_facts == ["[correctness] correctness independently verified finding"]
     assert "Codex run timed out after 10 seconds" in result.warnings
     assert (
         "Review execution manifest reports 1 completed, 0 partial, 0 blocked, and 1 failed of 2 selected review agents"
@@ -5587,7 +5588,7 @@ async def test_review_run_keeps_partial_parent_result_with_valid_v2_manifest(
         "delivered v2 child results."
     )
     assert result.completeness == Completeness.PARTIAL
-    assert result.important_facts == ["regression independently verified finding"]
+    assert result.important_facts == ["[regression and patterns] regression independently verified finding"]
     assert (
         "Review execution manifest reports 1 completed, 0 partial, 0 blocked, and 1 failed of 2 selected review agents"
         in result.warnings
@@ -6012,8 +6013,8 @@ async def test_nonzero_parent_exit_returns_verified_partial_review(
     assert result.completeness == Completeness.PARTIAL
     assert result.stop_reason == StopReason.ERROR
     assert result.important_facts == [
-        "correctness independently verified finding",
-        "regression independently verified finding",
+        "[correctness] correctness independently verified finding",
+        "[regression and patterns] regression independently verified finding",
     ]
     assert any("Codex parent exited with status 2" in warning for warning in result.warnings)
 

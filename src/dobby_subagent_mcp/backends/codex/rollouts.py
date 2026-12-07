@@ -14,6 +14,7 @@ from typing import NamedTuple
 from dobby_subagent_mcp.collections_util import _merge_preserving_order
 from dobby_subagent_mcp.models import (
     Completeness,
+    ReviewAgent,
     ReviewAgentExecution,
     ReviewAgentExecutionStatus,
     ReviewExecutionEvidence,
@@ -22,7 +23,7 @@ from dobby_subagent_mcp.models import (
     WorkerResult,
 )
 from dobby_subagent_mcp.result_contract import _strict_child_worker_result
-from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
+from dobby_subagent_mcp.review_agents import REVIEW_AGENT_DEFINITIONS, selected_review_agent_definitions
 from dobby_subagent_mcp.review_common import (
     child_reported_mutations,
     result_with_verified_assignment_attestation,
@@ -1097,9 +1098,11 @@ def _review_worker_result_from_rollouts(
     )
     for agent in usable_agents:
         assert agent.child_result is not None
+        # Say which lens found each one, as a Gemini review does.
+        label = REVIEW_AGENT_DEFINITIONS[ReviewAgent(agent.review_agent)].label
         important_facts = _merge_preserving_order(
             important_facts,
-            agent.child_result.important_facts,
+            [f"[{label}] {fact}" for fact in agent.child_result.important_facts],
         )
         next_steps = _merge_preserving_order(next_steps, agent.child_result.next_steps)
         warnings = _merge_preserving_order(warnings, agent.child_result.warnings)

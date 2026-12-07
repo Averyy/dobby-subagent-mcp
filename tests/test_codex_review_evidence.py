@@ -140,7 +140,7 @@ def test_a_lens_failing_integrity_is_failed_in_the_derived_manifest(tmp_path: Pa
     assert diagnostics.manifest_validated is False
     assert (diagnostics.completed_count, diagnostics.failed_count) == (1, 1)
     # The lens that passed keeps its verified findings.
-    assert "correctness finding" in _verified_review_worker_result_from_rollouts(tainted).important_facts
+    assert "[correctness] correctness finding" in _verified_review_worker_result_from_rollouts(tainted).important_facts
 
 
 def test_a_global_evidence_failure_has_no_manifest(tmp_path: Path) -> None:
@@ -724,7 +724,7 @@ async def test_a_verified_review_with_a_delivered_lens_ends_its_turn_successfull
     assert response.status == RunStatus.SUCCESS
     assert response.stop_reason == StopReason.END_TURN
     assert response.completeness == Completeness.PARTIAL
-    assert response.important_facts == ["correctness independently verified finding"]
+    assert response.important_facts == ["[correctness] correctness independently verified finding"]
 
 
 @pytest.mark.asyncio
@@ -742,7 +742,7 @@ async def test_a_verified_review_with_a_delivered_lens_ends_its_turn_successfull
             _duplicate_regression_spawn(_rollout_evidence(AGENTS)),
             "Review multi-agent v2 execution manifest is invalid: "
             "dobby_review_regression has 2 rollout spawn attempts; expected 1",
-            ["correctness independently verified finding"],
+            ["[correctness] correctness independently verified finding"],
             id="one-lens-integrity-failure",
         ),
     ],
@@ -796,7 +796,7 @@ async def test_a_truncated_rollout_tail_is_forgiven_only_when_the_run_ended_abno
     assert outcome.review is not None and outcome.worker_result is not None
     assert outcome.review.usable is tolerated
     if tolerated:
-        assert outcome.worker_result.important_facts == ["correctness finding", "regression finding"]
+        assert outcome.worker_result.important_facts == ["[correctness] correctness finding", "[regression and patterns] regression finding"]
     else:
         assert "Codex rollout root.jsonl has invalid JSON on line" in (outcome.review.failure or "")
         assert outcome.worker_result.important_facts == []
@@ -824,4 +824,4 @@ async def test_a_review_whose_parent_died_without_answering_says_its_findings_we
         "Review parent did not return final structured output; Dobby recovered independently "
         "delivered child results from Codex session rollouts."
     ) in response.warnings
-    assert response.important_facts == ["correctness finding", "regression finding"]
+    assert response.important_facts == ["[correctness] correctness finding", "[regression and patterns] regression finding"]

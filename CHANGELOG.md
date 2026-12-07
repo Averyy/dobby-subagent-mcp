@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- A Codex multi-lens review's `important_facts` now start with the lens that found each one, such as `[security]`, as a Gemini review's already did.
+
 ## 0.2.4 - 2026-12-07
 
 - `repo_root="no-repo"` runs `plan`, `research`, `brainstorm` and `review`, directly or through `start_run`, on files that are in no git repository, such as a folder of planning notes. It must be asked for by that exact value: Dobby never infers it or defaults to it, and every other value keeps today's rules. `files` (regular files) and `extra_roots` (directories) must be absolute and exist; neither is required. Gemini reads only the named paths (a path with parentheses or a newline is refused, since `agy`'s rules cannot express it, and so is a path in a system temp directory, since reading it would open that whole directory); Codex's read-only sandbox reads whatever it can read in a repository run, so for Codex they focus the work without confining it. The worker works in an empty private directory, nothing is written in a named folder, and there is no change detection (`files_changed` is empty). `build`, `validate`, `reverse_engineer`, `danger`, `isolation`, `start_point`, `base` and paths holding or inside Dobby's cache directory are refused before anything is created. Sandbox, MCP servers, usage check, `run_usage`, timeouts, stall detection and multi-lens review work as in a repository run.
