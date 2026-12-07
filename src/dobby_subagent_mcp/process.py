@@ -111,10 +111,10 @@ async def _cleanup_timed_out_process_start(
     """
     caller_cancel: asyncio.CancelledError | None = None
     settle_by = time.monotonic() + _PROCESS_START_SETTLE_SECONDS
-    while not process_task.done() and time.monotonic() < settle_by:
+    while not process_task.done() and (remaining := max(0.0, settle_by - time.monotonic())):
         try:
             # Unlike wait_for, wait never cancels the task it waits on.
-            await asyncio.wait({process_task}, timeout=settle_by - time.monotonic())
+            await asyncio.wait({process_task}, timeout=remaining)
         except asyncio.CancelledError as exc:
             if caller_cancel is None:
                 caller_cancel = exc
