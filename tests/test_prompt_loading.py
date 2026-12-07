@@ -42,6 +42,7 @@ def _request(**overrides) -> InvocationRequest:
     """Build an InvocationRequest bypassing the minimum timeout for prompt unit tests."""
     defaults = dict(
         prompt="test prompt",
+        repo_root="/repo",
         files=[],
         important_context=None,
         timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
@@ -810,6 +811,147 @@ def test_a_follow_up_prompt_restates_only_what_changed_for_this_turn() -> None:
     for field in ("summary", "completeness", "important_facts", "next_steps", "files_changed", "warnings",
                   "refused", "file_diffs"):
         assert f"`{field}`" in text, field
+
+
+def test_a_repository_follow_up_is_exactly_as_it_was_before_no_repo_runs() -> None:
+    assert _follow_up(ToolName.PLAN, files=["a.py"]) == (
+        "This is a follow-up to your earlier turn in this session, Dobby run parent-123. You are still Codex running "
+        "as a delegated worker for Claude. The rules, the role and the output contract of your first message still "
+        "apply: commits are forbidden, do not call Dobby again, and return only the final JSON object. What changed "
+        "for this turn is below.\n"
+        "\n"
+        "Execution contract for this turn:\n"
+        "- Active tool role: plan\n"
+        "- Code changes allowed: no\n"
+        "- Danger mode: false\n"
+        "- Working root: /repo\n"
+        "- Sandbox-accessible roots:\n"
+        "- /repo\n"
+        "- /extra\n"
+        "- Writable roots:\n"
+        "(none)\n"
+        "- Advisory read-only roots:\n"
+        "- /ro\n"
+        "- Optional MCP integrations visible to this run:\n"
+        "  - fetchaller: yes\n"
+        "  - ghidra: no\n"
+        "- Model in effect: gpt-x\n"
+        "- Reasoning effort in effect: high\n"
+        "- Hard timeout budget: 1200 seconds\n"
+        "\n"
+        "Since your last turn:\n"
+        "- The repository may have changed since your last turn, your own earlier edits included unless someone "
+        "reverted them; re-read a file before relying on or editing it.\n"
+        "- Files in your earlier private runtime, such as a review scope file or scratch files, no longer exist; "
+        "re-run git or re-read files yourself.\n"
+        "- `files_changed` lists only the files you change or create in this turn, not those of your earlier turn.\n"
+        "- Leave enough time to emit the final JSON before the hard timeout.\n"
+        "\n"
+        "Relevant files from Claude for this turn:\n"
+        "- a.py\n"
+        "\n"
+        "Extra context from Claude:\n"
+        "(none)\n"
+        "\n"
+        "Follow-up task:\n"
+        "now fix the second finding\n"
+        "\n"
+        "Return a JSON object with exactly these fields (all are required), with the same meaning as in your first "
+        "message: `summary`, `completeness` (`full`, `partial` or `blocked`), `important_facts`, `next_steps`, "
+        "`files_changed`, `warnings`, `refused` and `file_diffs`. Do not add extra keys, and do not wrap it in "
+        "markdown.\n"
+    )
+
+
+# ------------------------------------------------- runs with no repository
+_NO_REPO_WORKING_ROOT = "- Working root: (no repository; your current directory is empty and private)\n"
+
+
+def test_a_no_repo_follow_up_says_there_is_still_no_repository() -> None:
+    text = _follow_up(ToolName.PLAN, repo_root="no-repo")
+
+    assert _NO_REPO_WORKING_ROOT in text
+    assert "- Working root: /repo" not in text
+    assert (
+        "- Hard timeout budget: 1200 seconds\n"
+        "\n"
+        "No repository:\n"
+        '- There is still no repository. Where "repository" or "codebase" appears below or in your first message, it '
+        "means the files and folders named for this run, which may be documents rather than code.\n"
+        "- Create and change nothing.\n"
+        "\n"
+        "Since your last turn:\n"
+    ) in text
+
+
+@pytest.mark.parametrize("no_repo", [True, False])
+def test_a_prompt_describes_a_missing_repository_only_when_there_is_none(no_repo: bool) -> None:
+    loader = PromptLoader(ASSETS_PROMPTS_ROOT)
+
+    rendered = _render(
+        loader,
+        tool=ToolName.PLAN,
+        request=_request(prompt="review the notes", repo_root="no-repo" if no_repo else "/repo"),
+        repo_root=Path("/private/workspace") if no_repo else Path("/repo"),
+        sandbox_roots=[] if no_repo else [Path("/repo")],
+        advisory_read_only_roots=[Path("/notes")] if no_repo else [],
+        model="gpt-x",
+        reasoning_effort="low",
+    )
+
+    note = (
+        "- Hard timeout budget: 600 seconds\n"
+        "\n"
+        "No repository:\n"
+        "- There is no repository for this run, and no git history: your current directory is an empty private "
+        "scratch directory.\n"
+        '- Where these instructions say "repository" or "codebase", they mean the files and folders Claude named '
+        "(the relevant files and the advisory read-only roots), which may be documents rather than code.\n"
+        "- Read AGENTS.md, CLAUDE.md or README.md inside a named folder when present.\n"
+        "- Create and change nothing.\n"
+        "\n"
+        "Read-only execution guidance:"
+    )
+    assert (note in rendered) is no_repo
+    assert (_NO_REPO_WORKING_ROOT in rendered) is no_repo
+    assert ("- Working root: /repo\n" in rendered) is not no_repo
+    # The worker's private directory is never named: there is nothing in it.
+    assert "/private/workspace" not in rendered
+    if not no_repo:
+        assert "- Hard timeout budget: 600 seconds\n\nRead-only execution guidance:" in rendered
+
+
+def test_a_review_with_no_repository_covers_only_what_it_names() -> None:
+    relevant = PromptLoader._relevant_files
+
+    assert relevant(ToolName.REVIEW, _request(repo_root="no-repo", files=["/n/a.md"])) == ["/n/a.md"]
+    assert relevant(ToolName.REVIEW, _request(repo_root="no-repo", extra_roots=["/n"])) == [
+        "(everything under the advisory read-only roots)"
+    ]
+    assert relevant(ToolName.REVIEW, _request(repo_root="no-repo")) == []
+    assert relevant(ToolName.PLAN, _request(repo_root="no-repo", extra_roots=["/n"])) == []
+    # A repository review without files still covers the repository, extra roots or not.
+    assert relevant(ToolName.REVIEW, _request(extra_roots=["/n"])) == ["(entire repo)"]
+
+
+@pytest.mark.parametrize("no_repo", [True, False])
+def test_a_multi_lens_assignment_names_no_repository_when_there_is_none(no_repo: bool) -> None:
+    assignments = PromptLoader(ASSETS_PROMPTS_ROOT).review_subagent_assignments(
+        request=_request(
+            prompt="review the notes",
+            repo_root="no-repo" if no_repo else "/repo",
+            agents=[ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION],
+        ),
+        repo_root=Path("/private/workspace") if no_repo else Path("/repo"),
+        sandbox_roots=[],
+        advisory_read_only_roots=[],
+        fetchaller_available=False,
+        ghidra_available=False,
+    )
+
+    for assignment in assignments.values():
+        assert json.loads(assignment.canonical_json)["repo_root"] == ("no-repo" if no_repo else "/repo")
+        assert "/private/workspace" not in assignment.message
 
 
 def test_a_read_only_follow_up_may_change_nothing_and_has_no_writable_roots() -> None:

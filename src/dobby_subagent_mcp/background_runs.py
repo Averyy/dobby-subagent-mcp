@@ -12,9 +12,11 @@ from pydantic import ValidationError
 from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp.finalize import blocked_response
 from dobby_subagent_mcp.models import (
+    NO_REPO,
     AsyncRunHandle,
     AsyncRunState,
     Provider,
+    RepoRef,
     ResolvedInvocation,
     ResultArtifactState,
     ReverseEngineerDetails,
@@ -112,12 +114,12 @@ class BackgroundRunManager:
             parent_task_id=spec.parent_task_id,
         )
 
-    def is_running(self, repo_root: Path, task_id: str) -> bool:
+    def is_running(self, repo_root: RepoRef, task_id: str) -> bool:
         """Whether ``task_id`` is a background run of this server that has not finished."""
         entry = self._entries.get(self._key(repo_root, task_id))
         return entry is not None and not entry.task.done()
 
-    def get(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    def get(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         key = self._key(repo_root, task_id)
         entry = self._entries.get(key)
         if entry is not None:
@@ -145,7 +147,7 @@ class BackgroundRunManager:
 
     async def wait(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_id: str | None,
         task_ids: list[str] | None,
         timeout_seconds: float,
@@ -187,7 +189,7 @@ class BackgroundRunManager:
 
     async def _wait_single(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_id: str,
         timeout_seconds: float,
         *,
@@ -246,7 +248,7 @@ class BackgroundRunManager:
 
     async def _wait_multi(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_ids: list[str],
         timeout_seconds: float,
         *,
@@ -353,7 +355,7 @@ class BackgroundRunManager:
             parent_task_id=primary_entry.spec.parent_task_id,
         )
 
-    async def cancel(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    async def cancel(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         """Stop a background run this server started, and return it as get_run would.
 
         The worker group is SIGKILLed at once, the run's task is cancelled
@@ -398,7 +400,7 @@ class BackgroundRunManager:
             if not entry.task.done()
         ]
 
-    def _live_task_ids_for_repo(self, repo_root: Path) -> list[str]:
+    def _live_task_ids_for_repo(self, repo_root: RepoRef) -> list[str]:
         target = self._repo_key(repo_root)
         return [
             entry.spec.artifacts.run_dir.name
@@ -406,7 +408,7 @@ class BackgroundRunManager:
             if root == target and not entry.task.done()
         ]
 
-    def list(self, repo_root: Path, limit: int = 10) -> RunListResponse:
+    def list(self, repo_root: RepoRef, limit: int = 10) -> RunListResponse:
         try:
             runs_root = runs_root_for_repo(repo_root)
         except PathResolutionError:
@@ -507,7 +509,7 @@ class BackgroundRunManager:
         for key in stale:
             del self._entries[key]
 
-    def _lookup_from_artifacts(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    def _lookup_from_artifacts(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         try:
             artifacts = run_artifacts_for_task(repo_root, task_id)
         except PathResolutionError:
@@ -565,7 +567,7 @@ class BackgroundRunManager:
         )
 
     def _lookup_from_result(
-        self, repo_root: Path, tool: ToolName, result: ToolResponse, *, artifacts: RunArtifacts | None = None
+        self, repo_root: RepoRef, tool: ToolName, result: ToolResponse, *, artifacts: RunArtifacts | None = None
     ) -> RunLookupResponse:
         """A finished run; ``artifacts``, when known, supply ``parent_task_id`` from request.json if the result lacks it."""
         return RunLookupResponse(
@@ -678,7 +680,11 @@ class BackgroundRunManager:
         return blocked_response(spec, summary, stop_reason=stop_reason)
 
     @staticmethod
-    def _repo_key(repo_root: Path) -> object:
+    def _repo_key(repo_root: RepoRef) -> object:
+        if repo_root == NO_REPO:
+            # Every no-repo run is in one list. A repository's key is an inode
+            # pair or an absolute path, which this is neither of.
+            return NO_REPO
         resolved = repo_root.resolve()
         try:
             stat = resolved.stat()
@@ -687,7 +693,7 @@ class BackgroundRunManager:
         return (stat.st_dev, stat.st_ino)
 
     @staticmethod
-    def _key(repo_root: Path, task_id: str) -> tuple[object, str]:
+    def _key(repo_root: RepoRef, task_id: str) -> tuple[object, str]:
         return (BackgroundRunManager._repo_key(repo_root), task_id)
 
     @staticmethod

@@ -17,6 +17,10 @@ never deleted: it is skipped while young and only reported when old. One with
 a lock but no ``owner.json`` yet is skipped while young, without taking the
 lock, because its claim may still be in progress.
 
+A no-repo run's records are in ``<base>/.no-repo-runs`` rather than in a
+repository (see ``no_repo_runs``); the sweep marks an orphan's placeholder
+there the same way.
+
 ``hold_workspace`` puts an ended Gemini run's ``<base>/<task id>/workspace``
 back for the follow-ups of its conversation, with a ``.lock`` they share and
 no ``owner.json``: the last to release it removes it, and the same sweep
@@ -47,6 +51,8 @@ from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
+    NO_REPO_RUNS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
     RETAINED_SESSIONS_DIRNAME,
     RUNS_DIRNAME,
 )
@@ -462,8 +468,9 @@ def sweep_private_runtimes(
             return report
         with os.scandir(base) as entries:
             # The kept sessions have their own locks and expiry, and their own
-            # sweep (``retained_sessions.sweep``); these are no runtimes.
-            kept = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME)
+            # sweep (``retained_sessions.sweep``); no-repo runs' records have
+            # theirs (``no_repo_runs.sweep``). None of these is a runtime.
+            kept = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME, NO_REPO_SESSIONS_DIRNAME, NO_REPO_RUNS_DIRNAME)
             names = sorted(entry.name for entry in entries if entry.name not in kept)
     except OSError:
         return report
@@ -557,8 +564,9 @@ def _owner_run_dir(owner: dict, root: Path) -> Path | None:
 
     ``owner.json`` is not trusted to name just any directory: the sweep
     writes ``result.json`` into the one it names, so it must have the shape
-    of this run's run directory, ``<repo>/.dobby/runs/<task id>``, spelled
-    without ``.`` or ``..``.
+    of this run's run directory, ``<repo>/.dobby/runs/<task id>``, or for a
+    no-repo run ``.no-repo-runs/<task id>`` in the runtime's own base,
+    spelled without ``.`` or ``..``.
     """
     value = owner.get("run_dir")
     if not isinstance(value, str) or not os.path.isabs(value) or os.path.normpath(value) != value:
@@ -566,6 +574,8 @@ def _owner_run_dir(owner: dict, root: Path) -> Path | None:
     run_dir = Path(value)
     if run_dir.name != root.name or owner.get("task_id") != root.name:
         return None
+    if run_dir.parent.name == NO_REPO_RUNS_DIRNAME and run_dir.parent.parent == root.parent:
+        return run_dir
     if run_dir.parent.name != RUNS_DIRNAME or run_dir.parent.parent.name != DOBBY_DIRNAME:
         return None
     return run_dir
@@ -694,11 +704,15 @@ def _mark_interrupted(run_dir: Path) -> bool:
 
 
 def start_startup_sweep(base: Path, *, logger: logging.Logger | None = None) -> threading.Thread:
-    """Sweep ``base`` in a daemon thread, so startup never waits for it: orphaned runtimes, then expired sessions."""
+    """Sweep ``base`` in a daemon thread, so startup never waits for it.
+
+    Orphaned runtimes first, which marks their runs' results final, then
+    expired sessions and old no-repo run records.
+    """
     log = logger or _LOGGER
 
     def sweep() -> None:
-        from dobby_subagent_mcp import retained_sessions
+        from dobby_subagent_mcp import no_repo_runs, retained_sessions
 
         try:
             sweep_private_runtimes(base, logger=log)
@@ -708,6 +722,10 @@ def start_startup_sweep(base: Path, *, logger: logging.Logger | None = None) -> 
             retained_sessions.sweep(base, logger=log)
         except Exception:
             log.exception("The startup sweep of kept sessions failed")
+        try:
+            no_repo_runs.sweep(base, logger=log)
+        except Exception:
+            log.exception("The startup sweep of no-repo run records failed")
 
     thread = threading.Thread(target=sweep, name="dobby-runtime-sweep", daemon=True)
     thread.start()

@@ -30,6 +30,8 @@ from dobby_subagent_mcp import ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.models import (
     GEMINI_SESSIONS_DIRNAME,
+    NO_REPO_RUNS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
     RETAINED_SESSIONS_DIRNAME,
     Completeness,
     GhidraUsageMode,
@@ -1058,13 +1060,35 @@ def test_a_failing_kept_session_sweep_only_logs(base: Path, monkeypatch: pytest.
     assert any(record.exc_info and "sessions boom" in str(record.exc_info[1]) for record in records)
 
 
-@pytest.mark.parametrize("dirname", [RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME])
+_KEPT_DIRNAMES = [
+    RETAINED_SESSIONS_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
+    NO_REPO_RUNS_DIRNAME,
+]
+
+
+@pytest.mark.parametrize("dirname", _KEPT_DIRNAMES)
 def test_no_run_can_take_the_kept_sessions_name(home: Path, dirname: str) -> None:
     from dobby_subagent_mcp.errors import RunnerError
 
     with pytest.raises(RunnerError, match="reserved for kept sessions"):
         private_runtime_root(dirname, user_home=home)
     assert not os.path.lexists(paths_module.private_runtime_base(home) / dirname)
+
+
+@pytest.mark.parametrize("dirname", _KEPT_DIRNAMES)
+def test_the_runtime_sweep_neither_removes_nor_reports_what_is_kept_beside_the_runtimes(
+    base: Path, dirname: str
+) -> None:
+    kept = base / dirname / "run-1"
+    kept.mkdir(parents=True)
+    _age(base / dirname, ownership.LOCKLESS_GRACE_SECONDS + 60)
+
+    report = ownership.sweep_private_runtimes(base)
+
+    assert kept.is_dir()
+    assert report.left == [] and report.young == [] and report.removed == []
 
 
 def test_a_failing_startup_sweep_only_logs(monkeypatch: pytest.MonkeyPatch) -> None:

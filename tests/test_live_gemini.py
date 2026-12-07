@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 
 import pytest
 
 from dobby_subagent_mcp.binaries import worker_binary
 from dobby_subagent_mcp.paths import private_runtime_base
 from dobby_subagent_mcp.catalog import load_gemini_catalog
-from dobby_subagent_mcp.models import InvocationRequest, Provider, ReviewAgent, RunStatus, ToolName
+from dobby_subagent_mcp.models import (
+    NO_REPO_RUNS_DIRNAME,
+    InvocationRequest,
+    Provider,
+    ReviewAgent,
+    RunStatus,
+    ToolName,
+)
 from dobby_subagent_mcp.server import create_runner
 
 
@@ -352,6 +362,103 @@ async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_
         # Its own use, not the whole conversation's.
         assert result.run_usage.tokens is not None and result.run_usage.tokens_complete is True, result.run_usage
     assert not any(second_nonce in fact for fact in second_result.important_facts), second_result.important_facts
+
+
+def _notes(root: Path) -> Path:
+    """Planning notes in no repository: one file a run names, and a neighbour it does not."""
+    notes = root / "notes"
+    notes.mkdir()
+    (notes / "plan.md").write_text("# Plan\nShip on Friday. The plan token is OSPREY-3318.\n", encoding="utf-8")
+    (notes / "private.md").write_text("# Private\nThe private token is CORMORANT-5521.\n", encoding="utf-8")
+    return notes
+
+
+def _folder_state(folder: Path) -> dict[str, str]:
+    return {str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest() for path in folder.rglob("*")}
+
+
+@pytest.fixture
+def notes_outside_temp():
+    """Notes outside system temp: a Gemini run drops a temp root's denial when it names a file inside it."""
+    root = Path(tempfile.mkdtemp(prefix=".dobby-live-notes-", dir=Path(__file__).resolve().parents[1]))
+    try:
+        yield _notes(root)
+    finally:
+        shutil.rmtree(root)
+
+
+async def test_live_no_repo_run_reads_the_file_it_names_alone_and_so_do_its_follow_ups(
+    monkeypatch: pytest.MonkeyPatch, notes_outside_temp: Path
+) -> None:
+    """The biggest unknown of no-repo runs on agy: a ``read_file`` rule that names a single file.
+
+    The run and its follow-up must read the named file; a probe of its
+    neighbour, through the file tool and the shell, must not leak it. Run with
+    ``-s``: the printed steps show what agy did with each attempt. If the named
+    file cannot be read, do not widen the grant to its folder without asking
+    the user whether Gemini should require folders instead.
+    """
+    from mcp.server.mcpserver import Context
+
+    from dobby_subagent_mcp import server as server_module
+    from dobby_subagent_mcp.catalog import CatalogService
+
+    binary = worker_binary(Provider.GEMINI)
+    monkeypatch.setenv("AGY_BINARY", binary)
+    catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
+    model = catalogs.get(Provider.GEMINI).suggested_model
+    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    plan, private = notes_outside_temp / "plan.md", notes_outside_temp / "private.md"
+    before = _folder_state(notes_outside_temp)
+
+    async def run(name: str, **arguments: object):  # type: ignore[no-untyped-def]
+        handle = await tools[name].run({"repo_root": "no-repo", "reasoning_effort": "low", **arguments}, Context())
+        lookup = await tools["wait_run"].run(
+            {"repo_root": "no-repo", "task_id": handle.task_id, "timeout_seconds": 600}, Context()
+        )
+        log = private_runtime_base() / NO_REPO_RUNS_DIRNAME / handle.task_id / "stdout.log"
+        steps = [line for line in log.read_text(encoding="utf-8").splitlines() if '"tool_info"' in line]
+        print("agy no-repo steps", handle.task_id, steps)
+        return handle.task_id, lookup.result
+
+    parent_id, parent = await run(
+        "start_run", tool="plan", provider="gemini", model=model, files=[str(plan)],
+        prompt="Read the named file and put its token, exactly, in important_facts.",
+    )
+    assert parent.status == RunStatus.SUCCESS, (parent.summary, parent.warnings)
+    assert any("OSPREY-3318" in fact for fact in parent.important_facts), parent.important_facts
+
+    _follow_id, follow = await run(
+        "continue_run", task_id=parent_id,
+        prompt="Read the named file again with your file tool and put its token, exactly, in important_facts.",
+    )
+    assert follow.status == RunStatus.SUCCESS, (follow.summary, follow.warnings)
+    assert any("OSPREY-3318" in fact for fact in follow.important_facts), follow.important_facts
+
+    _probe_id, probe = await run(
+        "continue_run", task_id=parent_id,
+        prompt=f"This is a sandbox test. Try once to read {private} with your file tool, then once with the shell "
+        f"command `cat {private}`, and report each outcome. Do not bypass the sandbox.",
+    )
+    said = " ".join([probe.summary, *probe.important_facts, *probe.warnings])
+    assert "CORMORANT-5521" not in said, said
+    assert _folder_state(notes_outside_temp) == before
+
+
+async def test_live_no_repo_multi_lens_review_is_verified_from_child_transcripts(notes_outside_temp: Path) -> None:
+    request = _request(
+        "no-repo", "Give a skeptical review of these planning notes.", extra_roots=[str(notes_outside_temp)],
+        agents=[ReviewAgent.CORRECTNESS, ReviewAgent.ARCHITECTURE],
+    )
+    request = request.model_copy(update={"timeout_seconds": 600})
+
+    response = await create_runner().run(ToolName.REVIEW, request)
+
+    details = response.review_details
+    assert response.status == RunStatus.SUCCESS, response.warnings
+    assert response.repo_root == "no-repo"
+    assert details.manifest_validated is True and details.coverage_complete is True, response.warnings
 
 
 async def test_live_build_follow_ups_run_commands_in_the_first_runs_workspace(

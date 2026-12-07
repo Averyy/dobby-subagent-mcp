@@ -193,10 +193,15 @@ if NAME == "agy":
     # agy reads a private copy of the schema, so the run directory comes from
     # the repository the prompt names and the run id Dobby exports.
     _content = json.loads(prompt)["message"]["content"]
-    _repo = re.search(r"The repository is at (.+?)\. Use absolute paths", _content).group(1)
-    # An isolated build works in <caller>/.dobby/worktrees/<id>; its records are in the caller's checkout.
-    _repo = _repo.split(os.sep + ".dobby" + os.sep + "worktrees" + os.sep)[0]
-    RUN_DIR = os.path.join(_repo, ".dobby", "runs", os.environ["DOBBY_RUN_ID"])
+    _named = re.search(r"The repository is at (.+?)\. Use absolute paths", _content)
+    if _named is None:
+        # A no-repo run: its records are under the private runtime base, two levels above agy's HOME.
+        _base = os.path.dirname(os.path.dirname(os.environ["HOME"]))
+        RUN_DIR = os.path.join(_base, ".no-repo-runs", os.environ["DOBBY_RUN_ID"])
+    else:
+        # An isolated build works in <caller>/.dobby/worktrees/<id>; its records are in the caller's checkout.
+        _repo = _named.group(1).split(os.sep + ".dobby" + os.sep + "worktrees" + os.sep)[0]
+        RUN_DIR = os.path.join(_repo, ".dobby", "runs", os.environ["DOBBY_RUN_ID"])
 else:
     RUN_DIR = os.path.dirname(_arg_after("--output-last-message"))
 LOG = os.path.join(RUN_DIR, "fake-worker.log")
@@ -332,6 +337,7 @@ CONTINUE_STATE = {
     "fork_id": FORK_ID,
     "fork_rollouts": _rollouts(FORK_ID) if FORK_ID is not None else [],
     "cwd": os.getcwd(),
+    "cwd_entries": sorted(os.listdir(".")),
     "resume_id": AGY_RESUME,
     "conversation_id": CONVERSATION.get("id"),
     "conversation_steps_before": CONVERSATION.get("steps"),

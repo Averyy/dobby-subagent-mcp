@@ -84,7 +84,8 @@ def test_resolve_repo_root_rejects_non_git_directory(tmp_path: Path, monkeypatch
     assert str(refused.value) == (
         f"Repo root is not inside a git worktree: {repo_root.resolve()}. "
         "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
-        "repository and pass that."
+        "repository and pass that. For plan, research, brainstorm or review of files outside a repository, pass "
+        'repo_root="no-repo" and name them in files or extra_roots.'
     )
 
 

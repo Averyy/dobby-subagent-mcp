@@ -19,8 +19,12 @@ from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_arg
 from dobby_subagent_mcp.models import (
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
+    NO_REPO,
+    NO_REPO_RUNS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
     RETAINED_SESSIONS_DIRNAME,
     RUNS_DIRNAME,
+    RepoRef,
     RunArtifacts,
 )
 
@@ -55,7 +59,8 @@ def resolve_repo_root(value: str) -> Path:
         raise PathResolutionError(
             f"Repo root is not inside a git worktree: {repo_root}. "
             "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
-            "repository and pass that."
+            "repository and pass that. For plan, research, brainstorm or review of files outside a repository, "
+            f'pass repo_root="{NO_REPO}" and name them in files or extra_roots.'
         )
     try:
         same = os.path.samefile(top_level, repo_root)
@@ -69,6 +74,13 @@ def resolve_repo_root(value: str) -> Path:
     # the caller's may differ in case, and paths Dobby derives from the
     # root (permission rules, git metadata, artifacts) must all agree.
     return top_level
+
+
+def resolve_caller_root(value: str) -> RepoRef:
+    """What a lookup or follow-up names: ``NO_REPO`` exactly, else ``resolve_repo_root``."""
+    if value == NO_REPO:
+        return NO_REPO
+    return resolve_repo_root(value)
 
 
 def resolve_extra_roots(repo_root: Path, extra_roots: list[str]) -> list[Path]:
@@ -362,7 +374,7 @@ def create_run_artifacts(repo_root: Path, task_id: str | None = None) -> RunArti
     return run_artifacts_in(run_dir, identity=(metadata.st_dev, metadata.st_ino))
 
 
-def run_artifacts_for_task(repo_root: Path, task_id: str) -> RunArtifacts:
+def run_artifacts_for_task(repo_root: RepoRef, task_id: str) -> RunArtifacts:
     run_id = _validate_task_id(task_id)
     run_dir = _validate_optional_directory(
         runs_root_for_repo(repo_root) / run_id,
@@ -387,7 +399,12 @@ def run_artifacts_in(run_dir: Path, *, identity: tuple[int, int] | None = None) 
     )
 
 
-def runs_root_for_repo(repo_root: Path) -> Path:
+def runs_root_for_repo(repo_root: RepoRef) -> Path:
+    """The directory holding a caller root's run directories: ``.dobby/runs``, or the no-repo runs' records."""
+    if repo_root == NO_REPO:
+        return _validate_optional_directory(
+            private_runtime_base() / NO_REPO_RUNS_DIRNAME, "no-repo run records directory"
+        )
     artifacts_root = _validate_optional_directory(
         repo_root / DOBBY_DIRNAME,
         f"{DOBBY_DIRNAME} artifact directory",
@@ -604,9 +621,14 @@ def private_runtime_root(task_id: str, *, user_home: Path | None = None, run_dir
     from dobby_subagent_mcp import ownership
 
     run_id = _validate_task_id(task_id)
-    if run_id in (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME):
-        # Where finished runs' sessions are kept; never a runtime.
-        raise RunnerError(f"Run task id {task_id!r} is reserved for kept sessions")
+    if run_id in (
+        RETAINED_SESSIONS_DIRNAME,
+        GEMINI_SESSIONS_DIRNAME,
+        NO_REPO_SESSIONS_DIRNAME,
+        NO_REPO_RUNS_DIRNAME,
+    ):
+        # Where finished runs' sessions and no-repo runs' records are kept; never a runtime.
+        raise RunnerError(f"Run task id {task_id!r} is reserved for kept sessions and run records")
     base = private_runtime_base(user_home)
     if is_inside_temp(base):
         raise RunnerError(

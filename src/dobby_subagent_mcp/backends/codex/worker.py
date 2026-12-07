@@ -167,7 +167,8 @@ class CodexWorker:
         return None
 
     def prepare_runtime(self, spec: ResolvedInvocation) -> ChildRuntimeContext:
-        return _prepare_child_runtime(spec.artifacts)
+        # A no-repo run works in an empty directory of its own runtime.
+        return _prepare_child_runtime(spec.artifacts, workspace=spec.no_repo)
 
     async def check_cli(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, deadline: float) -> None:
         # A config Dobby cannot read or parse fails the run here, before the

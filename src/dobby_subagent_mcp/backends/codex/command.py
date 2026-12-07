@@ -78,6 +78,10 @@ def build_codex_command(
         "exec",
         "-C",
         str(spec.repo_root),
+        # A no-repo run's directory is empty and in no git repository, which
+        # codex exec refuses without this. Like --ignore-rules, `fork` takes it
+        # too, so it can stay before the subcommand.
+        *(["--skip-git-repo-check"] if spec.no_repo else []),
         "--color",
         "never",
         "--output-schema",

@@ -986,6 +986,107 @@ def test_paths_that_cannot_be_written_as_rules_fail_closed(tmp_path: Path, user_
         build_gemini_settings(spec, runtime, ())
 
 
+def _notes(tmp_path: Path) -> Path:
+    notes = tmp_path / "notes"
+    (notes / "plans").mkdir(parents=True)
+    (notes / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    return notes.resolve()
+
+
+def _no_repo_spec(tool: ToolName, **extra):
+    return create_runner().prepare(
+        tool,
+        InvocationRequest(prompt="p", repo_root="no-repo", provider=Provider.GEMINI, model="gemini-test", **extra),
+    )
+
+
+def test_a_no_repo_run_may_read_only_what_it_names_and_write_none_of_it(tmp_path: Path, user_home: Path) -> None:
+    notes = _notes(tmp_path)
+    plan, folder = notes / "plan.md", notes / "plans"
+    spec = _no_repo_spec(ToolName.PLAN, files=[str(plan)], extra_roots=[str(folder)])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    assert settings["permissions"] == {
+        "allow": [
+            f"write_file({runtime.scratch_root})",
+            f"read_file({folder})",
+            f"read_file({plan})",
+            f"read_file({user_home / '.gitconfig'})",
+        ],
+        "deny": [f"write_file({folder})", f"write_file({plan})", "mcp(*)"],
+    }
+    # Neither the empty directory it works in nor any run's records are granted.
+    assert not any(str(spec.repo_root) in rule for rule in settings["permissions"]["allow"])
+    assert not any(".no-repo-runs" in rule for rule in settings["permissions"]["allow"])
+
+
+def test_a_no_repo_run_that_names_nothing_reads_nothing_of_the_callers(tmp_path: Path, user_home: Path) -> None:
+    spec = _no_repo_spec(ToolName.BRAINSTORM)
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    assert settings["permissions"]["allow"] == [
+        f"write_file({runtime.scratch_root})",
+        f"read_file({user_home / '.gitconfig'})",
+    ]
+
+
+def test_a_repository_runs_files_add_no_rule(tmp_path: Path, user_home: Path) -> None:
+    """A repository run's files are hints: its grants are its roots alone."""
+    repo = _repo(tmp_path)
+    (repo / "a.py").write_text("x\n", encoding="utf-8")
+    plain = _spec(repo, ToolName.PLAN)
+    hinted = _spec(repo, ToolName.PLAN, files=[str(repo / "a.py"), "/etc/hosts"])
+    runtime = runtime_module.prepare_gemini_runtime(plain.artifacts, {})
+
+    settings, _env = build_gemini_settings(hinted, runtime, ())
+
+    assert settings == build_gemini_settings(plain, runtime, ())[0]
+
+
+@pytest.mark.parametrize("named_under_temp", [True, False])
+def test_a_named_file_under_temp_is_never_covered_by_a_temp_denial(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch, named_under_temp: bool
+) -> None:
+    notes = _notes(tmp_path)
+    elsewhere = tmp_path / "system-temp"
+    elsewhere.mkdir()
+    temp_root = notes if named_under_temp else elsewhere
+    spec = _no_repo_spec(ToolName.PLAN, files=[str(notes / "plan.md")])
+    runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
+    monkeypatch.setattr(command_module, "system_temp_roots", lambda: (temp_root,))
+
+    settings, _env = build_gemini_settings(spec, runtime, ())
+
+    assert (f"read_file({temp_root})" in settings["permissions"]["deny"]) is not named_under_temp
+    assert f"write_file({notes / 'plan.md'})" in settings["permissions"]["deny"]
+
+
+@pytest.mark.parametrize("no_repo", [True, False])
+def test_the_worker_environment_names_a_repository_only_when_there_is_one(
+    tmp_path: Path, user_home: Path, no_repo: bool
+) -> None:
+    repo = _repo(tmp_path)
+    spec = _no_repo_spec(ToolName.PLAN) if no_repo else _spec(repo, ToolName.PLAN)
+
+    text = command_module.gemini_prompt("rendered", spec, subagents=False)
+
+    assert ("There is no repository." in text) is no_repo
+    assert ("listing or searching the folder that holds a named file is denied" in text) is no_repo
+    assert (f"The repository is at {spec.repo_root}. Use absolute paths" in text) is not no_repo
+    assert ("Read AGENTS.md, CLAUDE.md or README.md at the repository root" in text) is not no_repo
+    # Everything after that part is the same for both.
+    assert text.endswith(
+        "- Shell commands have no network access.\n"
+        "- Put temporary files in $TMPDIR, your private scratch directory. The system temp directories are "
+        "not accessible.\n"
+        "- Do not use subagents.\n"
+    )
+
+
 def test_cleanup_removes_the_runtime_without_following_the_keychain_link(tmp_path: Path, user_home: Path) -> None:
     artifacts = create_run_artifacts(_repo(tmp_path))
     runtime = runtime_module.prepare_gemini_runtime(artifacts, {"fetchaller": {"command": "x"}})

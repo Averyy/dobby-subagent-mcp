@@ -33,6 +33,8 @@ from dobby_subagent_mcp.models import (
     MAX_WAIT_RUN_TIMEOUT_SECONDS,
     MIN_TIMEOUT_SECONDS,
     MULTI_AGENT_REVIEW_TIMEOUT_SECONDS,
+    NO_REPO,
+    NO_REPO_RECORD_TTL_SECONDS,
     RETAINED_SESSION_TTL_SECONDS,
     FollowUp,
     ModelInfo,
@@ -51,7 +53,7 @@ from dobby_subagent_mcp.models import (
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp.ownership import start_startup_sweep
-from dobby_subagent_mcp.paths import PathResolutionError, resolve_repo_root
+from dobby_subagent_mcp.paths import PathResolutionError, resolve_caller_root
 from dobby_subagent_mcp.review_agents import review_agent_assets_root, review_uses_orchestrator
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.runner import DobbyRunner
@@ -134,7 +136,8 @@ BaseParam = Annotated[
             "Pass `HEAD` to review uncommitted changes only. With `files`, only changes under those paths, which "
             "must be inside repo_root. Dobby lists the changed files and computes a bounded diff itself and gives "
             "them to every reviewer; review_details.scope reports what was covered and which patches were left "
-            "out. Only for `review`, or `start_run` with tool `review`; omit it to review the whole repository."
+            "out. Only for `review`, or `start_run` with tool `review`; omit it to review the whole repository. "
+            f"Not with repo_root `{NO_REPO}`, which has no git history."
         ),
     ),
 ]
@@ -152,7 +155,10 @@ FilesParam = Annotated[
     Field(
         description=(
             "Files to start from, absolute or relative to repo_root. The worker widens scope only when they are "
-            "not enough; omit for a repository-wide task."
+            f"not enough; omit for a repository-wide task. With repo_root `{NO_REPO}`, absolute paths of existing "
+            "regular files (put folders in extra_roots): Gemini can read only these and extra_roots, while "
+            "Codex's read-only sandbox reads whatever it reads in a repository run, so for Codex they focus the "
+            "work and do not confine it."
         )
     ),
 ]
@@ -162,7 +168,8 @@ ExtraRootsParam = Annotated[
     Field(
         description=(
             "Extra directories the run needs, absolute or relative to repo_root (a relative one must stay inside "
-            "it). Read-only tools may read them; build, validate and reverse_engineer may also write them."
+            "it). Read-only tools may read them; build, validate and reverse_engineer may also write them. With "
+            f"repo_root `{NO_REPO}`, absolute paths of existing directories, only ever read."
         )
     ),
 ]
@@ -278,7 +285,9 @@ CONTINUE_RUN_DESCRIPTION = (
     "continued: one still running (or left unfinished by a server that died), one that was cancelled, a multi-agent review, a danger=true run, "
     "a run that ended in sandbox_violation, an isolated build (isolation='worktree'), and a Gemini run that ended on "
     "a timeout or never reported its conversation (a Gemini follow-up needs agy 1.5.25 or newer). A follow-up to build, validate or reverse_engineer sees the "
-    "working tree as it is now, the earlier edits included, and its files_changed lists only its own changes."
+    "working tree as it is now, the earlier edits included, and its files_changed lists only its own changes. "
+    f"A `{NO_REPO}` run is continued with repo_root `{NO_REPO}`; its follow-up keeps the run's files as well as its "
+    "extra roots, adds any new files, and is refused if one of the inherited paths is gone."
 )
 
 
@@ -345,8 +354,9 @@ def _validate_repo_root_param(value: str) -> str:
     normalized = value.strip()
     if not normalized:
         raise ValueError("repo_root must not be empty")
-    if not Path(normalized).expanduser().is_absolute():
-        raise ValueError("repo_root must be an absolute path")
+    # Exactly this spelling: anything else is a path, so nobody runs without a repository by accident.
+    if normalized != NO_REPO and not Path(normalized).expanduser().is_absolute():
+        raise ValueError(f'repo_root must be an absolute path (or "{NO_REPO}")')
     return normalized
 
 
@@ -358,7 +368,10 @@ RepoRootParam = Annotated[
             "Absolute path to the top level of the target git worktree, not a directory inside it. "
             "It must be a git repository: for a plain folder, run `git init` there or copy the files into a "
             "scratch git repository. "
-            "Always pass the caller's active repository root; Dobby deliberately has no implicit repo fallback."
+            "Always pass the caller's active repository root; Dobby deliberately has no implicit repo fallback. "
+            "Only for plan, research, brainstorm or review of files outside any repository, pass exactly "
+            f"`{NO_REPO}` and name them in files or extra_roots (and use `{NO_REPO}` again to look the run up or "
+            "continue it). Never use it for work inside a repository."
         )
     ),
 ]
@@ -655,7 +668,10 @@ def _build_server(
             "neither has a default, and list_models shows the current options. Pass the absolute path of the "
             "top level of the caller's active git worktree as repo_root on every call except list_models; Dobby "
             "never guesses it, and a folder that is not a git repository is refused (git init it, or copy the "
-            "files into a scratch repository). "
+            "files into a scratch repository). For plan, research, brainstorm or review of files outside a "
+            f'repository, pass repo_root="{NO_REPO}" and name them in files or extra_roots; those runs are '
+            f"read-only, are looked up with repo_root=\"{NO_REPO}\" in one list shared by all of them, and their "
+            f"records are kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days. "
             "Use each tool's default timeout_seconds or longer: a short timeout kills the run. Review is direct "
             "with zero or one lens; two or more canonical lenses fan out to one subagent each (Codex multi-agent "
             "v2 or Gemini agy subagents). Multi-agent start_run defaults to "
@@ -1046,9 +1062,11 @@ def _build_server(
         reasoning_effort: FollowUpReasoningEffortParam = None,
         ctx: Context | None = None,
     ) -> AsyncRunHandle:
-        resolved_repo_root = resolve_repo_root(repo_root)
-        running = (
-            background_runs.is_running(resolved_repo_root, task_id) or runner.active_run(task_id) is not None
+        resolved_repo_root = resolve_caller_root(repo_root)
+        active = runner.active_run(task_id)
+        running = background_runs.is_running(resolved_repo_root, task_id) or (
+            # A run of the other kind, repository or no-repo, is never visible here.
+            active is not None and active.spec.no_repo == (resolved_repo_root == NO_REPO)
         )
         try:
             record = await asyncio.to_thread(
@@ -1067,7 +1085,9 @@ def _build_server(
             reasoning_effort=reasoning_effort or record.reasoning_effort,
             prompt=prompt,
             repo_root=repo_root,
-            files=files,
+            # A no-repo run's files are what it was allowed to read, so its
+            # follow-up reads them again; a repository run's were only hints.
+            files=files if record.files is None else [*record.files, *(files or [])],
             important_context=important_context,
             timeout_seconds=(
                 timeout_seconds if timeout_seconds is not None else DEFAULT_TOOL_TIMEOUT_SECONDS[record.tool]
@@ -1122,7 +1142,8 @@ def _build_server(
             "its final ToolResponse in result. Reads .dobby/runs when the run is not live in this server, so it "
             "also recovers results after a blocking call timed out or the server restarted. parent_task_id names "
             "the run a continue_run follow-up continued, and continuable_until says until when continue_run can "
-            "continue a finished run (null when it cannot)."
+            f"continue a finished run (null when it cannot). repo_root `{NO_REPO}` reads the records of no-repo "
+            f"runs, kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days in Dobby's private cache directory."
         ),
     )
     @_report_input_errors
@@ -1131,7 +1152,7 @@ def _build_server(
         repo_root: RepoRootParam,
         ctx: Context | None = None,
     ) -> RunLookupResponse:
-        resolved_repo_root = resolve_repo_root(repo_root)
+        resolved_repo_root = resolve_caller_root(repo_root)
         return background_runs.get(resolved_repo_root, task_id)
 
     @server.tool(
@@ -1171,7 +1192,7 @@ def _build_server(
         ] = DEFAULT_WAIT_RUN_TIMEOUT_SECONDS,
         ctx: Context | None = None,
     ) -> RunLookupResponse:
-        resolved_repo_root = resolve_repo_root(repo_root)
+        resolved_repo_root = resolve_caller_root(repo_root)
         clamped = max(1, min(int(timeout_seconds), MAX_WAIT_RUN_TIMEOUT_SECONDS))
         return await background_runs.wait(
             resolved_repo_root,
@@ -1197,7 +1218,7 @@ def _build_server(
         repo_root: RepoRootParam,
         ctx: Context | None = None,
     ) -> RunLookupResponse:
-        resolved_repo_root = resolve_repo_root(repo_root)
+        resolved_repo_root = resolve_caller_root(repo_root)
         return await background_runs.cancel(resolved_repo_root, task_id)
 
     @server.tool(
@@ -1207,7 +1228,8 @@ def _build_server(
             "List a repository's most recent runs from .dobby/runs, newest first, with each run's task_id, "
             "provider, tool, state, status, stop_reason, summary, parent_task_id (the run a follow-up continued) "
             "and continuable_until (until when continue_run can continue it). Use it to recover a task_id after "
-            "a caller-side timeout."
+            f"a caller-side timeout. repo_root `{NO_REPO}` lists no-repo runs: every one of this user, from any "
+            f"client or session, in one list, kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days."
         ),
     )
     @_report_input_errors
@@ -1216,7 +1238,7 @@ def _build_server(
         limit: Annotated[int, Field(description="How many runs to return.")] = 10,
         ctx: Context | None = None,
     ) -> RunListResponse:
-        resolved_repo_root = resolve_repo_root(repo_root)
+        resolved_repo_root = resolve_caller_root(repo_root)
         return background_runs.list(resolved_repo_root, limit=limit)
 
     _reject_unknown_tool_arguments(server)

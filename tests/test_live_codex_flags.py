@@ -15,8 +15,9 @@ from typing import IO
 import pytest
 from stop_harness import kill_group_quietly, pid_alive, wait_for
 
+from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.backends.codex.command import build_codex_command
-from dobby_subagent_mcp.models import InvocationRequest, ToolName
+from dobby_subagent_mcp.models import READ_ONLY_TOOLS, InvocationRequest, ToolName
 from dobby_subagent_mcp.server import create_runner
 
 
@@ -136,6 +137,48 @@ def test_exec_level_options_parse_before_the_fork_subcommand(codex_binary: str, 
 
     parsed = subprocess.run(
         [codex_binary, "exec", "-C", str(repo_root), "--color", "never", "-s", "read-only", "fork", "--help"],
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert parsed.returncode == 0, parsed.stderr
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("tool", sorted(READ_ONLY_TOOLS, key=lambda tool: tool.value))
+def test_no_repo_flags_are_accepted_by_the_installed_codex(
+    codex_binary: str, tool: ToolName, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A no-repo run's command, new or follow-up, adds `--skip-git-repo-check` before any `fork`."""
+    # Live tests keep the real private runtime base; this one only builds
+    # commands, so its run record goes into the test's own tree.
+    monkeypatch.setattr(paths_module, "private_runtime_base", lambda user_home=None: tmp_path / "cache")
+    monkeypatch.setattr(paths_module, "is_inside_temp", lambda path: False)
+    runner = create_runner()
+    spec = runner.prepare(
+        tool, InvocationRequest(provider="codex", model="gpt-6.1-sol", prompt="flag check", repo_root="no-repo")
+    )
+
+    for session in (None, _FIXTURE_SESSION):
+        argv = build_codex_command(
+            spec, codex_binary, spec.artifacts.output_schema_json, runner.review_agents_root, fork_session_id=session
+        ).argv
+
+        before = argv[: argv.index("fork")] if session is not None else argv
+        flags = {argument for argument in before if argument.startswith("-") and argument != "-"}
+        assert "--skip-git-repo-check" in flags
+        assert sorted(flags - _accepted_flags(codex_binary)) == []
+        if session is not None:
+            assert sorted(flags - _EXEC_LEVEL_FLAGS - _fork_flags(codex_binary)) == []
+
+
+@pytest.mark.live
+def test_the_git_check_flag_parses_before_the_fork_subcommand(codex_binary: str, tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    parsed = subprocess.run(
+        [codex_binary, "exec", "-C", str(empty), "--skip-git-repo-check", "--color", "never", "-s", "read-only",
+         "fork", "--help"],
         capture_output=True, text=True, timeout=60,
     )
 
