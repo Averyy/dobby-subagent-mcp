@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.6 - 2026-12-07
 
 - Fixed a process leak: a cancel or timeout that arrived while a worker or helper was still starting killed only that process and left the ones it had already started (such as `git` commands) running. Dobby now waits for the start to finish and stops the whole process group.
 
