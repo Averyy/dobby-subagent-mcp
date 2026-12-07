@@ -201,6 +201,47 @@ def test_owner_record_learns_the_worker_once_it_is_known(home: Path) -> None:
         ownership.release_runtime(root)
 
 
+def test_a_runtime_is_held_exactly_while_a_server_holds_its_lock(home: Path) -> None:
+    root = private_runtime_root("held-run", user_home=home)
+
+    assert ownership.runtime_is_held(root) is True
+    ownership.release_runtime(root)
+    assert ownership.runtime_is_held(root) is False
+    # The probe gave its own lock back.
+    assert _lock_is_free(root)
+
+
+@pytest.mark.parametrize("what", ["no-runtime", "no-owner", "no-lock", "linked-lock", "unlockable"])
+def test_only_a_claimed_runtime_with_a_taken_lock_counts_as_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    root = tmp_path / "runtime"
+    holder = None
+    if what != "no-runtime":
+        root.mkdir()
+        lock = tmp_path / "elsewhere.lock" if what == "linked-lock" else root / ownership.LOCK_FILENAME
+        if what != "no-lock":
+            holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if what == "linked-lock":
+            (root / ownership.LOCK_FILENAME).symlink_to(lock)
+        # Without owner.json it may be a claim in progress, which a probe would make fail.
+        if what != "no-owner":
+            (root / ownership.OWNER_FILENAME).write_text("{}", encoding="utf-8")
+    if what == "unlockable":
+
+        def refuse(fd: int, operation: int) -> bool:
+            raise OSError(errno.ENOLCK, "no locks")
+
+        monkeypatch.setattr(ownership, "_flock_now", refuse)
+    try:
+        assert ownership.runtime_is_held(root) is False
+    finally:
+        if holder is not None:
+            os.close(holder)
+    assert os.path.lexists(root) is (what != "no-runtime")
+
+
 def test_recording_a_worker_for_an_unclaimed_runtime_writes_nothing(tmp_path: Path) -> None:
     ownership.record_worker(tmp_path, 1, 1)
     assert not (tmp_path / ownership.OWNER_FILENAME).exists()

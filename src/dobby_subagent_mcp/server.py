@@ -367,12 +367,12 @@ RepoRootParam = Annotated[
     Field(
         description=(
             "Absolute path to the top level of the target git worktree, not a directory inside it. "
-            "It must be a git repository: for a plain folder, run `git init` there or copy the files into a "
-            "scratch git repository. "
             "Always pass the caller's active repository root; Dobby deliberately has no implicit repo fallback. "
             "Only for plan, research, brainstorm or review of files outside any repository, pass exactly "
             f"`{NO_REPO}` and name them in files or extra_roots (and use `{NO_REPO}` again to look the run up or "
-            "continue it). Never use it for work inside a repository."
+            "continue it). Never use it for work inside a repository. Any other folder that is not a git "
+            "repository is refused: build, validate and reverse_engineer need one, so copy the files into a scratch "
+            "git repository, or run `git init` in the folder only if the user wants that."
         )
     ),
 ]
@@ -668,11 +668,12 @@ def _build_server(
             "only), and get a structured result. Every worker call and start_run must name provider and model; "
             "neither has a default, and list_models shows the current options. Pass the absolute path of the "
             "top level of the caller's active git worktree as repo_root on every call except list_models; Dobby "
-            "never guesses it, and a folder that is not a git repository is refused (git init it, or copy the "
-            "files into a scratch repository). For plan, research, brainstorm or review of files outside a "
+            "never guesses it. For plan, research, brainstorm or review of files outside a "
             f'repository, pass repo_root="{NO_REPO}" and name them in files or extra_roots; those runs are '
             f"read-only, are looked up with repo_root=\"{NO_REPO}\" in one list shared by all of them, and their "
-            f"records are kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days. "
+            f"records are kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days. Any other folder that is not a git "
+            "repository is refused (for work that changes files, copy them into a scratch git repository; run git "
+            "init in the user's folder only if they want that). "
             "Use each tool's default timeout_seconds or longer: a short timeout kills the run. Review is direct "
             "with zero or one lens; two or more canonical lenses fan out to one subagent each (Codex multi-agent "
             "v2 or Gemini agy subagents). Multi-agent start_run defaults to "
@@ -1106,6 +1107,7 @@ def _build_server(
                 session_id=record.session_id,
                 parent_usage=record.usage,
                 workspace_task_id=record.workspace_task_id,
+                inherited_files=record.files or [],
             ),
         )
         return background_runs.start(spec)
@@ -1141,8 +1143,9 @@ def _build_server(
         description=(
             "Non-blocking: return a run's state (running, finished, unknown or not_found) and, once finished, "
             "its final ToolResponse in result. Reads .dobby/runs when the run is not live in this server, so it "
-            "also recovers results after a blocking call timed out or the server restarted. parent_task_id names "
-            "the run a continue_run follow-up continued, and continuable_until says until when continue_run can "
+            "also recovers results after a blocking call timed out or the server restarted. A run another server "
+            "is still running is unknown, and its summary says so. parent_task_id names the run a continue_run "
+            "follow-up continued, and continuable_until says until when continue_run can "
             f"continue a finished run (null when it cannot). repo_root `{NO_REPO}` reads the records of no-repo "
             f"runs, kept {NO_REPO_RECORD_TTL_SECONDS // 86_400} days in Dobby's private cache directory."
         ),
@@ -1226,7 +1229,7 @@ def _build_server(
         name="list_runs",
         structured_output=True,
         description=(
-            "List a repository's most recent runs from .dobby/runs, newest first, with each run's task_id, "
+            "List a repository's most recent runs from .dobby/runs, newest start first, with each run's task_id, "
             "provider, tool, state, status, stop_reason, summary, parent_task_id (the run a follow-up continued) "
             "and continuable_until (until when continue_run can continue it). Use it to recover a task_id after "
             f"a caller-side timeout. repo_root `{NO_REPO}` lists no-repo runs: every one of this user, from any "

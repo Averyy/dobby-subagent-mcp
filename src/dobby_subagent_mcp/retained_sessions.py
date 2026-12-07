@@ -176,12 +176,13 @@ def unfinished_message(task_id: str) -> str:
 
     It is live in another Dobby server, or that server died: only a server's
     next start marks the dead one's runs, and the run's records cannot tell
-    the two apart.
+    the two apart (``get_run`` does, by the run's runtime lock). ``wait_run``
+    here does not wait for another server's run.
     """
     return (
         f"Run {task_id} has no final result yet: it is still running in another Dobby server, or that server died "
-        "and left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is "
-        "running, wait for it with wait_run, then continue it."
+        "and left it unfinished, and a run that died cannot be continued. Check it with get_run, and continue it "
+        "once that shows it finished."
     )
 
 

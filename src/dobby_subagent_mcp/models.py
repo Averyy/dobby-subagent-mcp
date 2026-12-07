@@ -656,7 +656,7 @@ class RunLookupResponse(BaseModel):
     state: AsyncRunState = Field(
         description=(
             "running (live in this server), finished (final result available), unknown (no readable final "
-            "result), or not_found."
+            "result, including a run another server is still running, as the summary then says), or not_found."
         )
     )
     summary: str
@@ -805,6 +805,9 @@ class FollowUp(BaseModel):
     # conversation's commands in that run's workspace directory, so the
     # follow-up puts it back and works there.
     workspace_task_id: str | None = None
+    # No-repo runs only: the files in the follow-up's request that came from
+    # the continued run, so that refusing one says the caller never passed it.
+    inherited_files: list[str] = Field(default_factory=list)
 
     @field_validator("session_id")
     @classmethod

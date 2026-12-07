@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dobby_subagent_mcp import retained_sessions
+from dobby_subagent_mcp import ownership, paths, retained_sessions
 from dobby_subagent_mcp.finalize import blocked_response
 from dobby_subagent_mcp.models import (
     NO_REPO,
@@ -36,6 +36,7 @@ from dobby_subagent_mcp.paths import (
     PathResolutionError,
     read_run_artifact,
     run_artifacts_for_task,
+    run_artifacts_in,
     runs_root_for_repo,
 )
 from dobby_subagent_mcp.runner import ActiveRun, DobbyRunner, _persist
@@ -418,17 +419,20 @@ class BackgroundRunManager:
         if not runs_root.exists():
             return RunListResponse(repo_root=str(repo_root), runs=[])
 
-        def _mtime(path: Path) -> float:
-            try:
-                return path.stat().st_mtime
-            except OSError:
-                # Run dir deleted/renamed concurrently; sort it last instead of
-                # raising out of list_runs.
-                return 0.0
+        def _started(run_dir: Path) -> float:
+            # request.json is written once, as the run starts. The directory's
+            # own time moves with every later write, the final result's too,
+            # and serves only a run that has no request.json yet.
+            for path in (run_artifacts_in(run_dir).request_json, run_dir):
+                with suppress(OSError):
+                    return path.lstat().st_mtime
+            # Run dir deleted/renamed concurrently; sort it last instead of
+            # raising out of list_runs.
+            return 0.0
 
         run_dirs = sorted(
             (path for path in runs_root.iterdir() if path.is_dir() and not path.is_symlink()),
-            key=_mtime,
+            key=_started,
             reverse=True,
         )
         runs: list[RunSummary] = []
@@ -547,17 +551,35 @@ class BackgroundRunManager:
         result, issue = self._load_result(artifacts)
         if result is not None:
             if result.result_state == ResultArtifactState.PLACEHOLDER:
+                # The placeholder is there from the start of a run, so it says
+                # nothing about a death while a server still holds the run.
+                if ownership.runtime_is_held(paths.private_runtime_base() / task_id):
+                    summary = (
+                        f"{result.tool.value} run {task_id} has no result yet: a Dobby server is still running it, "
+                        "but not as a background run of this one, so wait_run does not wait for it here. Call "
+                        "get_run again later."
+                    )
+                    # What was found before the run, without the placeholder's own text.
+                    warnings = [warning for warning in result.warnings if warning != result.summary]
+                else:
+                    summary = (
+                        "Run directory exists, but only a placeholder result artifact is available; no final result "
+                        "was written."
+                    )
+                    warnings = [
+                        *result.warnings,
+                        "Result artifact is still a placeholder; Dobby did not persist a final ToolResponse.",
+                    ]
                 return RunLookupResponse(
                     task_id=task_id,
                     state=AsyncRunState.UNKNOWN,
-                    summary="Run directory exists, but only a placeholder result artifact is available; no final result was written.",
+                    summary=summary,
                     repo_root=str(repo_root),
                     tool=result.tool,
                     provider=result.provider,
                     result_state=result.result_state,
                     artifact_paths=result.artifact_paths,
-                    warnings=list(result.warnings)
-                    + ["Result artifact is still a placeholder; Dobby did not persist a final ToolResponse."],
+                    warnings=warnings,
                     parent_task_id=self._parent_task_id(result, artifacts),
                 )
             return self._lookup_from_result(repo_root, result.tool, result, artifacts=artifacts)

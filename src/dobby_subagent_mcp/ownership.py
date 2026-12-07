@@ -149,6 +149,27 @@ def record_worker(root: Path | None, pid: int, pgid: int) -> None:
         _LOGGER.warning("Could not record the worker in %s: %s", root / OWNER_FILENAME, exc)
 
 
+def runtime_is_held(root: Path) -> bool:
+    """Whether the lock of the private runtime ``root`` is held: a live server is still running its run.
+
+    Only a claimed runtime is probed: ``owner.json`` is written once the lock
+    is held, so a claim in progress never meets this. A shared lock is taken
+    for an instant; nothing is created, changed or followed.
+    """
+    if not os.path.lexists(root / OWNER_FILENAME):
+        return False
+    try:
+        fd = os.open(root / LOCK_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        return not _flock_now(fd, fcntl.LOCK_SH)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def release_runtime(root: Path) -> None:
     """Give up the lock of ``root``; a no-op when this process does not hold it."""
     with _claims_lock:

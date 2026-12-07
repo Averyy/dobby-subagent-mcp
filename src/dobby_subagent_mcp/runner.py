@@ -7,8 +7,8 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import ExitStack, suppress
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1005,9 +1005,9 @@ class DobbyRunner:
     @staticmethod
     def _write_aborted_stub(spec: ResolvedInvocation) -> None:
         stub_summary = (
-            "Run did not complete. This placeholder indicates Dobby was cancelled "
-            "or killed before the worker returned a result. The normal completion "
-            "path would have overwritten this file."
+            "Run did not complete. Dobby writes this placeholder when a run starts and replaces it when the run "
+            "ends: if no server is still running it, Dobby was cancelled or killed before the worker returned a "
+            "result."
         )
         _persist(spec, blocked_response(spec, stub_summary, stop_reason=StopReason.CANCELLED, placeholder=True))
 
@@ -1059,14 +1059,20 @@ class DobbyRunner:
             if request.isolation != Isolation.NONE:
                 raise InvocationValidationError("A follow-up never runs in an isolated worktree")
         if request.no_repo:
-            return _check_named_paths(request)
+            if follow_up is not None:
+                # What the continued run could read first, by itself.
+                with _inherited_from(follow_up):
+                    _check_named_paths(request.provider, follow_up.inherited_files, request.extra_roots)
+            return _check_named_paths(request.provider, request.files, request.extra_roots)
         repo_root = resolve_repo_root(request.repo_root)
-        # Relative extra roots stay relative to the caller's checkout, so the
-        # overlap check refuses them for an isolated build.
-        extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
-        # A danger run has full access whatever its roots are.
-        if tool in MUTATING_TOOLS and not request.danger:
-            _refuse_writable_private_base(extra_roots)
+        # continue_run takes no extra roots: a follow-up's are all inherited.
+        with _inherited_from(follow_up):
+            # Relative extra roots stay relative to the caller's checkout, so
+            # the overlap check refuses them for an isolated build.
+            extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+            # A danger run has full access whatever its roots are.
+            if tool in MUTATING_TOOLS and not request.danger:
+                _refuse_writable_private_base(extra_roots)
         start_commit = (
             resolve_start_commit(repo_root, request.start_point) if request.isolation == Isolation.WORKTREE else None
         )
@@ -1269,10 +1275,22 @@ def _refuse_writable_private_base(extra_roots: Sequence[Path]) -> None:
             )
 
 
-def _check_named_paths(request: InvocationRequest) -> CheckedRequest:
+@contextmanager
+def _inherited_from(follow_up: FollowUp | None) -> Iterator[None]:
+    """Say of a path refused inside that a follow-up inherits it: the caller of continue_run never passed it."""
+    try:
+        yield
+    except PathResolutionError as exc:
+        if follow_up is None:
+            raise
+        reason = f"a path its follow-up inherits is no longer usable. Restore it, or start a new run. {exc}"
+        raise PathResolutionError(retained_sessions.cannot_continue(follow_up.parent_task_id, reason)) from None
+
+
+def _check_named_paths(provider: Provider, files: Sequence[str], extra_roots: Sequence[str]) -> CheckedRequest:
     """A no-repo run's files and extra roots, resolved; nothing of any repository is looked up."""
-    files, extra_roots = no_repo_runs.resolve_named_paths(request.files, request.extra_roots)
-    if request.provider == Provider.GEMINI:
+    files, extra_roots = no_repo_runs.resolve_named_paths(files, extra_roots)
+    if provider == Provider.GEMINI:
         for path in (*files, *extra_roots):
             if not expressible(path):
                 raise PathResolutionError(

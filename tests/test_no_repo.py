@@ -1052,8 +1052,71 @@ async def test_a_follow_up_is_refused_when_what_its_parent_read_is_gone(world: W
     with pytest.raises(ToolError) as refused:
         await world.follow(parent)
 
-    assert str(refused.value) == _refusal("continue_run", message)
+    # The caller of continue_run passed no path, so the refusal says whose it is.
+    assert str(refused.value) == _refusal("continue_run", _inherited(parent, message))
     assert _record_names() == records
+
+
+def _inherited(parent: str, message: str) -> str:
+    return (
+        f"Run {parent} cannot be continued: a path its follow-up inherits is no longer usable. Restore it, or start "
+        f"a new run. {message}"
+    )
+
+
+@pytest.mark.parametrize("named_nothing_before", [True, False])
+@pytest.mark.asyncio
+async def test_a_missing_file_the_follow_up_adds_is_not_called_inherited(
+    world: World, named_nothing_before: bool
+) -> None:
+    plan, absent = world.notes / "plan.md", world.notes / "absent.md"
+    parent = await world.parent(files=[] if named_nothing_before else [str(plan)])
+    records = _record_names()
+
+    with pytest.raises(ToolError) as refused:
+        await world.follow(parent, files=[str(absent)])
+
+    assert str(refused.value) == _refusal("continue_run", f"files path does not exist: {absent}")
+    assert _record_names() == records
+
+
+@GEMINI_ONLY_ON_MACOS
+@pytest.mark.asyncio
+async def test_what_gemini_cannot_read_any_more_is_refused_as_inherited(world: World) -> None:
+    """A rule of the provider's own, not only a missing path: an inherited file that now leads into system temp."""
+    plan = world.notes / "plan.md"
+    parent = await world.parent(provider="gemini", files=[str(plan)])
+    moved = Path(tempfile.gettempdir()) / "moved.md"
+    moved.write_text("moved\n", encoding="utf-8")
+    plan.unlink()
+    plan.symlink_to(moved)
+
+    with pytest.raises(ToolError) as refused:
+        await world.follow(parent)
+
+    assert str(refused.value).startswith(
+        _refusal("continue_run", _inherited(parent, f"A Gemini no-repo run cannot read {moved.resolve()}: "))
+    ), str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_a_repository_follow_up_says_its_missing_extra_root_is_inherited(world: World, tmp_path: Path) -> None:
+    repo = str(world.repo)
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    parent = (await world.start(repo_root=repo, extra_roots=[str(folder)])).task_id
+    await world.finish(parent, repo)
+    folder.rmdir()
+    message = f"Extra root does not exist: {folder.resolve()}"
+
+    with pytest.raises(ToolError) as refused:
+        await world.follow(parent, repo_root=repo)
+    # A new run that names it is told only what is wrong.
+    with pytest.raises(ToolError) as fresh:
+        await world.start(repo_root=repo, extra_roots=[str(folder)])
+
+    assert str(refused.value) == _refusal("continue_run", _inherited(parent, message))
+    assert str(fresh.value) == _refusal("start_run", message)
 
 
 @pytest.mark.asyncio
@@ -1444,6 +1507,45 @@ def test_a_no_repo_run_over_stdio_leaves_the_notes_as_they_were_and_is_found(tmp
     # Byte for byte as it was, with nothing new in it, hidden entries included.
     assert _snapshot(notes) == before
     assert not os.path.lexists(server.runtime_base / task_id)
+
+
+def test_a_run_another_server_is_still_running_is_not_reported_dead(tmp_path: Path) -> None:
+    """Every client shares the no-repo list, so another session often meets a live run."""
+    first = _server(tmp_path / "world", FAKE_SILENCE="120")
+    second = None
+    state = None
+    try:
+        handle = first.result(
+            first.call(
+                "start_run",
+                {
+                    "tool": "brainstorm", "repo_root": "no-repo", "provider": "codex", "model": MODELS["codex"],
+                    "prompt": "p",
+                },
+            ),
+            timeout=60,
+        )
+        task_id = handle["task_id"]
+        run_dir = first.runtime_base.resolve() / NO_REPO_RUNS_DIRNAME / task_id
+        state = wait_for(lambda: worker_state(run_dir), 60)
+        second = _server(tmp_path / "world", FAKE_SILENCE="0")
+        found = second.result(second.call("get_run", {"repo_root": "no-repo", "task_id": task_id}))
+        [listed] = second.result(second.call("list_runs", {"repo_root": "no-repo"}))["runs"]
+        # The probe took nothing from the server that runs it.
+        cancelled = first.result(first.call("cancel_run", {"repo_root": "no-repo", "task_id": task_id}), timeout=60)
+    finally:
+        first.close()
+        if second is not None:
+            second.close()
+        if state is not None:
+            kill_group_quietly(state["pgid"])
+
+    still_running = f"brainstorm run {task_id} has no result yet: a Dobby server is still running it,"
+    assert (found["state"], found["result_state"]) == ("unknown", "placeholder")
+    assert found["summary"].startswith(still_running), found
+    assert not any("cancelled or killed" in text for text in [found["summary"], *found["warnings"]]), found
+    assert listed["summary"] == found["summary"]
+    assert (cancelled["state"], cancelled["stop_reason"]) == ("finished", "cancelled")
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

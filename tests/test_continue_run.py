@@ -467,8 +467,8 @@ async def test_a_placeholder_result_may_be_a_run_elsewhere_or_one_whose_server_d
     assert str(caught.value) == _refusal(
         "continue_run",
         "Run live-elsewhere has no final result yet: it is still running in another Dobby server, or that server "
-        "died and left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is "
-        "running, wait for it with wait_run, then continue it.",
+        "died and left it unfinished, and a run that died cannot be continued. Check it with get_run, and "
+        "continue it once that shows it finished.",
     )
 
 

@@ -1103,8 +1103,8 @@ def test_a_run_with_no_final_result_may_be_live_elsewhere_or_dead(repo: Path, re
     # the same placeholder, and nothing in the run's records says which it is.
     assert _explained(repo) == (
         "Run run-1 has no final result yet: it is still running in another Dobby server, or that server died and "
-        "left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is running, "
-        "wait for it with wait_run, then continue it."
+        "left it unfinished, and a run that died cannot be continued. Check it with get_run, and continue it once "
+        "that shows it finished."
     )
 
 

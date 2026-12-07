@@ -39,7 +39,22 @@ _MACOS_GHIDRA_SOCKET_SCAN_PATTERNS = ("*/*/T/ghidra-mcp-{user}", "*/*/*/T/ghidra
 _GHIDRA_BRIDGE_SCRIPT = "bridge_mcp_ghidra.py"
 
 
-def resolve_repo_root(value: str) -> Path:
+# What to do about a folder that is not a git repository. no-repo comes first,
+# and `git init` only on the user's say-so: it changes their folder.
+_RUN_OUTSIDE_A_WORKTREE = (
+    "For plan, research, brainstorm or review of files that are in no repository, pass "
+    f'repo_root="{NO_REPO}" and name them in files or extra_roots. build, validate and reverse_engineer need a git '
+    "repository: copy the files into a scratch git repository and pass that, or run `git init` in that folder only "
+    "if the user wants it to become one."
+)
+# For get_run, wait_run, list_runs, cancel_run and continue_run, which name no files.
+_LOOKUP_OUTSIDE_A_WORKTREE = (
+    f'A run started with repo_root="{NO_REPO}" is looked up, cancelled and continued with repo_root="{NO_REPO}"; '
+    "a repository's run with the top level of that repository."
+)
+
+
+def resolve_repo_root(value: str, *, outside_a_worktree: str = _RUN_OUTSIDE_A_WORKTREE) -> Path:
     """The caller's repository: the top level of a git worktree, named by an absolute path.
 
     A subdirectory is refused rather than widened to its top level. Git
@@ -57,12 +72,7 @@ def resolve_repo_root(value: str) -> Path:
         raise PathResolutionError(f"Repo root is not a directory: {repo_root}")
     top_level = git_worktree_top_level(repo_root)
     if top_level is None:
-        raise PathResolutionError(
-            f"Repo root is not inside a git worktree: {repo_root}. "
-            "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
-            "repository and pass that. For plan, research, brainstorm or review of files outside a repository, "
-            f'pass repo_root="{NO_REPO}" and name them in files or extra_roots.'
-        )
+        raise PathResolutionError(f"Repo root is not inside a git worktree: {repo_root}. {outside_a_worktree}")
     try:
         same = os.path.samefile(top_level, repo_root)
     except OSError:
@@ -81,7 +91,7 @@ def resolve_caller_root(value: str) -> RepoRef:
     """What a lookup or follow-up names: ``NO_REPO`` exactly, else ``resolve_repo_root``."""
     if value == NO_REPO:
         return NO_REPO
-    return resolve_repo_root(value)
+    return resolve_repo_root(value, outside_a_worktree=_LOOKUP_OUTSIDE_A_WORKTREE)
 
 
 def resolve_extra_roots(repo_root: Path, extra_roots: list[str]) -> list[Path]:
