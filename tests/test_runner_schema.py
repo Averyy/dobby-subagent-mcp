@@ -7694,3 +7694,21 @@ async def test_a_multi_agent_review_with_base_reports_its_scope(
     assert any("with the same `base`" in step for step in result.next_steps)
     prompt = Path(result.artifact_paths["prompt_txt"]).read_text(encoding="utf-8")
     assert prompt.count('"scope_sha256":"') == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [None, 30.0])
+async def test_one_failed_output_reader_never_cuts_the_others_short(timeout: float | None) -> None:
+    """The pumps are waited for together: one that raises is not an answer, and the rest still finish."""
+
+    async def fails() -> None:
+        raise OSError("log disk full")
+
+    async def finishes_later() -> str:
+        await asyncio.sleep(0.05)
+        return "drained"
+
+    tasks = [asyncio.create_task(fails()), asyncio.create_task(finishes_later())]
+
+    assert await runner_module._gather_process_io_tasks(tasks, timeout) is True
+    assert tasks[1].done() and tasks[1].result() == "drained"
