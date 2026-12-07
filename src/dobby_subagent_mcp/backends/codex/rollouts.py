@@ -766,7 +766,7 @@ def _review_rollout_evidence(
     # own read issue where it was read, and a *duplicate* spawn of a selected
     # lens is a per-lens integrity failure raised by `_rollout_validation_issues`
     # (`spawn_attempt_count > 1`). Quarantining globally here contradicted
-    # AGENTS.md and discarded the independently verified findings of every lens
+    # docs/internals/review-evidence.md and discarded the independently verified findings of every lens
     # that was spawned exactly once and delivered normally.
     if unexpected_started:
         read_issues.append("unexpected v2 started tasks: " + ", ".join(unexpected_started))

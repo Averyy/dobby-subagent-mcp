@@ -120,7 +120,7 @@ Every rollout check assumes the read-only-sandboxed parent Codex process cannot 
 
 ### Known-equivalent mutants (do not "fix" with tests)
 
-Mutation testing (`scripts/mutation_test.py`, see AGENTS.md) over every
+Mutation testing (`scripts/mutation_test.py`, see docs/internals/testing.md) over every
 executed comparison, boolean operator, `not`, and bool constant reports these
 as surviving. Each was checked and is genuinely unkillable, so a test for it
 would assert nothing. The machine-readable survivor list that the CI mutation

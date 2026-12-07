@@ -465,6 +465,6 @@ DOBBY_RUN_LIVE_V2=1 uv run pytest -m live tests/test_live_codex_v2.py tests/test
 DOBBY_RUN_LIVE_GEMINI=1 uv run pytest -m live tests/test_live_gemini.py
 ```
 
-Mutation testing is described in `AGENTS.md`.
+Mutation testing is described in `docs/internals/testing.md`.
 
-Release tags must exactly match `project.version`; for version `0.2.0`, tag `v0.2.0`. The publish workflow checks this before testing and building. A release is ready only after the full suite, both authenticated live suites, `uv build`, and an MCP initialize check of the installed wheel over stdio, which must advertise Dobby's version, all pass. The source distribution includes `AGENTS.md`, `CHANGELOG.md`, `scripts/` and `tests/`.
+Release tags must exactly match `project.version`; for version `0.2.0`, tag `v0.2.0`. The publish workflow checks this before testing and building. A release is ready only after the full suite, both authenticated live suites, `uv build`, and an MCP initialize check of the installed wheel over stdio, which must advertise Dobby's version, all pass. The source distribution includes `AGENTS.md`, `CHANGELOG.md`, `docs/`, `scripts/` and `tests/`.

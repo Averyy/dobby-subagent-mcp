@@ -2325,7 +2325,7 @@ def test_duplicate_spawn_of_one_lens_keeps_the_other_lenses_findings(
 ) -> None:
     """A duplicate spawn is per-lens integrity loss, never a global quarantine.
 
-    AGENTS.md lists duplicate spawns among the deviations that "exclude that
+    docs/internals/review-evidence.md lists duplicate spawns among the deviations that "exclude that
     lens entirely ... but the lenses that passed still return their
     independently verified findings", and reserves whole-review quarantine for
     a *global* evidence failure. A raw `spawn_call_count > len(definitions)`
@@ -2897,7 +2897,7 @@ def test_v2_review_rollouts_reject_nonisolated_spawn_contract(
     # A spawn that ignored the isolation contract is an integrity failure, not
     # coverage loss: a child ran that Dobby never asked for. Downgrading it
     # would let the remaining lenses be returned with manifest_validated=true,
-    # contradicting the exact-role/task/fork guarantee in README and AGENTS.md.
+    # contradicting the exact-role/task/fork guarantee in README and docs/internals/review-evidence.md.
     lens_issues = _rollout_validation_issues(evidence.agents[0])
     assert any("fork_turns" in issue for issue in lens_issues.integrity)
 

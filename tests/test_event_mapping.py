@@ -1,7 +1,7 @@
 """ACP event mapping.
 
 `_meta.acpEvent` on every progress notification is a client-visible contract
-(AGENTS.md, "Release verification"), and these mappers are what produce it.
+(docs/internals/release.md), and these mappers are what produce it.
 Most of the module had no coverage, so a mis-mapped tool call, a dropped error,
 or a wrong `kind` would have reached clients silently.
 """

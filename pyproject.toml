@@ -81,6 +81,7 @@ markers = [
 source-include = [
     "AGENTS.md",
     "CHANGELOG.md",
+    "docs/**",
     "scripts/**",
     "tests/**",
 ]
