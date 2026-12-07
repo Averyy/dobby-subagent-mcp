@@ -11,7 +11,7 @@ All notable user-facing changes to Dobby Subagent MCP are recorded here.
 - `get_run` and `list_runs` no longer say that a run another server is still running was cancelled or killed: its `state` stays `unknown`, and the summary says a server is running it. The placeholder `result.json` written at the start says what it means in both cases, and `continue_run`'s refusal of an unfinished run no longer says to wait for it with `wait_run`, which does not wait for another server's run.
 - `list_runs` orders runs by when they started. It ordered them by their directory's last write, so a run that finished late was listed above newer ones.
 - **Security:** a `build`, `validate` or `reverse_engineer` without `danger=true` is now refused an extra root that holds or lies inside Dobby's cache directory, such as `~/Library/Caches`. A worker there could rewrite a no-repo run's `result.json`, a kept session or another run's runtime. The repository itself and your own Codex `writable_roots` are not checked.
-- `llms.txt` is rewritten to hold only what a caller needs; the internals it carried are in the README.
+- The README and `llms.txt` are much shorter and hold what a user or calling model needs; detailed behaviour is in `docs/reference.md`.
 
 ## 0.2.3 - 2026-12-07
 

@@ -7,7 +7,7 @@ Dobby (`dobby-subagent-mcp`) is a stdio MCP server that hands scoped tasks to th
 - Use `uv` for dependency management and run Python commands through `uv run`.
 - Preserve unrelated worktree changes. The repository may intentionally be dirty while Dobby reviews it.
 - Run the focused tests for changed code, then `uv run pytest` before handing off a runtime change. Lint with `uvx ruff check src tests scripts`.
-- Keep `README.md`, `llms.txt`, MCP tool and parameter descriptions, schemas, prompts, and tests synchronized when changing a public request or response contract. `llms.txt` is for callers: what to pass and what comes back, not internals.
+- Keep `README.md`, `docs/reference.md`, `llms.txt`, MCP tool and parameter descriptions, schemas, prompts, and tests synchronized when changing a public request or response contract. `llms.txt` is for callers: what to pass and what comes back, not internals.
 - The default environment is Python 3.12; check process-handling changes on the newest 3.13 and 3.14 too (CI runs 3.12 through 3.15).
 
 ## Read before changing
