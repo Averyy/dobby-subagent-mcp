@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import no_repo_runs, ownership, retained_sessions
+from dobby_subagent_mcp import no_repo_runs, ownership, paths, retained_sessions
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -387,7 +387,7 @@ class DobbyRunner:
             self._unregister_run(run)
             if spec.no_repo:
                 # Old records go even on a server that never restarts.
-                no_repo_runs.sweep_quietly()
+                no_repo_runs.sweep_in_background()
 
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
@@ -1064,6 +1064,9 @@ class DobbyRunner:
         # Relative extra roots stay relative to the caller's checkout, so the
         # overlap check refuses them for an isolated build.
         extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+        # A danger run has full access whatever its roots are.
+        if tool in MUTATING_TOOLS and not request.danger:
+            _refuse_writable_private_base(extra_roots)
         start_commit = (
             resolve_start_commit(repo_root, request.start_point) if request.isolation == Isolation.WORKTREE else None
         )
@@ -1250,6 +1253,22 @@ def _refuse_what_needs_a_repository(tool: ToolName, request: InvocationRequest) 
         )
 
 
+def _refuse_writable_private_base(extra_roots: Sequence[Path]) -> None:
+    """Refuse a writable extra root that reaches Dobby's private runtime base.
+
+    A worker could then rewrite what Dobby reads back from there: a no-repo
+    run's ``result.json``, which ``get_run`` returns as written, a kept
+    session, or another run's runtime.
+    """
+    for root in extra_roots:
+        base = paths.private_base_overlapping(root)
+        if base is not None:
+            raise PathResolutionError(
+                f"Extra root {root} holds, or lies inside, {base}, where Dobby keeps its private runtimes, kept "
+                "sessions and run records, which a worker could then rewrite; name a narrower directory."
+            )
+
+
 def _check_named_paths(request: InvocationRequest) -> CheckedRequest:
     """A no-repo run's files and extra roots, resolved; nothing of any repository is looked up."""
     files, extra_roots = no_repo_runs.resolve_named_paths(request.files, request.extra_roots)
@@ -1259,6 +1278,13 @@ def _check_named_paths(request: InvocationRequest) -> CheckedRequest:
                 raise PathResolutionError(
                     f"agy permission rules cannot express a path with parentheses or a newline: {str(path)!r}. "
                     "Rename it, or use provider codex."
+                )
+            # Every Gemini run denies the system temp directories, which agy's
+            # sandbox otherwise reads and writes, and a denial beats a grant.
+            if paths.is_inside_temp(path):
+                raise PathResolutionError(
+                    f"A Gemini no-repo run cannot read {path}: it is in a system temp directory, and granting it "
+                    "would open that whole directory to the run. Copy it elsewhere, or use provider codex."
                 )
     return CheckedRequest(
         repo_root=NO_REPO,

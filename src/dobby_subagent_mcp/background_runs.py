@@ -13,6 +13,7 @@ from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp.finalize import blocked_response
 from dobby_subagent_mcp.models import (
     NO_REPO,
+    NO_REPO_RECORD_TTL_SECONDS,
     AsyncRunHandle,
     AsyncRunState,
     Provider,
@@ -171,11 +172,12 @@ class BackgroundRunManager:
         else:
             ids = self._live_task_ids_for_repo(repo_root)
             if not ids:
+                where = "among this user's no-repo runs" if repo_root == NO_REPO else "for this repo"
                 return RunLookupResponse(
                     task_id="",
                     state=AsyncRunState.NOT_FOUND,
                     summary=(
-                        "No live background runs found for this repo. After a server "
+                        f"No live background runs found {where}. After a server "
                         "restart, runs survive only as artifacts, not live tasks — call "
                         "list_runs to see recent runs and get_run(task_id=...) to fetch "
                         "one by id."
@@ -517,7 +519,10 @@ class BackgroundRunManager:
                 task_id=task_id,
                 state=AsyncRunState.NOT_FOUND,
                 summary=(
-                    f"Run not found: could not resolve a runs directory for repo_root "
+                    "Run not found: could not resolve a run directory among this user's no-repo runs. Check the "
+                    "task_id; a repository's run is looked up with that repository as repo_root."
+                    if repo_root == NO_REPO
+                    else f"Run not found: could not resolve a runs directory for repo_root "
                     f"{repo_root}. Lookups are keyed by repo_root + task_id; check the "
                     "repo_root matches the one the run was started with."
                 ),
@@ -528,7 +533,11 @@ class BackgroundRunManager:
                 task_id=task_id,
                 state=AsyncRunState.NOT_FOUND,
                 summary=(
-                    f"Run {task_id} not found under this repo. Lookups are keyed by "
+                    f"Run {task_id} not found among this user's no-repo runs, whose records are kept "
+                    f"{NO_REPO_RECORD_TTL_SECONDS // 86_400} days. Call list_runs with repo_root=\"{NO_REPO}\" to see "
+                    "them; a repository's run is looked up with that repository as repo_root."
+                    if repo_root == NO_REPO
+                    else f"Run {task_id} not found under this repo. Lookups are keyed by "
                     "repo_root + task_id — call list_runs to see recent runs for this "
                     "repo, or check the repo_root matches the one the run was started with."
                 ),

@@ -156,9 +156,9 @@ FilesParam = Annotated[
         description=(
             "Files to start from, absolute or relative to repo_root. The worker widens scope only when they are "
             f"not enough; omit for a repository-wide task. With repo_root `{NO_REPO}`, absolute paths of existing "
-            "regular files (put folders in extra_roots): Gemini can read only these and extra_roots, while "
-            "Codex's read-only sandbox reads whatever it reads in a repository run, so for Codex they focus the "
-            "work and do not confine it."
+            "regular files (put folders in extra_roots): Gemini can read only these and extra_roots, none of "
+            "which may be in a system temp directory, while Codex's read-only sandbox reads whatever it reads "
+            "in a repository run, so for Codex they focus the work and do not confine it."
         )
     ),
 ]
@@ -168,8 +168,9 @@ ExtraRootsParam = Annotated[
     Field(
         description=(
             "Extra directories the run needs, absolute or relative to repo_root (a relative one must stay inside "
-            "it). Read-only tools may read them; build, validate and reverse_engineer may also write them. With "
-            f"repo_root `{NO_REPO}`, absolute paths of existing directories, only ever read."
+            "it). Read-only tools may read them; build, validate and reverse_engineer may also write them, so "
+            "without danger none may hold or lie inside Dobby's private cache directory. With repo_root "
+            f"`{NO_REPO}`, absolute paths of existing directories, only ever read."
         )
     ),
 ]

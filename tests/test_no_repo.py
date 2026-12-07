@@ -19,6 +19,8 @@ import os
 import signal
 import stat
 import sys
+import tempfile
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -40,7 +42,7 @@ from dobby_subagent_mcp.backends.codex.command import build_codex_command
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
 from dobby_subagent_mcp.backends.gemini import worker as gemini_worker_module
 from dobby_subagent_mcp.errors import RunnerError
-from dobby_subagent_mcp.finalize import finalize_run
+from dobby_subagent_mcp.finalize import blocked_response, finalize_run
 from dobby_subagent_mcp.models import (
     NO_REPO_RECORD_TTL_SECONDS,
     NO_REPO_RUNS_DIRNAME,
@@ -405,6 +407,99 @@ async def test_a_path_agy_cannot_express_is_refused_for_gemini_alone(
     _nothing_created()
     spec = world.runner.prepare(ToolName.PLAN, _request(**{parameter: [str(target)]}))
     assert getattr(spec.request, parameter) == [str(target)]
+
+
+@pytest.mark.parametrize("named", ["file", "folder", "temp-itself", "link-into-temp"])
+@pytest.mark.asyncio
+async def test_a_path_in_system_temp_is_refused_for_gemini_alone(world: World, tmp_path: Path, named: str) -> None:
+    """One file there would open the whole temp directory to agy, which every Gemini run denies."""
+    temp = Path(tempfile.gettempdir()).resolve()
+    (temp / "dropped").mkdir()
+    (temp / "dropped" / "plan.md").write_text("x\n", encoding="utf-8")
+    parameter, target = "files", temp / "dropped" / "plan.md"
+    if named == "folder":
+        parameter, target = "extra_roots", temp / "dropped"
+    elif named == "temp-itself":
+        parameter, target = "extra_roots", temp
+    elif named == "link-into-temp":
+        (tmp_path / "into-temp").symlink_to(target)
+    given = tmp_path / "into-temp" if named == "link-into-temp" else target
+
+    with pytest.raises(ToolError) as refused:
+        await world.start(provider="gemini", **{parameter: [str(given)]})
+
+    assert str(refused.value) == _refusal(
+        "start_run",
+        f"A Gemini no-repo run cannot read {target}: it is in a system temp directory, and granting it would open "
+        "that whole directory to the run. Copy it elsewhere, or use provider codex.",
+    )
+    _nothing_created()
+    spec = world.runner.prepare(ToolName.PLAN, _request(**{parameter: [str(given)]}))
+    assert getattr(spec.request, parameter) == [str(target)]
+
+
+def _writable(world: World, tool: ToolName, provider: str, extra_root: Path, **fields: object):  # type: ignore[no-untyped-def]
+    model = "gemini-test" if provider == "gemini" else "test-model"
+    return world.runner.prepare(
+        tool,
+        InvocationRequest(
+            prompt="p", repo_root=str(world.repo), provider=provider, model=model,
+            extra_roots=[str(extra_root)], **fields,
+        ),
+    )
+
+
+def _near_base(where: str) -> Path:
+    base = _base()
+    (base / NO_REPO_RUNS_DIRNAME).mkdir(parents=True, exist_ok=True)
+    (base.parent / "beside").mkdir(exist_ok=True)
+    return {
+        "above": base.parent,
+        "base": base,
+        "inside": base / NO_REPO_RUNS_DIRNAME,
+        "beside": base.parent / "beside",
+    }[where]
+
+
+@pytest.mark.parametrize("where", ["above", "base", "inside"])
+@pytest.mark.parametrize("tool", [ToolName.BUILD, ToolName.VALIDATE, ToolName.REVERSE_ENGINEER])
+@pytest.mark.parametrize("provider", ["codex", "gemini"])
+def test_no_writable_extra_root_may_reach_what_dobby_keeps(
+    world: World, provider: str, tool: ToolName, where: str
+) -> None:
+    """A worker there could rewrite the result get_run(repo_root="no-repo") returns, or a kept session."""
+    root = _near_base(where)
+
+    with pytest.raises(paths_module.PathResolutionError) as refused:
+        _writable(world, tool, provider, root)
+
+    assert str(refused.value) == (
+        f"Extra root {root.resolve()} holds, or lies inside, {_base().resolve()}, where Dobby keeps its private "
+        "runtimes, kept sessions and run records, which a worker could then rewrite; name a narrower directory."
+    )
+    assert not os.path.lexists(world.repo / ".dobby")
+
+
+@pytest.mark.parametrize("provider", ["codex", "gemini"])
+def test_a_writable_extra_root_beside_what_dobby_keeps_is_granted(world: World, provider: str) -> None:
+    root = _near_base("beside")
+
+    assert root.resolve() in _writable(world, ToolName.BUILD, provider, root).writable_roots
+
+
+@pytest.mark.parametrize(
+    ("tool", "fields"),
+    [(ToolName.PLAN, {}), (ToolName.REVIEW, {}), (ToolName.BUILD, {"danger": True})],
+)
+def test_only_a_sandboxed_writable_root_is_refused_for_reaching_what_dobby_keeps(
+    world: World, tool: ToolName, fields: dict
+) -> None:
+    """A read-only root is never written, and danger=true writes anywhere whatever the roots are."""
+    root = _near_base("above")
+
+    spec = _writable(world, tool, "codex", root, **fields)
+
+    assert spec.request.extra_roots == [str(root)]
 
 
 # ------------------------------------------------------------------ what a run is
@@ -774,6 +869,66 @@ async def test_an_empty_list_of_no_repo_runs(world: World) -> None:
     assert missing.state == AsyncRunState.NOT_FOUND
 
 
+@pytest.mark.parametrize("no_repo", [True, False])
+@pytest.mark.asyncio
+async def test_a_lookup_that_finds_nothing_speaks_of_a_repository_only_when_there_is_one(
+    world: World, no_repo: bool
+) -> None:
+    root = "no-repo" if no_repo else str(world.repo)
+
+    missing = await world.call("get_run", {"repo_root": root, "task_id": "0" * 32})
+    waited = await world.call("wait_run", {"repo_root": root, "task_id": "0" * 32})
+    unusable = await world.call("get_run", {"repo_root": root, "task_id": "../x"})
+    idle = await world.call("wait_run", {"repo_root": root})
+
+    summaries = [missing.summary, waited.summary, unusable.summary, idle.summary]
+    if no_repo:
+        found_nothing = (
+            f"Run {'0' * 32} not found among this user's no-repo runs, whose records are kept 7 days. Call "
+            'list_runs with repo_root="no-repo" to see them; a repository\'s run is looked up with that repository '
+            "as repo_root."
+        )
+        assert summaries[:3] == [
+            found_nothing,
+            found_nothing,
+            "Run not found: could not resolve a run directory among this user's no-repo runs. Check the task_id; "
+            "a repository's run is looked up with that repository as repo_root.",
+        ]
+        assert idle.summary.startswith("No live background runs found among this user's no-repo runs. After ")
+    else:
+        assert missing.summary.startswith(f"Run {'0' * 32} not found under this repo. ")
+        assert waited.summary == missing.summary
+        assert unusable.summary.startswith(
+            f"Run not found: could not resolve a runs directory for repo_root {world.repo.resolve()}. "
+        )
+        assert idle.summary.startswith("No live background runs found for this repo. After ")
+        assert not any("no-repo" in summary for summary in summaries)
+
+
+@pytest.mark.parametrize("no_repo", [True, False])
+@pytest.mark.asyncio
+async def test_a_follow_up_of_a_violating_run_is_refused_in_words_that_fit_it(world: World, no_repo: bool) -> None:
+    root = "no-repo" if no_repo else str(world.repo)
+    spec = world.runner.prepare(
+        ToolName.PLAN, InvocationRequest(prompt="p", repo_root=root, provider="codex", model="test-model")
+    )
+    violating = blocked_response(spec, "denied", stop_reason=StopReason.SANDBOX_VIOLATION, sandbox_violation=True)
+    runner_module._persist(spec, violating)
+    task_id = spec.artifacts.run_dir.name
+
+    with pytest.raises(ToolError) as refused:
+        await world.follow(task_id, repo_root=root)
+
+    reason = (
+        "Check what its sandbox_violations report, then start a new run."
+        if no_repo
+        else "Inspect the files it names before running a worker in this repository again."
+    )
+    assert str(refused.value) == _refusal(
+        "continue_run", f"Run {task_id} cannot be continued: it ended in sandbox_violation. {reason}"
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_live_run_is_waited_for_followed_and_cancelled_only_through_its_own_kind(
     world: World, monkeypatch: pytest.MonkeyPatch
@@ -1050,7 +1205,7 @@ def test_a_record_that_cannot_be_removed_is_reported_and_left(
     assert [entry.getMessage() for entry in records] == [f"Could not fully remove the old run record {record}: busy"]
 
 
-def test_a_failing_quiet_sweep_only_logs(monkeypatch: pytest.MonkeyPatch, collected) -> None:
+def test_a_failing_background_sweep_only_logs(monkeypatch: pytest.MonkeyPatch, collected) -> None:
     logger, records = collected
 
     def explode(_base: Path, **_kwargs: object) -> None:
@@ -1058,8 +1213,10 @@ def test_a_failing_quiet_sweep_only_logs(monkeypatch: pytest.MonkeyPatch, collec
 
     monkeypatch.setattr(no_repo_runs, "sweep", explode)
 
-    no_repo_runs.sweep_quietly(logger=logger)
+    thread = no_repo_runs.sweep_in_background(logger=logger)
+    thread.join(timeout=30)
 
+    assert thread.daemon and not thread.is_alive()
     assert any(entry.exc_info and "records boom" in str(entry.exc_info[1]) for entry in records)
 
 
@@ -1130,10 +1287,24 @@ def _old_record() -> Path:
     return _record(_base(), "an-old-run", 2 * NO_REPO_RECORD_TTL_SECONDS, now=time.time())
 
 
+@pytest.fixture
+def sweeps(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """The threads of the sweeps that runs start, to count and to join."""
+    started: list[threading.Thread] = []
+    real = no_repo_runs.sweep_in_background
+
+    def recorded(**kwargs: object) -> threading.Thread:
+        started.append(real(**kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(no_repo_runs, "sweep_in_background", recorded)
+    return started
+
+
 @pytest.mark.parametrize("ending", ["success", "failure"])
 @pytest.mark.asyncio
 async def test_old_records_are_swept_after_every_no_repo_run(
-    world: World, monkeypatch: pytest.MonkeyPatch, ending: str
+    world: World, monkeypatch: pytest.MonkeyPatch, sweeps: list[threading.Thread], ending: str
 ) -> None:
     if ending == "failure":
         monkeypatch.setenv("FAKE_EXIT_CODE", "1")
@@ -1143,13 +1314,15 @@ async def test_old_records_are_swept_after_every_no_repo_run(
     lookup = await world.finish(handle.task_id)
 
     assert lookup.status.value == ("success" if ending == "success" else "error")
+    assert len(sweeps) == 1
+    sweeps[0].join(timeout=30)
     assert not os.path.lexists(old)
     assert (_records() / handle.task_id).is_dir()
 
 
 @pytest.mark.asyncio
 async def test_old_records_are_swept_after_a_cancelled_no_repo_run(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, sweeps: list[threading.Thread]
 ) -> None:
     monkeypatch.setenv("FAKE_SILENCE", "120")
     handle = await world.start()
@@ -1158,22 +1331,49 @@ async def test_old_records_are_swept_after_a_cancelled_no_repo_run(
 
     await world.call("cancel_run", {"repo_root": "no-repo", "task_id": handle.task_id})
 
-    for _ in range(3000):
-        if not os.path.lexists(old):
-            break
-        await asyncio.sleep(0.02)
+    assert len(sweeps) == 1
+    sweeps[0].join(timeout=30)
     assert not os.path.lexists(old)
     assert _json(_records() / handle.task_id / "result.json")["stop_reason"] == "cancelled"
 
 
+@pytest.mark.parametrize("background", [True, False])
 @pytest.mark.asyncio
-async def test_a_repository_run_sweeps_no_records(world: World) -> None:
+async def test_a_run_never_waits_for_the_sweep_of_old_records(
+    world: World, monkeypatch: pytest.MonkeyPatch, sweeps: list[threading.Thread], background: bool
+) -> None:
+    """The loop streams other runs meanwhile, and a cancel_run then finds the run finished, not cancelled."""
+    release = threading.Event()
+    released: list[bool] = []
+    monkeypatch.setattr(no_repo_runs, "sweep", lambda base, **_kwargs: released.append(release.wait(timeout=60)))
+    try:
+        if background:
+            task_id = (await world.start()).task_id
+            await world.finish(task_id)
+            cancelled = await world.call("cancel_run", {"repo_root": "no-repo", "task_id": task_id})
+            assert cancelled.status.value == "success" and cancelled.stop_reason != StopReason.CANCELLED
+            assert any("had already finished" in warning for warning in cancelled.warnings)
+        else:
+            response = await world.runner.run(ToolName.PLAN, _request())
+            assert response.status.value == "success", response.warnings
+        # Still held: nothing above waited for it to end.
+        assert released == []
+        assert len(sweeps) == 1 and sweeps[0].is_alive()
+    finally:
+        release.set()
+    sweeps[0].join(timeout=30)
+    assert released == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_repository_run_sweeps_no_records(world: World, sweeps: list[threading.Thread]) -> None:
     old = _old_record()
     repo = str(world.repo)
 
     handle = await world.start(repo_root=repo)
     await world.finish(handle.task_id, repo)
 
+    assert sweeps == []
     assert old.is_dir()
 
 

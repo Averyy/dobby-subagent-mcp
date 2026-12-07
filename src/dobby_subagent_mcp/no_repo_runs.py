@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -35,7 +36,6 @@ from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import open_tree_directory
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import NO_REPO_RECORD_TTL_SECONDS, NO_REPO_RUNS_DIRNAME, RunArtifacts
-from dobby_subagent_mcp.protected_paths import is_within
 from dobby_subagent_mcp.retained_sessions import _open_owned_directory
 
 
@@ -51,13 +51,12 @@ def resolve_named_paths(files: Sequence[str], extra_roots: Sequence[str]) -> tup
     runtime base: Dobby writes the run's records and runtime there, and a read
     grant over it would cover other runs' copied credentials.
     """
-    base = paths.private_runtime_base().resolve()
-    named_files = [_resolve_named(item, "files", base, directory=False) for item in files]
-    named_roots = [_resolve_named(item, "extra_roots", base, directory=True) for item in extra_roots]
+    named_files = [_resolve_named(item, "files", directory=False) for item in files]
+    named_roots = [_resolve_named(item, "extra_roots", directory=True) for item in extra_roots]
     return list(dict.fromkeys(named_files)), list(dict.fromkeys(named_roots))
 
 
-def _resolve_named(item: str, parameter: str, base: Path, *, directory: bool) -> Path:
+def _resolve_named(item: str, parameter: str, *, directory: bool) -> Path:
     try:
         candidate = Path(item).expanduser()
         resolved = candidate.resolve(strict=True) if candidate.is_absolute() else None
@@ -77,7 +76,8 @@ def _resolve_named(item: str, parameter: str, base: Path, *, directory: bool) ->
         raise paths.PathResolutionError(f"files names a directory: {resolved}. Name a folder in extra_roots.")
     elif not stat.S_ISREG(mode):
         raise paths.PathResolutionError(f"files must name regular files: {resolved}")
-    if is_within(resolved, base) or is_within(base, resolved):
+    base = paths.private_base_overlapping(resolved)
+    if base is not None:
         raise paths.PathResolutionError(
             f"{resolved} holds, or lies inside, {base}, where Dobby keeps its private runtimes, kept sessions and "
             "run records; name something else."
@@ -172,10 +172,24 @@ def sweep(
     return removed
 
 
-def sweep_quietly(*, logger: logging.Logger | None = None) -> None:
-    """``sweep`` the private runtime base, logging rather than raising any failure."""
+def sweep_in_background(*, logger: logging.Logger | None = None) -> threading.Thread:
+    """``sweep`` the private runtime base in a daemon thread, logging rather than raising any failure.
+
+    For the end of a no-repo run, on the event loop: removing old records
+    takes as long as their logs are big. Nothing waits for the thread, so
+    neither the run's response nor a cancel does. An await there would also
+    let a cancel_run arriving then record a finished run as cancelled. The
+    base is looked up by the caller's thread.
+    """
     log = logger or _LOGGER
-    try:
-        sweep(paths.private_runtime_base(), logger=log)
-    except Exception:
-        log.exception("The sweep of no-repo run records failed")
+    base = paths.private_runtime_base()
+
+    def run() -> None:
+        try:
+            sweep(base, logger=log)
+        except Exception:
+            log.exception("The sweep of no-repo run records failed")
+
+    thread = threading.Thread(target=run, name="dobby-no-repo-sweep", daemon=True)
+    thread.start()
+    return thread

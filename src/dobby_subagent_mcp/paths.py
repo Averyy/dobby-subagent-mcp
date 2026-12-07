@@ -27,6 +27,7 @@ from dobby_subagent_mcp.models import (
     RepoRef,
     RunArtifacts,
 )
+from dobby_subagent_mcp.protected_paths import is_within
 
 
 class PathResolutionError(ValueError):
@@ -556,6 +557,17 @@ def private_runtime_base(user_home: Path | None = None) -> Path:
     # The XDG spec says a relative value is invalid and must be ignored.
     cache = Path(configured) if os.path.isabs(configured) else home / ".cache"
     return cache / "dobby"
+
+
+def private_base_overlapping(path: Path) -> Path | None:
+    """The private runtime base when ``path``, resolved, holds it or lies inside it; else None.
+
+    Under it are runtimes with copied credentials, kept sessions and no-repo
+    runs' records, so no worker may be handed such a path. Compared as a
+    case-insensitive volume compares names.
+    """
+    base = private_runtime_base().resolve()
+    return base if is_within(path, base) or is_within(base, path) else None
 
 
 def system_temp_roots() -> tuple[Path, ...]:

@@ -126,6 +126,10 @@ DANGER_REASON = "it ran with danger=true. Start a new run."
 SANDBOX_VIOLATION_REASON = (
     "it ended in sandbox_violation. Inspect the files it names before running a worker in this repository again."
 )
+# What continue_run says of a no-repo run, which has no repository.
+NO_REPO_SANDBOX_VIOLATION_REASON = (
+    "it ended in sandbox_violation. Check what its sandbox_violations report, then start a new run."
+)
 INTERRUPTED_REASON = (
     "it ended on a timeout, and Dobby cannot tell that agy left its conversation whole. Start a new run."
 )
@@ -706,7 +710,7 @@ def _ineligible_reason(result: ToolResponse, request: dict) -> str | None:
     if result.stop_reason == StopReason.CANCELLED:
         return CANCELLED_REASON
     if result.stop_reason == StopReason.SANDBOX_VIOLATION:
-        return SANDBOX_VIOLATION_REASON
+        return NO_REPO_SANDBOX_VIOLATION_REASON if result.repo_root == NO_REPO else SANDBOX_VIOLATION_REASON
     return None
 
 

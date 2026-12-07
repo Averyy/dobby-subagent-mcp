@@ -316,13 +316,13 @@ def build_gemini_settings(
     allow: list[str] = [_rule("write_file", runtime.scratch_root)]
     deny: list[str] = []
     env: dict[str, str] = dict(runtime.scratch_env)
+    # Not a no-repo run's named files: one in a system temp directory is refused
+    # before the run, and a single file never lifts a whole directory's denial.
     granted = [
         runtime.scratch_root,
         *spec.sandbox_roots,
         *spec.writable_roots,
         *spec.advisory_read_only_roots,
-        # A no-repo run's files; none for a repository run, whose files are hints.
-        *spec.named_files,
     ]
     if read_only:
         for path in dict.fromkeys([*spec.sandbox_roots, *spec.advisory_read_only_roots, *spec.named_files]):

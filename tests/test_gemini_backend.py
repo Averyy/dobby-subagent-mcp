@@ -1047,22 +1047,20 @@ def test_a_repository_runs_files_add_no_rule(tmp_path: Path, user_home: Path) ->
     assert settings == build_gemini_settings(plain, runtime, ())[0]
 
 
-@pytest.mark.parametrize("named_under_temp", [True, False])
-def test_a_named_file_under_temp_is_never_covered_by_a_temp_denial(
-    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch, named_under_temp: bool
+def test_a_named_file_never_lifts_a_temp_denial(
+    tmp_path: Path, user_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A named path in system temp is refused before the run; the rules would not open temp for one either."""
     notes = _notes(tmp_path)
-    elsewhere = tmp_path / "system-temp"
-    elsewhere.mkdir()
-    temp_root = notes if named_under_temp else elsewhere
     spec = _no_repo_spec(ToolName.PLAN, files=[str(notes / "plan.md")])
     runtime = runtime_module.prepare_gemini_runtime(spec.artifacts, {})
-    monkeypatch.setattr(command_module, "system_temp_roots", lambda: (temp_root,))
+    # As if the folder holding the named file were a system temp directory.
+    monkeypatch.setattr(command_module, "system_temp_roots", lambda: (notes,))
 
     settings, _env = build_gemini_settings(spec, runtime, ())
 
-    assert (f"read_file({temp_root})" in settings["permissions"]["deny"]) is not named_under_temp
-    assert f"write_file({notes / 'plan.md'})" in settings["permissions"]["deny"]
+    assert {f"read_file({notes})", f"write_file({notes})"} <= set(settings["permissions"]["deny"])
+    assert f"read_file({notes / 'plan.md'})" in settings["permissions"]["allow"]
 
 
 @pytest.mark.parametrize("no_repo", [True, False])
