@@ -2716,6 +2716,7 @@ async def test_a_start_cancelled_by_its_deadline_is_reported_as_the_timeout(
         await asyncio.sleep(5)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(process_module, "_PROCESS_START_SETTLE_SECONDS", 0.05)
 
     with pytest.raises(asyncio.TimeoutError):
         await process_module._create_process_with_deadline(["codex"], tmp_path, {}, deadline=time.monotonic() + 0.01)

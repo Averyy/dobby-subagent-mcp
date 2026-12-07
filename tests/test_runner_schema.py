@@ -6047,6 +6047,7 @@ async def test_create_process_with_deadline_cleans_up_process_returned_after_tim
             return process
 
     monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.process._PROCESS_START_SETTLE_SECONDS", 0.05)
 
     with pytest.raises(asyncio.TimeoutError):
         await _create_process_with_deadline(["codex"], Path("/tmp"), {}, time.monotonic() + 0.01)
@@ -6082,6 +6083,7 @@ async def test_create_process_with_deadline_bounds_cleanup_wait_for_late_process
             return process
 
     monkeypatch.setattr("dobby_subagent_mcp.runner.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("dobby_subagent_mcp.process._PROCESS_START_SETTLE_SECONDS", 0.05)
 
     started = time.monotonic()
     with pytest.raises(asyncio.TimeoutError):

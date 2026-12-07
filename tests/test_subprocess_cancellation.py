@@ -281,6 +281,7 @@ async def test_a_spawn_that_fails_while_being_stopped_never_replaces_the_stop(
             raise OSError("spawn failed while being cancelled") from None
 
     monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", spawn_failing_on_cancel)
+    monkeypatch.setattr(process_module, "_PROCESS_START_SETTLE_SECONDS", 0.05)
     deadline = time.monotonic() + (0.2 if stop == "timeout" else 30.0)
     task = asyncio.create_task(
         process_module._create_process_with_deadline(["fake"], tmp_path, dict(os.environ), deadline)
