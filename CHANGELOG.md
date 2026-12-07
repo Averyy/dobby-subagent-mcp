@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- Fixed a process leak: a cancel or timeout that arrived while a worker or helper was still starting killed only that process and left the ones it had already started (such as `git` commands) running. Dobby now waits for the start to finish and stops the whole process group.
+
 ## 0.2.5 - 2026-12-07
 
 - A Codex multi-lens review's `important_facts` now start with the lens that found each one, such as `[security]`, as a Gemini review's already did.

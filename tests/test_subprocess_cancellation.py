@@ -294,3 +294,62 @@ async def test_a_spawn_that_fails_while_being_stopped_never_replaces_the_stop(
         with pytest.raises(asyncio.CancelledError) as caught:
             await task
         assert caught.value.args == ("caller-cancel",)
+
+
+def _slow_to_finish_starting(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """Hold asyncio between forking a child and handing it over, as a loaded machine does."""
+    loop = asyncio.get_running_loop()
+    connect = loop.connect_write_pipe
+
+    async def slow_connect(*args, **kwargs):  # type: ignore[no-untyped-def]
+        await asyncio.sleep(seconds)
+        return await connect(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "connect_write_pipe", slow_connect)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+async def test_a_probe_stopped_while_its_child_is_still_starting_leaves_no_grandchild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """The child already runs, with a git command of its own, before Dobby holds it. Cancelling the start
+    would kill only the child, and the rest of its process group would run on with nothing to stop it."""
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=True)
+    _slow_to_finish_starting(monkeypatch, 1.0)
+    _set_grace(monkeypatch, _ATTEMPTS[0][1])
+    try:
+        deadline = time.monotonic() + (0.7 if stop == "deadline" else 10.0)
+        task = asyncio.create_task(_snapshot_probe(binary, tmp_path, deadline))
+        pids = await _read_pids(pidfile, task)
+        assert pids is not None, "the probe ended before the fake started"
+        if stop == "cancel":
+            task.cancel("caller-cancel")
+        with pytest.raises(asyncio.CancelledError if stop == "cancel" else asyncio.TimeoutError):
+            await task
+        await _assert_gone(pids)
+    finally:
+        _kill_leftovers(pidfile)
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancel_while_the_child_is_still_starting_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=True)
+    _slow_to_finish_starting(monkeypatch, 1.0)
+    _set_grace(monkeypatch, _ATTEMPTS[0][1])
+    try:
+        task = asyncio.create_task(_snapshot_probe(binary, tmp_path, time.monotonic() + 10.0))
+        pids = await _read_pids(pidfile, task)
+        assert pids is not None, "the probe ended before the fake started"
+        task.cancel("caller-cancel")
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        task.cancel("again")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("caller-cancel",)
+        await _assert_gone(pids)
+    finally:
+        _kill_leftovers(pidfile)

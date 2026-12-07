@@ -15,6 +15,8 @@ _POST_TIMEOUT_KILL_WAIT_SECONDS = 0.25
 # How often a group whose leader exited is checked for remaining members.
 _GROUP_POLL_SECONDS = 0.02
 _GROUP_FINISHED_ATTRIBUTE = "_dobby_group_finished"
+# How long a stopped launch is given to hand over its process, so the whole group can be killed.
+_PROCESS_START_SETTLE_SECONDS = 5.0
 
 
 def _seconds_remaining(deadline: float) -> float:
@@ -48,9 +50,11 @@ async def _create_process_with_deadline(
     except asyncio.TimeoutError:
         await _cleanup_timed_out_process_start(process_task, kill_process_group=start_new_session)
         raise
-    except asyncio.CancelledError:
-        await _cleanup_timed_out_process_start(process_task, kill_process_group=start_new_session)
-        raise
+    except asyncio.CancelledError as caller_cancel:
+        # Any re-delivered cancel is already ``caller_cancel``'s repeat.
+        with suppress(asyncio.CancelledError):
+            await _cleanup_timed_out_process_start(process_task, kill_process_group=start_new_session)
+        raise caller_cancel
 
 
 async def _communicate_with_deadline(
@@ -97,6 +101,23 @@ async def _cleanup_timed_out_process_start(
     *,
     kill_process_group: bool,
 ):
+    """Stop a launch that timed out or was cancelled, with everything it has already started.
+
+    The child can be running, with children of its own, before asyncio hands
+    it over. Cancelling the launch then would have asyncio kill that child
+    alone and drop the handle, leaving the rest of its group running. So wait
+    for the handle, through any re-delivered cancel, and cancel only a launch
+    that never produces one.
+    """
+    caller_cancel: asyncio.CancelledError | None = None
+    settle_by = time.monotonic() + _PROCESS_START_SETTLE_SECONDS
+    while not process_task.done() and time.monotonic() < settle_by:
+        try:
+            # Unlike wait_for, wait never cancels the task it waits on.
+            await asyncio.wait({process_task}, timeout=settle_by - time.monotonic())
+        except asyncio.CancelledError as exc:
+            if caller_cancel is None:
+                caller_cancel = exc
     if not process_task.done():
         process_task.cancel()
         # A spawn that failed instead has nothing to reap; its error must not
@@ -110,6 +131,8 @@ async def _cleanup_timed_out_process_start(
             timeout=_POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
             kill_process_group=kill_process_group,
         )
+    if caller_cancel is not None:
+        raise caller_cancel
 
 
 async def _terminate_process(
