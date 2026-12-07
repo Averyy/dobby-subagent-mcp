@@ -291,9 +291,14 @@ def test_continue_run_publishes_its_retention_and_floor_from_the_constants() -> 
     assert "continued run's tool default" in tool.parameters["properties"]["timeout_seconds"]["description"]
     assert "continued run's effort" in tool.parameters["properties"]["reasoning_effort"]["description"]
     assert "continue_run" in tool.parameters["properties"]["task_id"]["description"]
+    # Gemini runs are continued as Codex's are, and the refusals name what is not.
+    assert tool.description.startswith("Continue a finished Codex or Gemini run with a follow-up prompt.")
+    assert "a Gemini run, one still running" not in tool.description
+    assert "a Gemini run that ended on a timeout or never reported its conversation" in tool.description
+    assert "needs agy 1.5.25 or newer" in tool.description
     assert "Runs accept no further input once started" not in server.instructions
     assert (
-        "A running run accepts no further input. Once a Codex run has finished, continue_run(repo_root, task_id, "
+        "A running run accepts no further input. Once a run has finished, continue_run(repo_root, task_id, "
         f"prompt) starts a background follow-up in its session within {hours} hours."
     ) in server.instructions
 

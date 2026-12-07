@@ -27,7 +27,7 @@ from pathlib import Path
 from dobby_subagent_mcp.fsutil import read_regular_file
 from dobby_subagent_mcp.jsonl import parse_jsonl_text
 from dobby_subagent_mcp.models import TokenUsage
-from dobby_subagent_mcp.run_usage import add_tokens, token_count
+from dobby_subagent_mcp.run_usage import add_tokens, token_count, without_inherited
 
 
 # The end of a rollout read for its last total. A long multi-lens review with
@@ -140,31 +140,6 @@ def continued_session_total(rollouts: Collection[Path], session_id: str) -> Toke
     return None if text is None else _last_total(text)
 
 
-def _without_inherited(total: TokenUsage, inherited: TokenUsage) -> TokenUsage | None:
-    """``total`` less what a forked thread inherited; None when ``total`` does not hold it.
-
-    Running totals only grow, so a thread that started from ``inherited``
-    never reports less of any kind: one that does was not forked from it.
-    """
-    input_tokens = total.input_tokens - inherited.input_tokens
-    cached_input_tokens = total.cached_input_tokens - inherited.cached_input_tokens
-    output_tokens = total.output_tokens - inherited.output_tokens
-    # Like add_tokens, reasoning is reported only when both totals report it.
-    reasoning_tokens = (
-        None
-        if total.reasoning_tokens is None or inherited.reasoning_tokens is None
-        else total.reasoning_tokens - inherited.reasoning_tokens
-    )
-    if min(input_tokens, cached_input_tokens, output_tokens, reasoning_tokens or 0) < 0:
-        return None
-    return TokenUsage(
-        input_tokens=input_tokens,
-        cached_input_tokens=cached_input_tokens,
-        output_tokens=output_tokens,
-        reasoning_tokens=reasoning_tokens,
-    )
-
-
 def run_tokens(
     codex_home: Path,
     stdout: str,
@@ -194,6 +169,6 @@ def run_tokens(
         tokens = turn_completed_tokens(stdout)
         complete = tokens is not None and not orchestrated
     if inherited is not None and tokens is not None:
-        tokens = _without_inherited(tokens, inherited)
+        tokens = without_inherited(tokens, inherited)
         complete = complete and tokens is not None
     return tokens, complete

@@ -339,6 +339,10 @@ def build_gemini_settings(
         scope_directory = runtime.private_root / SCOPE_DIRNAME
         allow.append(_rule("read_file", scope_directory))
         deny.append(_rule("write_file", scope_directory))
+    if runtime.conversation_workspace is not None:
+        # agy's workspace for this follow-up, which other follow-ups of the
+        # conversation share and agy loads configuration from: never written.
+        deny.append(_rule("write_file", runtime.conversation_workspace))
     deny.extend(_system_temp_denials(granted))
     if mcp_server_names:
         allow.extend(f"mcp({name}/*)" for name in mcp_server_names)
@@ -377,6 +381,12 @@ def build_gemini_command(
         "--json-schema", str(runtime.output_schema_path),
         "--settings", str(runtime.settings_path),
     ]
+    if spec.follow_up is not None:
+        # A continue_run follow-up resumes the conversation the runner restored
+        # into this run's own private HOME; everything above is this run's,
+        # worked out again as for a new one. agy resumes in place, so only
+        # that private copy changes.
+        argv += ["--conversation", spec.follow_up.session_id]
     return GeminiCommand(argv=argv, env_overrides=env)
 
 
@@ -393,6 +403,11 @@ def gemini_prompt(rendered: str, spec: ResolvedInvocation, *, subagents: bool) -
         "- Put temporary files in $TMPDIR, your private scratch directory. The system temp directories are "
         "not accessible.",
     ]
+    if spec.follow_up is not None:
+        lines.append(
+            "- In this follow-up your current directory is read-only, and the temporary directory of an earlier "
+            "turn is gone: use $TMPDIR."
+        )
     if spec.tool not in READ_ONLY_TOOLS:
         lines.append(
             "- The repository's git metadata is read-only: read history with git, but do not stage, stash, "

@@ -8,7 +8,14 @@ import os
 from pathlib import Path
 
 from dobby_subagent_mcp.acp_events import map_stream, salvage_worker_result
-from dobby_subagent_mcp.backends.base import LaunchPlan, ReviewVerdict, RunExit, WorkerOutcome, WriteRoots
+from dobby_subagent_mcp.backends.base import (
+    LaunchPlan,
+    ReviewVerdict,
+    RunExit,
+    SessionData,
+    WorkerOutcome,
+    WriteRoots,
+)
 from dobby_subagent_mcp.backends.codex.command import (
     CONNECTORS_OFF_OVERRIDES,
     _mcp_disable_overrides,
@@ -47,6 +54,7 @@ from dobby_subagent_mcp.models import RunArtifacts, ResolvedInvocation, WorkerRe
 from dobby_subagent_mcp.paths import MESSAGE_MAX_BYTES, read_run_artifact
 from dobby_subagent_mcp.prompts import RenderedPrompt
 from dobby_subagent_mcp.result_contract import _strict_worker_result, write_salvage_last_message
+from dobby_subagent_mcp.retained_sessions import CODEX_SESSION_ENTRIES
 from dobby_subagent_mcp.review_common import is_orchestrated_review, review_details_for_spec
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, child_environment
 
@@ -190,6 +198,21 @@ class CodexWorker:
                 self.binary, runtime.scratch_root, env, deadline, [*known, *CONNECTORS_OFF_OVERRIDES]
             )
         )
+
+    def session_data(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, session_id: str) -> SessionData:
+        # The session's rollouts and index, in the private CODEX_HOME.
+        return SessionData(root=runtime.codex_home, entries=CODEX_SESSION_ENTRIES)
+
+    def check_restored_session(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, session_id: str) -> None:
+        # `codex exec fork` itself refuses a session it cannot find ("Session not found").
+        return None
+
+    def hold_session_workspace(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext) -> None:
+        # A fork runs under this run's own -C and roots; nothing of the continued run's directories is needed.
+        return None
+
+    def release_session_workspace(self) -> None:
+        return None
 
     def write_roots(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext) -> WriteRoots:
         # From the private config copy launch reads, so the roots are the ones the profile grants.

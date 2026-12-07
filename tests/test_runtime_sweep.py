@@ -29,6 +29,7 @@ import pytest
 from dobby_subagent_mcp import ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.models import (
+    GEMINI_SESSIONS_DIRNAME,
     RETAINED_SESSIONS_DIRNAME,
     Completeness,
     GhidraUsageMode,
@@ -1008,8 +1009,9 @@ def _kept_session(base: Path, name: str, *, expires_at: float) -> Path:
 
 
 @pytest.mark.parametrize("lockless", [True, False])
-def test_the_kept_sessions_directory_is_never_taken_for_a_runtime(base: Path, lockless: bool) -> None:
-    sessions = base / RETAINED_SESSIONS_DIRNAME
+@pytest.mark.parametrize("dirname", [RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME])
+def test_the_kept_sessions_directories_are_never_taken_for_runtimes(base: Path, lockless: bool, dirname: str) -> None:
+    sessions = base / dirname
     sessions.mkdir(parents=True)
     if not lockless:
         (sessions / ownership.LOCK_FILENAME).write_text("", encoding="utf-8")
@@ -1056,12 +1058,13 @@ def test_a_failing_kept_session_sweep_only_logs(base: Path, monkeypatch: pytest.
     assert any(record.exc_info and "sessions boom" in str(record.exc_info[1]) for record in records)
 
 
-def test_no_run_can_take_the_kept_sessions_name(home: Path) -> None:
+@pytest.mark.parametrize("dirname", [RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME])
+def test_no_run_can_take_the_kept_sessions_name(home: Path, dirname: str) -> None:
     from dobby_subagent_mcp.errors import RunnerError
 
     with pytest.raises(RunnerError, match="reserved for kept sessions"):
-        private_runtime_root(RETAINED_SESSIONS_DIRNAME, user_home=home)
-    assert not os.path.lexists(paths_module.private_runtime_base(home) / RETAINED_SESSIONS_DIRNAME)
+        private_runtime_root(dirname, user_home=home)
+    assert not os.path.lexists(paths_module.private_runtime_base(home) / dirname)
 
 
 def test_a_failing_startup_sweep_only_logs(monkeypatch: pytest.MonkeyPatch) -> None:

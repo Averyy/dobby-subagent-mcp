@@ -10,25 +10,42 @@ outside the system temp directories, which ``agy``'s terminal sandbox could
 otherwise read and write. Its ``scratch`` directory is the worker's only
 writable place outside granted roots: its ``TMPDIR`` and per-run package
 caches.
+
+``agy`` runs in its empty ``workspace``. A conversation keeps the workspace of
+the run that started it and runs its commands there even when resumed, so a
+follow-up runs in that directory, put back for it (``ownership.hold_workspace``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 from dobby_subagent_mcp.binaries import ensure_minimum_version
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.models import RunArtifacts
-from dobby_subagent_mcp.ownership import remove_private_runtime
+from dobby_subagent_mcp.ownership import WORKSPACE_DIRNAME, remove_private_runtime
 from dobby_subagent_mcp.paths import private_runtime_root, read_user_config
 from dobby_subagent_mcp.safeguards import looks_like_dobby_server
 
 
 MINIMUM_AGY_VERSION = (1, 5, 24)
+# A continue_run follow-up resumes a conversation with ``--conversation``, which
+# was probed on 1.5.25, the first version it was verified on.
+FOLLOW_UP_MINIMUM_AGY_VERSION = (1, 5, 25)
+# agy keeps a conversation in one SQLite file, ``<id>.db``, in the
+# ``conversations`` directory of its state directory in the private HOME.
+CONVERSATIONS_DIRNAME = "conversations"
+CONVERSATION_DATABASE_SUFFIX = ".db"
+# SQLite's journals, which a database left open by a crash would need; a clean exit leaves none.
+CONVERSATION_JOURNAL_SUFFIXES = ("-wal", "-journal")
+_SQLITE_HEADER = b"SQLite format 3\x00"
 # Per-run package caches inside the scratch directory, as (variable, name).
 # A worker may fill these freely: nothing it writes reaches a cache that is
 # used outside this run. They start empty and shell commands have no network,
@@ -55,6 +72,21 @@ class GeminiRuntime:
     user_home: Path
     # TMPDIR/TMP/TEMP and the per-run caches, every one inside scratch_root.
     scratch_env: dict[str, str]
+    # A follow-up's: the workspace of the run that started its conversation.
+    conversation_workspace: Path | None = None
+
+    @property
+    def agy_directory(self) -> Path:
+        """Where ``agy`` runs: for a follow-up, where its conversation runs commands."""
+        return self.conversation_workspace or self.workspace
+
+    @property
+    def state_root(self) -> Path:
+        """agy's state directory in the private HOME: its conversations, brain and caches."""
+        return self.home / ".gemini" / "antigravity-cli"
+
+    def conversation_database(self, conversation_id: str) -> Path:
+        return self.state_root / CONVERSATIONS_DIRNAME / f"{conversation_id}{CONVERSATION_DATABASE_SUFFIX}"
 
 
 def user_mcp_config_path(user_home: Path | None = None) -> Path:
@@ -133,7 +165,10 @@ def prepare_gemini_runtime(
     artifacts: RunArtifacts,
     mcp_servers: dict[str, dict],
     user_home: Path | None = None,
+    *,
+    conversation_task_id: str | None = None,
 ) -> GeminiRuntime:
+    """Create the run's private runtime. ``conversation_task_id`` names the run that started a follow-up's conversation."""
     user_home = (user_home or Path.home()).resolve()
     try:
         root = private_runtime_root(artifacts.run_dir.name, user_home=user_home, run_dir=artifacts.run_dir)
@@ -141,7 +176,7 @@ def prepare_gemini_runtime(
         raise RunnerError(f"Could not prepare the private Gemini runtime: {exc}") from exc
     try:
         home = root / "home"
-        workspace = root / "workspace"
+        workspace = root / WORKSPACE_DIRNAME
         for directory in (home, workspace, home / ".gemini" / "config", home / ".gemini" / "antigravity-cli",
                           home / "Library"):
             # The root was just created empty (runtimes are never adopted),
@@ -170,13 +205,42 @@ def prepare_gemini_runtime(
         scratch_root=scratch,
         user_home=user_home,
         scratch_env=scratch_env,
+        conversation_workspace=(
+            root.parent / conversation_task_id / WORKSPACE_DIRNAME if conversation_task_id is not None else None
+        ),
     )
 
 
-async def ensure_agy_ready(binary: str, cwd: Path, env: dict[str, str], deadline: float) -> None:
+def check_conversation_database(path: Path) -> None:
+    """Raise a ``RunnerError`` unless ``path`` is a regular, non-empty SQLite file; reads only its header.
+
+    Opened without following a link or waiting on a FIFO. A restored
+    conversation that is missing or damaged would start a follow-up cold, so
+    it stops the run before launch instead.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        reason = "it is a symbolic link" if exc.errno == errno.ELOOP else (exc.strerror or str(exc))
+        raise RunnerError(f"The restored conversation {path.name} cannot be opened: {reason}.") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RunnerError(f"The restored conversation {path.name} is not a regular file.")
+        if os.read(fd, len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+            raise RunnerError(f"The restored conversation {path.name} is empty or not an SQLite database.")
+    except OSError as exc:
+        raise RunnerError(f"The restored conversation {path.name} cannot be read: {exc.strerror or exc}.") from None
+    finally:
+        os.close(fd)
+
+
+async def ensure_agy_ready(
+    binary: str, cwd: Path, env: dict[str, str], deadline: float, *, follow_up: bool = False
+) -> None:
     await ensure_minimum_version(
         binary,
-        minimum=MINIMUM_AGY_VERSION,
+        minimum=FOLLOW_UP_MINIMUM_AGY_VERSION if follow_up else MINIMUM_AGY_VERSION,
+        needed_for="a continue_run follow-up" if follow_up else None,
         product="agy",
         missing_message=f"Antigravity CLI not found: {binary}. Set AGY_BINARY or install `agy`.",
         cwd=cwd,

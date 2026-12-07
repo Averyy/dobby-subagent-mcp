@@ -1,4 +1,4 @@
-"""Keeping a finished Codex run's session for continue_run: the store, its record, restore and sweep.
+"""Keeping a finished run's session for continue_run: the store, its record, restore and sweep.
 
 The private runtime base is the test-owned one conftest provides, so every
 store here lives in pytest's temporary tree. Contention is made by holding a
@@ -20,8 +20,12 @@ import pytest
 
 from dobby_subagent_mcp import ownership, retained_sessions
 from dobby_subagent_mcp import paths as paths_module
+from dobby_subagent_mcp.backends.gemini.runtime import GeminiRuntime
+from dobby_subagent_mcp.backends.gemini.worker import GeminiWorker
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.models import (
+    FollowUp,
+    GEMINI_SESSIONS_DIRNAME,
     RETAINED_SESSION_TTL_SECONDS,
     RETAINED_SESSIONS_DIRNAME,
     InvocationRequest,
@@ -29,6 +33,7 @@ from dobby_subagent_mcp.models import (
     ResolvedInvocation,
     ReviewAgent,
     StopReason,
+    TokenUsage,
     ToolName,
     ToolResponse,
     WorktreeIsolation,
@@ -129,6 +134,10 @@ def _store(base: Path, task_id: str = "run-1") -> Path:
     return base / RETAINED_SESSIONS_DIRNAME / task_id
 
 
+def _gemini_store(base: Path, task_id: str = "run-1") -> Path:
+    return base / GEMINI_SESSIONS_DIRNAME / task_id
+
+
 def _tree(root: Path) -> dict[str, str]:
     """Every entry under ``root`` by relative path: a file's SHA-256, or ``dir``."""
     found: dict[str, str] = {}
@@ -154,8 +163,16 @@ def _record(repo: Path, name: str = "run-1", **overrides: object) -> dict:
 
 
 def _write_store(base: Path, repo: Path, name: str = "run-1", **overrides: object) -> Path:
-    """A store as ``retain`` leaves one, named ``name``, with ``session.json`` holding ``overrides``."""
-    store = _store(base, name)
+    """A store as ``retain`` leaves one, named ``name``, with ``session.json`` holding ``overrides``.
+
+    A Gemini one is where Gemini stores are, and names its own run as the one
+    whose workspace its conversation uses unless ``overrides`` says otherwise.
+    """
+    if overrides.get("provider") == "gemini":
+        store = _gemini_store(base, name)
+        overrides = {"workspace_task_id": name, **overrides}
+    else:
+        store = _store(base, name)
     (store / "data" / ROLLOUT).parent.mkdir(parents=True)
     (store / "data" / ROLLOUT).write_text('{"type":"session_meta"}\n', encoding="utf-8")
     (store / ".lock").write_text("", encoding="utf-8")
@@ -384,7 +401,13 @@ def test_an_eligible_codex_run_is_kept_whatever_it_ended_with_but_a_cancel_or_vi
     ("changes", "expected"),
     [
         ({}, None),
-        ({"provider": Provider.GEMINI}, retained_sessions.GEMINI_REASON),
+        ({"provider": Provider.GEMINI}, None),
+        ({"provider": Provider.GEMINI, "tool": ToolName.BUILD}, None),
+        ({"provider": Provider.GEMINI, "tool": ToolName.BUILD, "isolated": True}, retained_sessions.ISOLATED_REASON),
+        ({"provider": Provider.GEMINI, "tool": ToolName.REVIEW, "agents": (ReviewAgent.SECURITY,)}, None),
+        ({"provider": Provider.GEMINI, "tool": ToolName.REVIEW,
+          "agents": (ReviewAgent.SECURITY, ReviewAgent.CORRECTNESS)},
+         retained_sessions.MULTI_AGENT_REASON),
         ({"danger": True, "tool": ToolName.BUILD}, retained_sessions.DANGER_REASON),
         ({"tool": ToolName.BUILD}, None),
         ({"tool": ToolName.BUILD, "isolated": False}, None),
@@ -395,18 +418,48 @@ def test_an_eligible_codex_run_is_kept_whatever_it_ended_with_but_a_cancel_or_vi
         ({"tool": ToolName.REVIEW}, None),
     ],
 )
-def test_retention_refuses_gemini_danger_isolated_and_multi_agent_runs(
+def test_retention_refuses_danger_isolated_and_multi_agent_runs_of_either_provider(
     repo: Path, changes: dict, expected: str | None
 ) -> None:
     spec = _spec(repo, **changes)
     assert retained_sessions.retention_refusal(spec, _response(spec, StopReason.END_TURN), SESSION) == expected
 
 
+@pytest.mark.parametrize("stop_reason", [None, *StopReason])
+def test_an_eligible_gemini_run_is_kept_but_after_a_cancel_a_violation_or_a_stop_by_dobby(
+    repo: Path, stop_reason: StopReason | None
+) -> None:
+    """Codex keeps what a stopped run wrote; agy's one SQLite file may not have been closed."""
+    spec = _spec(repo, provider=Provider.GEMINI)
+    refusal = retained_sessions.retention_refusal(spec, _response(spec, stop_reason), SESSION)
+    expected = {
+        StopReason.CANCELLED: retained_sessions.CANCELLED_REASON,
+        StopReason.SANDBOX_VIOLATION: retained_sessions.SANDBOX_VIOLATION_REASON,
+        StopReason.TIMEOUT: retained_sessions.INTERRUPTED_REASON,
+        StopReason.STALL: retained_sessions.INTERRUPTED_REASON,
+    }.get(stop_reason)
+    assert refusal == expected
+
+
+@pytest.mark.parametrize("provider", [Provider.CODEX, Provider.GEMINI])
 @pytest.mark.parametrize(("session_id", "kept"), [(None, False), ("fake-thread", False), (SESSION, True)])
-def test_retention_needs_the_runs_own_session_id(repo: Path, session_id: str | None, kept: bool) -> None:
-    spec = _spec(repo)
+def test_retention_needs_the_runs_own_session_id(
+    repo: Path, provider: Provider, session_id: str | None, kept: bool
+) -> None:
+    spec = _spec(repo, provider=provider)
     refusal = retained_sessions.retention_refusal(spec, _response(spec, StopReason.END_TURN), session_id)
-    assert refusal == (None if kept else retained_sessions.NO_SESSION_REASON)
+    reason = (
+        retained_sessions.NO_CONVERSATION_REASON if provider == Provider.GEMINI else retained_sessions.NO_SESSION_REASON
+    )
+    assert refusal == (None if kept else reason)
+
+
+def test_a_gemini_run_stopped_by_dobby_is_refused_for_that_even_without_a_conversation(repo: Path) -> None:
+    spec = _spec(repo, provider=Provider.GEMINI)
+    assert (
+        retained_sessions.retention_refusal(spec, _response(spec, StopReason.TIMEOUT), None)
+        == retained_sessions.INTERRUPTED_REASON
+    )
 
 
 @pytest.mark.parametrize(
@@ -475,11 +528,16 @@ def test_another_repositorys_session_reads_as_not_found(base: Path, repo: Path, 
         {"task_id": "run-2"},
         {"extra": "field"},
         {"agents": ["security", "correctness"]},
-        {"provider": "gemini"},
+        {"provider": "openai"},
+        {"usage": {"input_tokens": -1, "cached_input_tokens": 0, "output_tokens": 0}},
+        {"usage": {"input_tokens": 1}},
         {"session_id": "fake-thread"},
         {"session_id": SESSION.upper()},
         {"format": 2},
         {"model": ""},
+        {"workspace_task_id": ".sessions"},
+        {"workspace_task_id": "../run-1"},
+        {"workspace_task_id": ""},
     ],
 )
 def test_a_record_dobby_did_not_write_is_unusable(base: Path, repo: Path, overrides: dict) -> None:
@@ -490,6 +548,33 @@ def test_a_record_dobby_did_not_write_is_unusable(base: Path, repo: Path, overri
 
     assert caught.value.kind == UNUSABLE
     assert retained_sessions.continuable_until("run-1", repo, clock=lambda: NOW) is None
+
+
+def test_a_gemini_record_loads_with_the_usage_its_run_ended_on(base: Path, repo: Path) -> None:
+    usage = {"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 2, "reasoning_tokens": 1}
+    _write_store(base, repo, provider="gemini", usage=usage)
+
+    record = retained_sessions.load("run-1", repo, clock=lambda: NOW)
+
+    assert record.provider == Provider.GEMINI
+    assert record.usage == TokenUsage(**usage)
+    assert record.workspace_task_id == "run-1"
+    assert retained_sessions.continuable_until("run-1", repo, clock=lambda: NOW) is not None
+
+
+def test_a_gemini_record_must_name_the_run_whose_workspace_it_uses(base: Path, repo: Path) -> None:
+    _write_store(base, repo, provider="gemini", workspace_task_id=None)
+
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("run-1", repo, clock=lambda: NOW)
+
+    assert caught.value.kind == UNUSABLE
+
+
+def test_a_codex_record_has_no_usage(base: Path, repo: Path) -> None:
+    _write_store(base, repo)
+    record = retained_sessions.load("run-1", repo, clock=lambda: NOW)
+    assert record.usage is None and record.workspace_task_id is None
 
 
 def test_one_review_lens_is_a_direct_review_and_loads(base: Path, repo: Path) -> None:
@@ -723,15 +808,11 @@ def test_a_store_in_use_is_never_swept(base: Path, repo: Path, held: int) -> Non
     ("age", "removed"),
     [(ownership.LOCKLESS_GRACE_SECONDS - 5, False), (ownership.LOCKLESS_GRACE_SECONDS + 5, True)],
 )
-@pytest.mark.parametrize("record", ["missing", "unreadable"])
-def test_a_store_without_a_readable_record_is_swept_only_once_old(
-    base: Path, repo: Path, age: float, removed: bool, record: str
+def test_a_store_that_never_got_a_record_is_swept_only_once_old(
+    base: Path, repo: Path, age: float, removed: bool
 ) -> None:
     store = _write_store(base, repo)
-    if record == "missing":
-        (store / "session.json").unlink()
-    else:
-        (store / "session.json").write_text("{not json", encoding="utf-8")
+    (store / "session.json").unlink()
     _age(store, age)
 
     report = retained_sessions.sweep(base)
@@ -739,6 +820,88 @@ def test_a_store_without_a_readable_record_is_swept_only_once_old(
     assert os.path.lexists(store) is not removed
     assert report.removed == ([store] if removed else [])
     assert report.young == ([] if removed else [store])
+
+
+@pytest.mark.parametrize("record", ["not json", "a later version's", "a link", "over the cap"])
+def test_a_record_this_version_cannot_read_is_kept_for_as_long_as_a_session_is(
+    base: Path, repo: Path, tmp_path: Path, record: str
+) -> None:
+    """Another server version may continue it: it goes only once a session written when it was would expire."""
+    store = _write_store(base, repo)
+    path = store / "session.json"
+    if record == "not json":
+        path.write_text("{not json", encoding="utf-8")
+    elif record == "a later version's":
+        path.write_text(json.dumps(_record(repo, expires_at=NOW - 1, unknown_field=1)), encoding="utf-8")
+    elif record == "a link":
+        (tmp_path / "elsewhere.json").write_text("{}", encoding="utf-8")
+        path.unlink()
+        path.symlink_to(tmp_path / "elsewhere.json")
+    else:
+        path.write_bytes(b" " * (64 * 1024 + 1))
+    os.utime(path, (NOW, NOW), follow_symlinks=False)
+    # Long past the grace for a store still being made.
+    _age(store, ownership.LOCKLESS_GRACE_SECONDS * 10)
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    early = retained_sessions.sweep(base, clock=lambda: expires - 0.5)
+    assert early.kept == [store] and early.removed == [] and early.young == [] and os.path.lexists(store)
+
+    due = retained_sessions.sweep(base, clock=lambda: expires)
+    assert due.removed == [store] and not os.path.lexists(store)
+
+
+def test_both_kinds_of_store_are_swept(base: Path, repo: Path) -> None:
+    codex = _write_store(base, repo, name="codex", expires_at=NOW)
+    gemini = _write_store(base, repo, name="gemini", provider="gemini", expires_at=NOW)
+    live = _write_store(base, repo, name="live", provider="gemini")
+
+    report = retained_sessions.sweep(base, clock=lambda: NOW + 10)
+
+    assert report.removed == [codex, gemini] and report.kept == [live]
+
+
+def test_the_gemini_stores_are_swept_without_a_codex_store_directory(base: Path, repo: Path) -> None:
+    gemini = _write_store(base, repo, provider="gemini", expires_at=NOW)
+    assert not os.path.lexists(base / RETAINED_SESSIONS_DIRNAME)
+
+    assert retained_sessions.sweep(base, clock=lambda: NOW + 10).removed == [gemini]
+
+
+def test_a_gemini_store_loads_without_a_codex_store_directory_or_beside_one(base: Path, repo: Path) -> None:
+    _write_store(base, repo, name="gemini", provider="gemini")
+    assert retained_sessions.load("gemini", repo, clock=lambda: NOW).provider == Provider.GEMINI
+
+    _write_store(base, repo, name="codex")
+    assert retained_sessions.load("gemini", repo, clock=lambda: NOW).provider == Provider.GEMINI
+    assert retained_sessions.load("codex", repo, clock=lambda: NOW).provider == Provider.CODEX
+    with pytest.raises(NotContinuable) as caught:
+        retained_sessions.load("neither", repo, clock=lambda: NOW)
+    assert caught.value.kind == MISSING
+
+
+def test_discard_removes_a_gemini_store(base: Path, repo: Path) -> None:
+    gemini = _write_store(base, repo, provider="gemini")
+    codex = _write_store(base, repo, name="other")
+
+    assert retained_sessions.discard("run-1") is None
+
+    assert not os.path.lexists(gemini) and codex.exists()
+
+
+def test_a_server_from_before_gemini_follow_ups_leaves_the_gemini_stores_alone(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    """Its sweep removes a record it cannot read from ``.sessions`` alone, and its runtime sweep never a lockless one.
+
+    The Gemini record has fields such a server rejects; being outside
+    ``.sessions`` is what keeps it.
+    """
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path)) is None
+
+    assert not os.path.lexists(base / RETAINED_SESSIONS_DIRNAME)
+    assert _gemini_store(base).is_dir()
+    assert not os.path.lexists(base / GEMINI_SESSIONS_DIRNAME / ownership.LOCK_FILENAME)
 
 
 @pytest.mark.parametrize(
@@ -868,10 +1031,40 @@ def test_a_kept_session_needs_no_explaining(tmp_path: Path, repo: Path) -> None:
     assert retained_sessions.load_or_explain("run-1", repo, running=True, clock=lambda: NOW).session_id == SESSION
 
 
-def test_a_store_dobby_cannot_use_reads_as_not_kept(base: Path, repo: Path) -> None:
+UNUSABLE_MESSAGE = (
+    "Run run-1 cannot be continued: its kept session cannot be read: it is damaged, or another Dobby version wrote "
+    "it. Start a new run."
+)
+MISSING_MESSAGE = (
+    "Run run-1 cannot be continued: no kept session was found for it: its worker never started one, or the kept "
+    "session has since been removed. Start a new run."
+)
+MISSING_CONVERSATION_MESSAGE = (
+    "Run run-1 cannot be continued: no kept session was found for it: agy never reported a conversation or exited "
+    "without finishing its turn, or the kept session has since been removed. Start a new run."
+)
+
+
+def test_a_store_dobby_cannot_use_reads_as_unreadable(base: Path, repo: Path) -> None:
     _finished(repo)
     _write_store(base, repo, format=2)
-    assert _explained(repo) == "Run run-1 cannot be continued: Dobby could not keep its session (see that run's warnings)."
+    assert _explained(repo) == UNUSABLE_MESSAGE
+
+
+def test_a_retention_warning_says_why_before_the_store_does(base: Path, repo: Path) -> None:
+    _finished(repo, warnings=[f"{retained_sessions.RETENTION_ISSUE_PREFIX}: no room."])
+    kept = "Run run-1 cannot be continued: Dobby could not keep its session (see that run's warnings)."
+    assert _explained(repo) == kept
+    _write_store(base, repo, format=2)
+    assert _explained(repo) == kept
+
+
+def test_a_session_that_was_removed_is_not_blamed_on_the_worker(tmp_path: Path, repo: Path) -> None:
+    """The run was kept and then removed; its records cannot say which, so neither does the message."""
+    _finished(repo)
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path))
+    assert retained_sessions.discard("run-1") is None
+    assert _explained(repo) == MISSING_MESSAGE
 
 
 @pytest.mark.parametrize("record", ["missing", "placeholder"])
@@ -893,14 +1086,14 @@ def test_a_run_with_no_final_result_may_be_live_elsewhere_or_dead(repo: Path, re
 def test_a_live_run_is_running_whatever_its_records_say(repo: Path) -> None:
     _finished(repo)
     assert _explained(repo, running=True) == retained_sessions.running_message("run-1")
-    assert _explained(repo, running=False) == "Run run-1 cannot be continued: its worker never started a session."
+    assert _explained(repo, running=False) == MISSING_MESSAGE
 
 
 def test_a_direct_review_is_no_multi_agent_review(repo: Path) -> None:
     from dobby_subagent_mcp.models import ReviewDetails
 
     _finished(repo, tool=ToolName.REVIEW, review_details=ReviewDetails())
-    assert _explained(repo) == "Run run-1 cannot be continued: its worker never started a session."
+    assert _explained(repo) == MISSING_MESSAGE
 
 
 def test_an_unkept_run_reads_as_expired_from_exactly_a_ttl_after_it_ended(repo: Path) -> None:
@@ -908,9 +1101,7 @@ def test_an_unkept_run_reads_as_expired_from_exactly_a_ttl_after_it_ended(repo: 
     os.utime(result_json, (NOW, NOW))
     expires = NOW + RETAINED_SESSION_TTL_SECONDS
 
-    assert _explained(repo, clock=lambda: expires - 1) == (
-        "Run run-1 cannot be continued: its worker never started a session."
-    )
+    assert _explained(repo, clock=lambda: expires - 1) == MISSING_MESSAGE
     assert _explained(repo, clock=lambda: expires) == (
         f"Run run-1 cannot be continued: its session expired at {retained_sessions.utc_iso(expires)} "
         f"(sessions are kept {RETAINED_SESSION_TTL_SECONDS // 3600} hours)."
@@ -921,7 +1112,7 @@ def test_an_unkept_run_reads_as_expired_from_exactly_a_ttl_after_it_ended(repo: 
 def test_only_a_real_danger_flag_reads_as_danger(repo: Path, request_json: dict) -> None:
     result_json = _finished(repo)
     write_json(result_json.parent / "request.json", request_json)
-    assert _explained(repo) == "Run run-1 cannot be continued: its worker never started a session."
+    assert _explained(repo) == MISSING_MESSAGE
 
 
 def test_a_run_directory_that_is_not_one_reads_as_not_found(repo: Path, tmp_path: Path) -> None:
@@ -935,10 +1126,8 @@ def test_a_run_directory_that_is_not_one_reads_as_not_found(repo: Path, tmp_path
 
 
 @pytest.mark.parametrize(("session_id", "valid"), [(SESSION, True), ("fake-thread", False), (SESSION.upper(), False)])
-def test_a_follow_up_names_only_a_codex_thread_id(session_id: str, valid: bool) -> None:
+def test_a_follow_up_names_only_a_lowercase_session_uuid(session_id: str, valid: bool) -> None:
     from pydantic import ValidationError
-
-    from dobby_subagent_mcp.models import FollowUp
 
     if valid:
         assert FollowUp(parent_task_id="p", session_id=session_id).session_id == session_id
@@ -1119,3 +1308,306 @@ def test_a_copy_never_writes_through_a_linked_directory(tmp_path: Path) -> None:
         assert list(target.iterdir()) == []
     finally:
         os.close(source_fd)
+
+
+# ------------------------------------------------------------------ an agy conversation
+
+
+CONVERSATION = "5b1f8e0a-2c4d-4e6f-9a1b-3c5d7e9f1a2b"
+DATABASE = f"{CONVERSATION}.db"
+SQLITE = b"SQLite format 3\x00" + b"x" * 64
+USAGE = TokenUsage(input_tokens=9, cached_input_tokens=4, output_tokens=2, reasoning_tokens=1)
+
+
+def _gemini_runtime(tmp_path: Path, *, journals: tuple[str, ...] = ()) -> GeminiRuntime:
+    """A finished agy run's private runtime: its conversation among the state agy keeps beside it."""
+    root = tmp_path / "gemini-runtime"
+    state = root / "home" / ".gemini" / "antigravity-cli"
+    (state / "conversations").mkdir(parents=True)
+    (state / "conversations" / DATABASE).write_bytes(SQLITE)
+    for suffix in journals:
+        (state / "conversations" / (DATABASE + suffix)).write_bytes(b"journal")
+    (state / "brain" / CONVERSATION / "messages").mkdir(parents=True)
+    (state / "brain" / CONVERSATION / "messages" / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    (state / "cache").mkdir()
+    (state / "cache" / "state.bin").write_bytes(b"cache")
+    (state / "presence").mkdir()
+    (state / "presence" / f"{CONVERSATION}.lock").write_text("", encoding="utf-8")
+    (state / "conversation_summaries.db").write_bytes(SQLITE)
+    (root / "home" / ".gemini" / "config").mkdir()
+    (root / "home" / ".gemini" / "config" / "mcp_config.json").write_text("{}", encoding="utf-8")
+    (root / "home" / "Library").mkdir()
+    (root / "home" / "Library" / "Keychains").symlink_to(tmp_path, target_is_directory=True)
+    (root / "settings.json").write_text("{}", encoding="utf-8")
+    (root / "scratch").mkdir()
+    return GeminiRuntime(
+        private_root=root,
+        home=root / "home",
+        workspace=root / "workspace",
+        settings_path=root / "settings.json",
+        output_schema_path=root / "output-schema.json",
+        scratch_root=root / "scratch",
+        user_home=tmp_path / "user-home",
+        scratch_env={},
+    )
+
+
+def _gemini_spec(repo: Path, task_id: str = "run-1") -> ResolvedInvocation:
+    return _spec(repo, task_id, provider=Provider.GEMINI)
+
+
+def _worker() -> GeminiWorker:
+    return GeminiWorker("agy", Path("schema.json"), Path("agents"))
+
+
+def _keep_conversation(
+    spec: ResolvedInvocation, runtime: GeminiRuntime, *, usage: TokenUsage | None = USAGE
+) -> str | None:
+    data = _worker().session_data(spec, runtime, CONVERSATION)
+    return retained_sessions.retain(
+        spec,
+        CONVERSATION,
+        data.source,
+        entries=data.entries,
+        prefix=data.prefix,
+        required=data.required,
+        usage=usage,
+        clock=lambda: NOW,
+    )
+
+
+def test_a_conversation_is_kept_alone_where_a_follow_up_restores_it(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    runtime = _gemini_runtime(tmp_path)
+    state = runtime.state_root
+
+    assert _keep_conversation(_gemini_spec(repo), runtime) is None
+
+    store = _gemini_store(base)
+    # Only the one file, in the layout agy reads it from: brain, caches, presence, summaries and the keychain
+    # link stay in the runtime, which Dobby removes whole.
+    assert set(_tree(store)) == {".lock", "session.json", "data", "data/conversations", f"data/conversations/{DATABASE}"}
+    assert (store / "data" / "conversations" / DATABASE).read_bytes() == SQLITE
+    assert stat.S_IMODE((store / "data" / "conversations").lstat().st_mode) == 0o700
+    assert not (state / "conversations" / DATABASE).exists()
+    for left in ("brain", "cache/state.bin", f"presence/{CONVERSATION}.lock", "conversation_summaries.db"):
+        assert (state / left).exists(), left
+    assert (runtime.home / ".gemini" / "config" / "mcp_config.json").exists()
+    assert (runtime.home / "Library" / "Keychains").is_symlink()
+    assert json.loads((store / "session.json").read_text(encoding="utf-8")) == {
+        "format": 1, "task_id": "run-1", "provider": "gemini", "tool": "plan", "model": "gpt-x",
+        "reasoning_effort": "low", "session_id": CONVERSATION, "repo_root": str(repo), "extra_roots": [],
+        "agents": [], "created_at": NOW, "expires_at": NOW + RETAINED_SESSION_TTL_SECONDS,
+        "usage": {"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 2, "reasoning_tokens": 1},
+        "workspace_task_id": "run-1",
+    }
+
+
+def test_a_follow_ups_conversation_keeps_the_workspace_of_the_run_that_started_it(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    follow_up = _gemini_spec(repo, "run-3").model_copy(
+        update={"follow_up": FollowUp(parent_task_id="run-2", session_id=CONVERSATION, workspace_task_id="run-1")}
+    )
+
+    assert _keep_conversation(follow_up, _gemini_runtime(tmp_path)) is None
+
+    assert retained_sessions.load("run-3", repo, clock=lambda: NOW).workspace_task_id == "run-1"
+
+
+def test_a_codex_record_never_names_a_workspace(tmp_path: Path, base: Path, repo: Path) -> None:
+    """An older server that reads a Codex store rejects a field it does not know."""
+    follow_up = _spec(repo).model_copy(
+        update={"follow_up": FollowUp(parent_task_id="run-0", session_id=SESSION, workspace_task_id="run-0")}
+    )
+    retained_sessions.retain(follow_up, SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    assert "workspace_task_id" not in json.loads((_store(base) / "session.json").read_text(encoding="utf-8"))
+
+
+def test_a_codex_record_never_gains_a_usage_field(tmp_path: Path, base: Path, repo: Path) -> None:
+    """An older server that reads a Codex store rejects a field it does not know."""
+    retained_sessions.retain(_spec(repo), SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    assert "usage" not in json.loads((_store(base) / "session.json").read_text(encoding="utf-8"))
+
+
+def test_a_conversation_whose_run_reported_no_usage_keeps_a_record_without_one(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path), usage=None) is None
+    assert "usage" not in json.loads((_gemini_store(base) / "session.json").read_text(encoding="utf-8"))
+    assert retained_sessions.load("run-1", repo, clock=lambda: NOW).usage is None
+
+
+@pytest.mark.parametrize("journals", [(), ("-wal",), ("-journal",), ("-wal", "-journal")])
+def test_a_journal_a_run_left_goes_with_its_database(
+    tmp_path: Path, base: Path, repo: Path, journals: tuple[str, ...]
+) -> None:
+    runtime = _gemini_runtime(tmp_path, journals=journals)
+
+    assert _keep_conversation(_gemini_spec(repo), runtime) is None
+
+    kept = sorted(path.name for path in (_gemini_store(base) / "data" / "conversations").iterdir())
+    assert kept == sorted([DATABASE, *(DATABASE + suffix for suffix in journals)])
+    # A shared-memory index is rebuilt by SQLite, so is never kept.
+    assert not any(name.endswith("-shm") for name in kept)
+
+
+def test_a_conversation_without_its_database_is_a_warning_not_nothing_to_keep(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    runtime = _gemini_runtime(tmp_path)
+    (runtime.state_root / "conversations" / DATABASE).unlink()
+    (runtime.state_root / "conversations" / (DATABASE + "-wal")).write_bytes(b"journal")
+
+    issue = _keep_conversation(_gemini_spec(repo), runtime)
+
+    assert issue == (
+        f"{retained_sessions.RETENTION_ISSUE_PREFIX}: {DATABASE} is missing from "
+        f"{runtime.state_root / 'conversations'}."
+    )
+    assert not os.path.lexists(_gemini_store(base))
+    # Nothing moved.
+    assert (runtime.state_root / "conversations" / (DATABASE + "-wal")).exists()
+
+
+@pytest.mark.parametrize("planted", ["linked database", "linked conversations", "fifo database"])
+def test_a_conversation_that_is_not_a_plain_file_is_not_kept(
+    tmp_path: Path, base: Path, repo: Path, planted: str
+) -> None:
+    runtime = _gemini_runtime(tmp_path)
+    conversations = runtime.state_root / "conversations"
+    if planted == "linked database":
+        (conversations / DATABASE).unlink()
+        (conversations / DATABASE).symlink_to(runtime.state_root / "conversation_summaries.db")
+    elif planted == "fifo database":
+        (conversations / DATABASE).unlink()
+        os.mkfifo(conversations / DATABASE)
+    else:
+        moved = runtime.state_root / "real-conversations"
+        conversations.rename(moved)
+        conversations.symlink_to(moved, target_is_directory=True)
+
+    issue = _keep_conversation(_gemini_spec(repo), runtime)
+
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    assert not os.path.lexists(_gemini_store(base))
+
+
+def test_a_conversation_over_the_size_cap_is_not_kept(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _gemini_runtime(tmp_path)
+
+    monkeypatch.setattr(retained_sessions, "RETAINED_SESSION_MAX_BYTES", len(SQLITE) - 1)
+    issue = _keep_conversation(_gemini_spec(repo), runtime)
+    assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+    assert not os.path.lexists(_gemini_store(base))
+
+    monkeypatch.setattr(retained_sessions, "RETAINED_SESSION_MAX_BYTES", len(SQLITE))
+    assert _keep_conversation(_gemini_spec(repo), runtime) is None
+
+
+def test_restore_puts_the_conversation_where_agy_reads_it_and_never_changes_the_store(
+    tmp_path: Path, base: Path, repo: Path
+) -> None:
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path)) is None
+    kept = _tree(_gemini_store(base))
+    follow_up = _gemini_runtime(tmp_path / "follow-up")
+    (follow_up.state_root / "conversations" / DATABASE).unlink()
+
+    record = retained_sessions.restore("run-1", repo, follow_up.state_root, clock=lambda: NOW)
+
+    assert (record.provider, record.session_id, record.usage) == (Provider.GEMINI, CONVERSATION, USAGE)
+    restored = follow_up.state_root / "conversations" / DATABASE
+    assert restored.read_bytes() == SQLITE and stat.S_IMODE(restored.lstat().st_mode) == 0o600
+    # What agy writes into its own copy, as resuming does, is no change to the store.
+    restored.write_bytes(SQLITE + b"a later turn")
+    assert _tree(_gemini_store(base)) == kept
+
+
+def test_follow_ups_of_one_conversation_each_get_their_own_copy(tmp_path: Path, base: Path, repo: Path) -> None:
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path)) is None
+    copies = []
+    for name in ("first", "second"):
+        follow_up = tmp_path / name
+        (follow_up / "antigravity-cli").mkdir(parents=True)
+        retained_sessions.restore("run-1", repo, follow_up / "antigravity-cli", clock=lambda: NOW)
+        copies.append(follow_up / "antigravity-cli" / "conversations" / DATABASE)
+
+    copies[0].write_bytes(b"the first follow-up's turn")
+
+    assert copies[1].read_bytes() == SQLITE
+    assert (_gemini_store(base) / "data" / "conversations" / DATABASE).read_bytes() == SQLITE
+
+
+def test_a_gemini_store_is_swept_like_any_other_once_it_expires(tmp_path: Path, base: Path, repo: Path) -> None:
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path)) is None
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    assert retained_sessions.sweep(base, clock=lambda: expires - 1).removed == []
+    assert retained_sessions.sweep(base, clock=lambda: expires).removed == [_gemini_store(base)]
+
+
+def test_a_session_data_layout_names_the_database_and_the_journals_agy_may_leave(tmp_path: Path, repo: Path) -> None:
+    runtime = _gemini_runtime(tmp_path)
+
+    data = _worker().session_data(_gemini_spec(repo), runtime, CONVERSATION)
+
+    assert data.root == runtime.state_root and data.prefix == ("conversations",)
+    assert data.source == runtime.state_root / "conversations"
+    assert data.entries == (DATABASE, DATABASE + "-wal", DATABASE + "-journal")
+    assert data.required == (DATABASE,)
+    assert runtime.conversation_database(CONVERSATION) == data.source / DATABASE
+
+
+def test_the_codex_layout_is_its_home_with_no_prefix_and_nothing_required(tmp_path: Path, repo: Path) -> None:
+    from dobby_subagent_mcp.backends.codex.worker import CodexWorker
+
+    home = _runtime(tmp_path)
+    runtime = type("Runtime", (), {"codex_home": home})()
+
+    data = CodexWorker("codex", Path("agents")).session_data(_spec(repo), runtime, SESSION)
+
+    assert (data.root, data.source, data.prefix, data.required) == (home, home, (), ())
+    assert data.entries == retained_sessions.CODEX_SESSION_ENTRIES
+    CodexWorker("codex", Path("agents")).check_restored_session(_spec(repo), runtime, SESSION)
+
+
+# ------------------------------------------------------------------ explaining a Gemini run that was not kept
+
+
+def test_a_gemini_run_is_explained_by_what_it_lacks_not_by_a_codex_session(repo: Path) -> None:
+    _finished(repo, provider=Provider.GEMINI)
+    assert _explained(repo) == MISSING_CONVERSATION_MESSAGE
+
+
+@pytest.mark.parametrize("stop_reason", [StopReason.TIMEOUT, StopReason.STALL])
+def test_a_gemini_run_that_dobby_stopped_is_explained_as_such_and_a_codex_one_is_not(
+    repo: Path, stop_reason: StopReason
+) -> None:
+    _finished(repo, provider=Provider.GEMINI, stop_reason=stop_reason)
+    assert _explained(repo) == (
+        "Run run-1 cannot be continued: it ended on a timeout, and Dobby cannot tell that agy left its "
+        "conversation whole. Start a new run."
+    )
+    _finished(repo, "run-2", stop_reason=stop_reason)
+    assert _explained(repo, "run-2") == MISSING_MESSAGE.replace("run-1", "run-2")
+
+
+def test_an_unkept_gemini_run_reads_as_expired_from_exactly_a_ttl_after_it_ended(repo: Path) -> None:
+    result_json = _finished(repo, provider=Provider.GEMINI)
+    os.utime(result_json, (NOW, NOW))
+    expires = NOW + RETAINED_SESSION_TTL_SECONDS
+
+    assert _explained(repo, clock=lambda: expires - 1) == MISSING_CONVERSATION_MESSAGE
+    assert _explained(repo, clock=lambda: expires) == (
+        f"Run run-1 cannot be continued: its session expired at {retained_sessions.utc_iso(expires)} "
+        f"(sessions are kept {RETAINED_SESSION_TTL_SECONDS // 3600} hours)."
+    )
+
+
+def test_a_gemini_store_that_loads_needs_no_explaining(tmp_path: Path, repo: Path) -> None:
+    assert _keep_conversation(_gemini_spec(repo), _gemini_runtime(tmp_path)) is None
+    record = retained_sessions.load_or_explain("run-1", repo, running=False, clock=lambda: NOW)
+    assert (record.provider, record.session_id) == (Provider.GEMINI, CONVERSATION)

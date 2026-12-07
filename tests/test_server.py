@@ -835,8 +835,8 @@ def test_continue_run_is_documented_where_callers_look() -> None:
     agents = (root / "AGENTS.md").read_text(encoding="utf-8")
 
     assert (
-        "| `continue_run` | Continue a finished Codex run with a follow-up prompt in its own worker session, in the "
-        "background. |"
+        "| `continue_run` | Continue a finished Codex or Gemini run with a follow-up prompt in its own worker session, "
+        "in the background. |"
     ) in readme
     assert "### Follow-ups" in readme and readme.index("### Follow-ups") < readme.index("## Results")
     assert f"within {hours} hours, then `wait_run`" in readme
@@ -846,6 +846,9 @@ def test_continue_run_is_documented_where_callers_look() -> None:
     for document in (readme, llms, agents):
         assert "continue_run" in document and "continuable_until" in document
         assert "codex exec fork" in document or "`fork <" in document
+        # Gemini runs are continued too, on agy 1.5.25 or newer, and nothing says they are not.
+        assert "--conversation" in document and "1.5.25" in document
+        assert "cannot be continued yet" not in document
 
 
 @pytest.mark.asyncio

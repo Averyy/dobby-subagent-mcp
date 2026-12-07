@@ -53,8 +53,12 @@ async def ensure_minimum_version(
     cwd: Path,
     env: dict[str, str],
     deadline: float,
+    needed_for: str | None = None,
 ) -> None:
     """Run ``<binary> --version`` from ``cwd`` and refuse a CLI older than ``minimum``.
+
+    ``needed_for`` names what asked for a newer minimum than every run needs,
+    and is added to the refusal.
 
     ``cwd`` must be a neutral directory, never the repository: a CLI started
     there may load the repository's own configuration. A probe that outlives
@@ -73,4 +77,5 @@ async def ensure_minimum_version(
         raise RunnerError(f"Could not read the version of {binary} (exit {process.returncode}): {excerpt}")
     if version < minimum:
         needed = ".".join(map(str, minimum))
-        raise RunnerError(f"{product} {'.'.join(map(str, version))} is too old; Dobby needs {needed} or newer")
+        reason = f" for {needed_for}" if needed_for is not None else ""
+        raise RunnerError(f"{product} {'.'.join(map(str, version))} is too old; Dobby needs {needed} or newer{reason}")

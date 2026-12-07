@@ -16,7 +16,13 @@ from typing import BinaryIO
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES, FileRead, read_regular_file
 from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv
-from dobby_subagent_mcp.models import DOBBY_DIRNAME, RETAINED_SESSIONS_DIRNAME, RUNS_DIRNAME, RunArtifacts
+from dobby_subagent_mcp.models import (
+    DOBBY_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
+    RETAINED_SESSIONS_DIRNAME,
+    RUNS_DIRNAME,
+    RunArtifacts,
+)
 
 
 class PathResolutionError(ValueError):
@@ -598,7 +604,7 @@ def private_runtime_root(task_id: str, *, user_home: Path | None = None, run_dir
     from dobby_subagent_mcp import ownership
 
     run_id = _validate_task_id(task_id)
-    if run_id == RETAINED_SESSIONS_DIRNAME:
+    if run_id in (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME):
         # Where finished runs' sessions are kept; never a runtime.
         raise RunnerError(f"Run task id {task_id!r} is reserved for kept sessions")
     base = private_runtime_base(user_home)
@@ -695,6 +701,19 @@ def _validate_optional_directory(path: Path, label: str) -> Path:
     if path.exists() and not path.is_dir():
         raise PathResolutionError(f"{label} is not a directory: {path}")
     return path
+
+
+def is_task_id(value: str) -> bool:
+    """Whether ``value`` can name a run in the private runtime base: one safe path segment without a leading dot.
+
+    Dobby's task ids never start with one, which keeps the base's own
+    directories and every temporary file out of reach.
+    """
+    try:
+        _validate_task_id(value)
+    except PathResolutionError:
+        return False
+    return not value.startswith(".")
 
 
 def _validate_task_id(task_id: str) -> str:
