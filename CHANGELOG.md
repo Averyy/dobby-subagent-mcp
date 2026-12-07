@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.5 - 2026-12-07
 
 - A Codex multi-lens review's `important_facts` now start with the lens that found each one, such as `[security]`, as a Gemini review's already did.
 
