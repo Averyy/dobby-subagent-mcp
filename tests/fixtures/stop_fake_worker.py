@@ -368,25 +368,6 @@ grandchild = subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
-state = {
-    "name": NAME,
-    "pid": os.getpid(),
-    "pgid": os.getpgrp(),
-    "sid": os.getsid(0),
-    "grandchild_pid": grandchild.pid,
-    "argv": sys.argv,
-    "home": os.environ.get("HOME"),
-    "run_id": os.environ.get("DOBBY_RUN_ID"),
-    "prompt_bytes": len(prompt),
-    **CONTINUE_STATE,
-}
-temporary = os.path.join(RUN_DIR, ".fake-worker.json.tmp")
-with open(temporary, "w", encoding="utf-8") as handle:
-    json.dump(state, handle)
-os.replace(temporary, os.path.join(RUN_DIR, "fake-worker.json"))
-log(f"started pid={state['pid']} grandchild={grandchild.pid}")
-
-
 def emit(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
@@ -405,6 +386,27 @@ elif NAME == "agy":
 else:
     emit({"type": "thread.started", "thread_id": THREAD_ID})
     emit({"type": "turn.started"})
+
+# The state file tells a test the worker has started, so it is written after the first output: a test may SIGKILL
+# the server as soon as it appears, and a print after that would meet a closed pipe and end this worker, which the
+# test expects to outlive its server.
+state = {
+    "name": NAME,
+    "pid": os.getpid(),
+    "pgid": os.getpgrp(),
+    "sid": os.getsid(0),
+    "grandchild_pid": grandchild.pid,
+    "argv": sys.argv,
+    "home": os.environ.get("HOME"),
+    "run_id": os.environ.get("DOBBY_RUN_ID"),
+    "prompt_bytes": len(prompt),
+    **CONTINUE_STATE,
+}
+temporary = os.path.join(RUN_DIR, ".fake-worker.json.tmp")
+with open(temporary, "w", encoding="utf-8") as handle:
+    json.dump(state, handle)
+os.replace(temporary, os.path.join(RUN_DIR, "fake-worker.json"))
+log(f"started pid={state['pid']} grandchild={grandchild.pid}")
 
 time.sleep(float(SILENCE or os.environ.get("FAKE_SILENCE", "60")))
 for _path, _text in json.loads(os.environ.get("FAKE_WRITES", "{}")).items():
