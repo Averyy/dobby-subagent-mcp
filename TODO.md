@@ -111,6 +111,7 @@ Every rollout check assumes the read-only-sandboxed parent Codex process cannot 
 
 - `_reject_unknown_tool_arguments` (`server.py`) reaches into `server._tool_manager`, `tool.fn_metadata.arg_model` and `tool.parameters`. The SDK exposes no public hook for `extra="forbid"` (python-sdk #3067), and dropping the guard would silently restore whole-repo runs from a misspelled `files`. A compatible 2.x release could change those internals and break `create_server()` at import; the latest-dependency CI lane exercises exactly this path. Revisit if the SDK adds a supported hook.
 - Consider widening the ruff rule selection (import sorting, `UP`, `SIM`, `ASYNC`) in a dedicated change. `ASYNC240`/`ASYNC221` report ~130 findings that need individual judgement about which blocking calls are deliberate.
+- The mutation tool counts any timeout as a kill, so a loaded machine can hide a survivor: on 2026-12-07 two mutants "killed" by 600 s timeouts passed the whole suite when run alone. A timed-out mutant should be run again by itself, once the other workers have finished, before it is counted.
 - The mutation tool sees only in-process coverage. Lines that run only inside a subprocess the suite starts (the stdio server in the stop tests, the snapshot worker) are never mutated, and a test that reaches a line only that way is found only by the whole-suite fallback. Measuring subprocesses too (coverage's `patch = subprocess`) would close both gaps.
 
 ### Known-equivalent mutants (do not "fix" with tests)
