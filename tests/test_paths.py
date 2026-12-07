@@ -14,6 +14,7 @@ from dobby_subagent_mcp.paths import (
     parse_toml_config,
     read_repo_codex_config,
     resolve_extra_roots,
+    resolve_caller_root,
     resolve_repo_root,
     reverse_engineer_default_writable_roots,
     run_artifacts_for_task,
@@ -81,10 +82,23 @@ def test_resolve_repo_root_rejects_non_git_directory(tmp_path: Path, monkeypatch
     with pytest.raises(PathResolutionError) as refused:
         resolve_repo_root(str(repo_root))
 
+    # no-repo first: `git init` would change the user's folder.
     assert str(refused.value) == (
         f"Repo root is not inside a git worktree: {repo_root.resolve()}. "
-        "Dobby needs a git repository: run `git init` in that folder, or copy the files into a scratch git "
-        "repository and pass that."
+        "For plan, research, brainstorm or review of files that are in no repository, pass "
+        'repo_root="no-repo" and name them in files or extra_roots. build, validate and reverse_engineer need a git '
+        "repository: copy the files into a scratch git repository and pass that, or run `git init` in that folder "
+        "only if the user wants it to become one."
+    )
+
+    # A lookup names no files: it says where a no-repo run is found instead.
+    with pytest.raises(PathResolutionError) as looked_up:
+        resolve_caller_root(str(repo_root))
+
+    assert str(looked_up.value) == (
+        f"Repo root is not inside a git worktree: {repo_root.resolve()}. "
+        'A run started with repo_root="no-repo" is looked up, cancelled and continued with repo_root="no-repo"; '
+        "a repository's run with the top level of that repository."
     )
 
 

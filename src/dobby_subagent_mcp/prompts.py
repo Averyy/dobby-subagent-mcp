@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from dobby_subagent_mcp.models import (
     InvocationRequest,
+    NO_REPO,
     Provider,
     READ_ONLY_TOOLS,
     ReviewScope,
@@ -46,6 +47,34 @@ def _isolation_note(isolation: WorktreeIsolation | None) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+# The "Working root" of a no-repo run: its worker directory is not one to look in.
+_NO_REPO_WORKING_ROOT = "(no repository; your current directory is empty and private)"
+# Never claims confinement: Codex's read-only sandbox reads beyond the named paths.
+_NO_REPO_NOTE = "\n".join(
+    [
+        "",
+        "No repository:",
+        "- There is no repository for this run, and no git history: your current directory is an empty private "
+        "scratch directory.",
+        '- Where these instructions say "repository" or "codebase", they mean the files and folders Claude named '
+        "(the relevant files and the advisory read-only roots), which may be documents rather than code.",
+        "- Read AGENTS.md, CLAUDE.md or README.md inside a named folder when present.",
+        "- Create and change nothing.",
+        "",
+    ]
+)
+_NO_REPO_FOLLOW_UP_NOTE = "\n".join(
+    [
+        "",
+        "No repository:",
+        '- There is still no repository. Where "repository" or "codebase" appears below or in your first message, it '
+        "means the files and folders named for this run, which may be documents rather than code.",
+        "- Create and change nothing.",
+        "",
+    ]
+)
 
 
 def _mcp_tool_reference(provider: Provider, server: str, tool: str) -> str:
@@ -244,7 +273,7 @@ class PromptLoader:
         shared_rendered = shared_prompt.format(
             worker_name=worker_name,
             tool_name=tool.value,
-            repo_root=str(repo_root),
+            repo_root=_NO_REPO_WORKING_ROOT if request.no_repo else str(repo_root),
             allow_edits="yes" if tool not in READ_ONLY_TOOLS else "no",
             model=model,
             reasoning_effort=reasoning_effort,
@@ -264,7 +293,8 @@ class PromptLoader:
             ghidra_available="yes" if ghidra_available else "no",
             danger_mode="true" if request.danger else "false",
             timeout_seconds=request.timeout_seconds,
-            isolation_note=_isolation_note(isolation),
+            # One slot: a no-repo run is read-only and never isolated.
+            isolation_note=_NO_REPO_NOTE if request.no_repo else _isolation_note(isolation),
         )
         return RenderedPrompt(
             text="\n\n".join([tool_prompt, shared_rendered]).strip() + "\n",
@@ -303,7 +333,7 @@ class PromptLoader:
             worker_name=worker_name,
             tool_name=tool.value,
             allow_edits="yes" if tool not in READ_ONLY_TOOLS else "no",
-            repo_root=str(repo_root),
+            repo_root=_NO_REPO_WORKING_ROOT if request.no_repo else str(repo_root),
             sandbox_roots=self._format_paths(sandbox_roots),
             writable_roots=self._format_paths(sandbox_roots if tool not in READ_ONLY_TOOLS else []),
             advisory_read_only_roots=self._format_paths(advisory_read_only_roots),
@@ -312,6 +342,8 @@ class PromptLoader:
             model=model,
             reasoning_effort=reasoning_effort,
             timeout_seconds=request.timeout_seconds,
+            # Empty leaves a repository follow-up exactly as it was.
+            no_repo_note=_NO_REPO_FOLLOW_UP_NOTE if request.no_repo else "",
             files=self._format_list(request.files),
             important_context=request.important_context.strip() if request.important_context else "(none)",
             task_prompt=request.prompt.strip(),
@@ -347,6 +379,9 @@ class PromptLoader:
             return request.files
         if tool == ToolName.REVIEW and request.base is not None:
             return ["(the changed files the review scope lists)"]
+        if tool == ToolName.REVIEW and request.no_repo:
+            # There is no repository to review whole; only what was named.
+            return ["(everything under the advisory read-only roots)"] if request.extra_roots else []
         if tool == ToolName.REVIEW:
             return ["(entire repo)"]
         return []
@@ -372,7 +407,7 @@ class PromptLoader:
             "files": self._relevant_files(ToolName.REVIEW, request),
             "ghidra_available": ghidra_available,
             "important_context": request.important_context.strip() if request.important_context else None,
-            "repo_root": str(repo_root),
+            "repo_root": NO_REPO if request.no_repo else str(repo_root),
             "sandbox_roots": [str(path) for path in sandbox_roots],
             "task_prompt": request.prompt.strip(),
             "timeout_seconds": request.timeout_seconds,

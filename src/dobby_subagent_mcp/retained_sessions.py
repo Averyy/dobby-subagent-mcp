@@ -10,19 +10,22 @@ is in::
 
     <private runtime base>/.sessions/<task id>/          a Codex run
     <private runtime base>/.gemini-sessions/<task id>/   a Gemini run
+    <private runtime base>/.no-repo-sessions/<task id>/  a no-repo run of either
       .lock          created with O_EXCL: held exclusively while the store is
                      written or removed, shared while a follow-up copies it
       session.json   written last: the run, its session id, and what a
                      follow-up inherits (tool, provider, model, effort, extra
-                     roots, review lens, and for Gemini the conversation's
+                     roots, review lens, for Gemini the conversation's
                      token total when the run ended and the run whose
-                     workspace its commands run in)
+                     workspace its commands run in, and for a no-repo run the
+                     files it could read)
       data/          the moved session data, in the layout it has in a
                      private runtime
 
 Gemini stores are apart from Codex's because a server from before Gemini
 runs could be continued sweeps ``.sessions`` and removes a record with fields
-it does not know.
+it does not know. A no-repo run's record has a field of its own too, so those
+stores are apart from both.
 
 The store never holds credentials, config or either CLI's other state, which
 names the dead runtime's directories. Every directory is opened without
@@ -70,11 +73,14 @@ from dobby_subagent_mcp.fsutil import (
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
     GEMINI_SESSIONS_DIRNAME,
+    NO_REPO,
+    NO_REPO_SESSIONS_DIRNAME,
     RETAINED_SESSION_MAX_BYTES,
     RETAINED_SESSION_TTL_SECONDS,
     RETAINED_SESSIONS_DIRNAME,
     SESSION_ID_PATTERN,
     Provider,
+    RepoRef,
     ResolvedInvocation,
     ResultArtifactState,
     ReviewAgent,
@@ -96,7 +102,7 @@ LOCK_FILENAME = ownership.LOCK_FILENAME
 RECORD_FILENAME = "session.json"
 DATA_DIRNAME = "data"
 RECORD_FORMAT = 1
-_STORE_DIRNAMES = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME)
+_STORE_DIRNAMES = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME, NO_REPO_SESSIONS_DIRNAME)
 # Starts the warning a run carries when its session could not be kept, which
 # continue_run recognises when it explains why the run cannot be continued.
 RETENTION_ISSUE_PREFIX = "Dobby could not keep this run's session for continue_run"
@@ -119,6 +125,10 @@ MULTI_AGENT_REASON = (
 DANGER_REASON = "it ran with danger=true. Start a new run."
 SANDBOX_VIOLATION_REASON = (
     "it ended in sandbox_violation. Inspect the files it names before running a worker in this repository again."
+)
+# What continue_run says of a no-repo run, which has no repository.
+NO_REPO_SANDBOX_VIOLATION_REASON = (
+    "it ended in sandbox_violation. Check what its sandbox_violations report, then start a new run."
 )
 INTERRUPTED_REASON = (
     "it ended on a timeout, and Dobby cannot tell that agy left its conversation whole. Start a new run."
@@ -152,11 +162,9 @@ def expired_reason(expires_at: float) -> str:
     return f"its session expired at {utc_iso(expires_at)} (sessions are kept {ttl_hours()} hours)."
 
 
-def not_found_message(task_id: str) -> str:
-    return (
-        f"Run {task_id} was not found under this repository. Lookups are keyed by repo_root + task_id; "
-        "call list_runs."
-    )
+def not_found_message(task_id: str, repo_root: RepoRef | None = None) -> str:
+    where = "among this user's no-repo runs" if repo_root == NO_REPO else "under this repository"
+    return f"Run {task_id} was not found {where}. Lookups are keyed by repo_root + task_id; call list_runs."
 
 
 def running_message(task_id: str) -> str:
@@ -168,12 +176,13 @@ def unfinished_message(task_id: str) -> str:
 
     It is live in another Dobby server, or that server died: only a server's
     next start marks the dead one's runs, and the run's records cannot tell
-    the two apart.
+    the two apart (``get_run`` does, by the run's runtime lock). ``wait_run``
+    here does not wait for another server's run.
     """
     return (
         f"Run {task_id} has no final result yet: it is still running in another Dobby server, or that server died "
-        "and left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is "
-        "running, wait for it with wait_run, then continue it."
+        "and left it unfinished, and a run that died cannot be continued. Check it with get_run, and continue it "
+        "once that shows it finished."
     )
 
 
@@ -214,6 +223,9 @@ class RetainedSessionRecord(BaseModel):
     # Gemini only: the run that started the conversation, whose workspace agy
     # runs a resumed conversation's commands in.
     workspace_task_id: str | None = None
+    # No-repo runs only: the files the run could read, which its follow-ups
+    # read again. A repository run's files are hints and are not inherited.
+    files: list[str] | None = None
     created_at: float
     expires_at: float
 
@@ -256,8 +268,10 @@ def missing_session_reason(provider: Provider) -> str:
     return MISSING_CONVERSATION_REASON if provider == Provider.GEMINI else MISSING_SESSION_REASON
 
 
-def store_dirname(provider: Provider) -> str:
-    """The directory of the private runtime base that holds ``provider``'s stores."""
+def store_dirname(provider: Provider, *, no_repo: bool) -> str:
+    """The directory of the private runtime base that holds ``provider``'s stores, or every no-repo run's."""
+    if no_repo:
+        return NO_REPO_SESSIONS_DIRNAME
     return GEMINI_SESSIONS_DIRNAME if provider == Provider.GEMINI else RETAINED_SESSIONS_DIRNAME
 
 
@@ -327,12 +341,16 @@ def _exists(dir_fd: int, name: str) -> bool:
     return True
 
 
-def _write_record(store_fd: int, record: RetainedSessionRecord) -> None:
-    """Write ``session.json`` through the store's descriptor, atomically, mode 0600."""
-    # Without what is unset, so a Codex record is as it always was.
-    data = (json.dumps(record.model_dump(mode="json", exclude_none=True), indent=2, sort_keys=True) + "\n").encode(
+def _serialized(record: RetainedSessionRecord) -> bytes:
+    """``session.json`` as written: without what is unset, so a Codex record is as it always was."""
+    return (json.dumps(record.model_dump(mode="json", exclude_none=True), indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
     )
+
+
+def _write_record(store_fd: int, record: RetainedSessionRecord) -> None:
+    """Write ``session.json`` through the store's descriptor, atomically, mode 0600."""
+    data = _serialized(record)
     temporary = f".{RECORD_FILENAME}.{uuid.uuid4().hex}.tmp"
     fd = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=store_fd
@@ -403,8 +421,9 @@ def retain(
                 model=spec.model,
                 reasoning_effort=spec.reasoning_effort,
                 session_id=session_id,
-                repo_root=str(spec.repo_root),
+                repo_root=str(spec.caller_root),
                 extra_roots=list(spec.request.extra_roots),
+                files=list(spec.request.files) if spec.no_repo else None,
                 agents=list(spec.request.agents),
                 usage=usage,
                 workspace_task_id=_conversation_workspace_task_id(spec),
@@ -413,6 +432,9 @@ def retain(
             )
         except ValidationError as exc:
             return f"{RETENTION_ISSUE_PREFIX}: {exc.errors()[0]['msg']}."
+        if len(_serialized(record)) > _RECORD_MAX_BYTES:
+            # It could be written but never read back, such as a no-repo run naming hundreds of files.
+            return f"{RETENTION_ISSUE_PREFIX}: its record would be larger than {_RECORD_MAX_BYTES // 1024} KiB."
         return _store(task_id, record, source_fd, present, prefix)
     finally:
         os.close(source_fd)
@@ -422,7 +444,7 @@ def _store(
     task_id: str, record: RetainedSessionRecord, source_fd: int, entries: list[str], prefix: tuple[str, ...]
 ) -> str | None:
     base = paths.private_runtime_base()
-    dirname = store_dirname(record.provider)
+    dirname = store_dirname(record.provider, no_repo=record.repo_root == NO_REPO)
     store = base / dirname / task_id
     if paths.is_inside_temp(base):
         return f"{RETENTION_ISSUE_PREFIX}: the private runtime base {base} is inside a system temp directory."
@@ -530,7 +552,7 @@ def retain_and_sweep(
 
 
 def _open_store(base_fd: int, task_id: str) -> int:
-    """The run's store in whichever of the two store directories has it; ``FileNotFoundError`` when neither does."""
+    """The run's store in whichever of the store directories has it; ``FileNotFoundError`` when none does."""
     for dirname in _STORE_DIRNAMES:
         try:
             sessions_fd = _open_owned_directory(dirname, dir_fd=base_fd)
@@ -564,10 +586,10 @@ def _opened_store(task_id: str) -> Iterator[int]:
             os.close(fd)
 
 
-def _check_task_id(task_id: str) -> None:
+def _check_task_id(task_id: str, repo_root: RepoRef | None = None) -> None:
     """A task id Dobby could have made; anything else is a run that cannot exist."""
     if not paths.is_task_id(task_id):
-        raise NotContinuable(not_found_message(task_id))
+        raise NotContinuable(not_found_message(task_id, repo_root))
 
 
 def _read_record(store_fd: int, task_id: str) -> RetainedSessionRecord:
@@ -581,36 +603,37 @@ def _read_record(store_fd: int, task_id: str) -> RetainedSessionRecord:
 
 
 def _check_record(
-    record: RetainedSessionRecord, task_id: str, repo_root: Path, clock: Callable[[], float]
+    record: RetainedSessionRecord, task_id: str, repo_root: RepoRef, clock: Callable[[], float]
 ) -> None:
     if record.task_id != task_id or len(record.agents) > 1:
         raise NotContinuable(cannot_continue(task_id, UNUSABLE_REASON), kind=UNUSABLE)
+    # A no-repo run's record names ``NO_REPO``, which no repository's path equals.
     if record.repo_root != str(repo_root):
-        raise NotContinuable(not_found_message(task_id))
+        raise NotContinuable(not_found_message(task_id, repo_root))
     if clock() >= record.expires_at:
         raise NotContinuable(cannot_continue(task_id, expired_reason(record.expires_at)))
 
 
-def load(task_id: str, repo_root: Path, *, clock: Callable[[], float] = time.time) -> RetainedSessionRecord:
+def load(task_id: str, repo_root: RepoRef, *, clock: Callable[[], float] = time.time) -> RetainedSessionRecord:
     """The kept session of run ``task_id`` in ``repo_root``, while it can still be continued.
 
     Raises ``NotContinuable``: kind ``MISSING`` when there is no store,
     ``UNUSABLE`` when it cannot be used, ``REFUSED`` (with the final message)
     for an impossible task id, another repository's run, or an expired one.
     """
-    _check_task_id(task_id)
+    _check_task_id(task_id, repo_root)
     try:
         with _opened_store(task_id) as store_fd:
             record = _read_record(store_fd, task_id)
     except FileNotFoundError:
-        raise NotContinuable(not_found_message(task_id), kind=MISSING) from None
+        raise NotContinuable(not_found_message(task_id, repo_root), kind=MISSING) from None
     except (OSError, RunnerError):
         raise NotContinuable(cannot_continue(task_id, UNUSABLE_REASON), kind=UNUSABLE) from None
     _check_record(record, task_id, repo_root, clock)
     return record
 
 
-def continuable_until(task_id: str, repo_root: Path, *, clock: Callable[[], float] = time.time) -> str | None:
+def continuable_until(task_id: str, repo_root: RepoRef, *, clock: Callable[[], float] = time.time) -> str | None:
     """When (ISO 8601 UTC) continue_run stops accepting run ``task_id``; None when it cannot continue it now."""
     try:
         record = load(task_id, repo_root, clock=clock)
@@ -621,7 +644,7 @@ def continuable_until(task_id: str, repo_root: Path, *, clock: Callable[[], floa
 
 def load_or_explain(
     task_id: str,
-    repo_root: Path,
+    repo_root: RepoRef,
     *,
     running: bool,
     clock: Callable[[], float] = time.time,
@@ -642,7 +665,7 @@ def load_or_explain(
 
 
 def _explain(
-    task_id: str, repo_root: Path, *, running: bool, store_unusable: bool, clock: Callable[[], float]
+    task_id: str, repo_root: RepoRef, *, running: bool, store_unusable: bool, clock: Callable[[], float]
 ) -> str:
     from dobby_subagent_mcp.background_runs import BackgroundRunManager
 
@@ -654,7 +677,7 @@ def _explain(
     except (paths.PathResolutionError, OSError):
         is_run = False
     if not is_run:
-        return not_found_message(task_id)
+        return not_found_message(task_id, repo_root)
     result, _issue = BackgroundRunManager._load_result(artifacts)
     request = BackgroundRunManager._load_request(artifacts)
     if result is None or result.result_state == ResultArtifactState.PLACEHOLDER:
@@ -688,7 +711,7 @@ def _ineligible_reason(result: ToolResponse, request: dict) -> str | None:
     if result.stop_reason == StopReason.CANCELLED:
         return CANCELLED_REASON
     if result.stop_reason == StopReason.SANDBOX_VIOLATION:
-        return SANDBOX_VIOLATION_REASON
+        return NO_REPO_SANDBOX_VIOLATION_REASON if result.repo_root == NO_REPO else SANDBOX_VIOLATION_REASON
     return None
 
 
@@ -736,7 +759,7 @@ def _lock_shared(lock_fd: int, task_id: str) -> None:
 
 def restore(
     task_id: str,
-    repo_root: Path,
+    repo_root: RepoRef,
     destination: Path,
     *,
     clock: Callable[[], float] = time.time,

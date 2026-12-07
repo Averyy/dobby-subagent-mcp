@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
 import time
 from pathlib import Path
@@ -323,6 +324,30 @@ def test_anything_but_directories_and_files_in_the_session_refuses_with_no_store
     # Nothing moved: the session, the odd entry and session_index.jsonl stay where they were.
     assert os.path.lexists(odd) and (home / "session_index.jsonl").exists()
     assert all(path.exists() for path in rollouts)
+
+
+@pytest.mark.parametrize(("slack", "kept"), [(0, True), (-1, False)])
+def test_a_record_too_large_to_be_read_back_is_not_kept(
+    tmp_path: Path, base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, slack: int, kept: bool
+) -> None:
+    """A no-repo run can name hundreds of files; a record Dobby could write but never read is a warning instead."""
+    roots = tuple(f"/shared/{index:04d}" for index in range(50))
+    spec = _spec(repo, extra_roots=roots)
+    assert retained_sessions.retain(spec, SESSION, _runtime(tmp_path), clock=lambda: NOW) is None
+    size = len((_store(base) / "session.json").read_bytes())
+    shutil.rmtree(_store(base))
+    shutil.rmtree(tmp_path / "runtime")
+    monkeypatch.setattr(retained_sessions, "_RECORD_MAX_BYTES", size + slack)
+
+    issue = retained_sessions.retain(spec, SESSION, _runtime(tmp_path), clock=lambda: NOW)
+
+    if kept:
+        assert issue is None
+        assert retained_sessions.load("run-1", repo, clock=lambda: NOW).extra_roots == list(roots)
+    else:
+        assert issue is not None and issue.startswith(retained_sessions.RETENTION_ISSUE_PREFIX)
+        assert "its record would be larger than" in issue
+        assert not os.path.lexists(_store(base))
 
 
 def test_a_session_over_the_size_cap_is_not_kept(
@@ -1078,8 +1103,8 @@ def test_a_run_with_no_final_result_may_be_live_elsewhere_or_dead(repo: Path, re
     # the same placeholder, and nothing in the run's records says which it is.
     assert _explained(repo) == (
         "Run run-1 has no final result yet: it is still running in another Dobby server, or that server died and "
-        "left it unfinished, and a run that died cannot be continued. Check it with get_run; if it is running, "
-        "wait for it with wait_run, then continue it."
+        "left it unfinished, and a run that died cannot be continued. Check it with get_run, and continue it once "
+        "that shows it finished."
     )
 
 

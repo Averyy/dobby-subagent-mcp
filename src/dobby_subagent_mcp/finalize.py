@@ -376,7 +376,13 @@ async def finalize_run(
     else:
         unobserved = [path for path in reported if path not in detected]
         if unobserved:
-            verdict.warn("Worker reported file changes that wrapper did not observe: " + ", ".join(unobserved))
+            # A no-repo run compares nothing, so nothing was "not observed": it was not looked for.
+            claim = (
+                "Worker reported file changes in a read-only run, and Dobby does not check files without a repository: "
+                if spec.no_repo
+                else "Worker reported file changes that wrapper did not observe: "
+            )
+            verdict.warn(claim + ", ".join(unobserved))
 
     _judge_protected_paths(verdict, spec, baseline, after)
     _judge_ending(verdict, spec, run, outcome)

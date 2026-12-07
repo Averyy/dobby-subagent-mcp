@@ -3,6 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from pathlib import Path
 import re
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -179,6 +180,17 @@ DANGER_TOOLS = frozenset({ToolName.BUILD, ToolName.REVERSE_ENGINEER})
 ISOLATION_TOOLS = frozenset({ToolName.BUILD})
 # Isolated worktrees are ``<repo_root>/.dobby/worktrees/<task id>``.
 WORKTREES_DIRNAME = "worktrees"
+# The one repo_root value that is not a path, which a caller picks on purpose:
+# a read-only run on files in no repository. Dobby never infers or defaults it.
+NO_REPO: Final = "no-repo"
+# A run's caller root: the top level of a git worktree, or ``NO_REPO``.
+RepoRef = Path | Literal["no-repo"]
+# ``<private runtime base>/.no-repo-runs/<task id>/``: the records of a no-repo
+# run, which has no ``.dobby/runs`` to hold them. Like the kept sessions'
+# directories below, a name no task id can take.
+NO_REPO_RUNS_DIRNAME = ".no-repo-runs"
+# How long a no-repo run's records are kept after the last write into them.
+NO_REPO_RECORD_TTL_SECONDS = 7 * 86_400
 DEFAULT_REVIEW_AGENTS = (ReviewAgent.GENERALIST,)
 DEFAULT_TOOL_TIMEOUT_SECONDS.update({
     ToolName.PLAN: 600,
@@ -220,6 +232,10 @@ RETAINED_SESSIONS_DIRNAME = ".sessions"
 # continued sweeps ``.sessions`` and removes a store whose record it cannot
 # read. Its runtime sweep leaves a directory without a lock file alone.
 GEMINI_SESSIONS_DIRNAME = ".gemini-sessions"
+# And for a no-repo run of either provider, apart: its record has a field of its
+# own, which a server from before no-repo runs cannot read, and such a server
+# must never meet it among the stores it sweeps.
+NO_REPO_SESSIONS_DIRNAME = ".no-repo-sessions"
 # A store larger than this is not kept: real rollouts are a few MB.
 RETAINED_SESSION_MAX_BYTES = 512 * 1024 * 1024
 # A worker's session id: a Codex thread id as `thread.started` reports it, or an
@@ -235,8 +251,8 @@ CONTINUABLE_UNTIL_DESCRIPTION = (
 
 class InvocationRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
-    # The caller's git worktree, as an absolute path. Required: Dobby never
-    # infers a repository from its own working directory or the prompt.
+    # The caller's git worktree, as an absolute path, or ``NO_REPO``. Required:
+    # Dobby never infers a repository from its own working directory or the prompt.
     repo_root: str = Field(..., min_length=1)
     files: list[str] = Field(default_factory=list)
     important_context: str | None = None
@@ -307,6 +323,11 @@ class InvocationRequest(BaseModel):
         if not cleaned:
             raise ValueError("Prompt must not be empty")
         return cleaned
+
+    @property
+    def no_repo(self) -> bool:
+        """Whether the caller asked for a run on files in no repository."""
+        return self.repo_root == NO_REPO
 
 
 class FileDiff(BaseModel):
@@ -552,7 +573,12 @@ class IsolationDetails(BaseModel):
 
 
 class ToolResponse(BaseModel):
-    task_id: str = Field(description="Run id, also the name of the run's directory under .dobby/runs.")
+    task_id: str = Field(
+        description=(
+            "Run id, also the name of the run's directory: under .dobby/runs, or for repo_root `no-repo` under "
+            ".no-repo-runs in Dobby's private cache directory."
+        )
+    )
     tool: ToolName
     status: RunStatus
     summary: str = Field(description="The result in brief, or the reason the run failed.")
@@ -563,11 +589,11 @@ class ToolResponse(BaseModel):
     file_diffs: list[FileDiff] = Field(
         default_factory=list, description="One diff per changed file; always empty for read-only tools."
     )
-    artifact_paths: dict[str, str] = Field(description="Absolute paths of the run's files under .dobby/runs.")
+    artifact_paths: dict[str, str] = Field(description="Absolute paths of the run's files, in its run directory.")
     sandbox_violations: list[str] = Field(
         default_factory=list, description="Sandbox or permission problems the run hit, such as denied actions."
     )
-    repo_root: str
+    repo_root: str = Field(description="The caller's repository, or `no-repo` for a run on files in no repository.")
     exit_code: int | None = Field(default=None, description="The worker's exit code; null when it never ran.")
     duration_ms: int | None = None
     warnings: list[str] = Field(default_factory=list, description="Caveats that reduce confidence in the result.")
@@ -617,7 +643,7 @@ class AsyncRunHandle(BaseModel):
     tool: ToolName
     state: AsyncRunState
     summary: str
-    repo_root: str
+    repo_root: str = Field(description="The caller's repository, or `no-repo`; pass it back to look the run up.")
     artifact_paths: dict[str, str]
     provider: Provider
     model: str
@@ -630,11 +656,11 @@ class RunLookupResponse(BaseModel):
     state: AsyncRunState = Field(
         description=(
             "running (live in this server), finished (final result available), unknown (no readable final "
-            "result), or not_found."
+            "result, including a run another server is still running, as the summary then says), or not_found."
         )
     )
     summary: str
-    repo_root: str
+    repo_root: str = Field(description="The caller's repository, or `no-repo`.")
     provider: Provider | None = None
     tool: ToolName | None = None
     status: RunStatus | None = None
@@ -779,6 +805,9 @@ class FollowUp(BaseModel):
     # conversation's commands in that run's workspace directory, so the
     # follow-up puts it back and works there.
     workspace_task_id: str | None = None
+    # No-repo runs only: the files in the follow-up's request that came from
+    # the continued run, so that refusing one says the caller never passed it.
+    inherited_files: list[str] = Field(default_factory=list)
 
     @field_validator("session_id")
     @classmethod
@@ -818,9 +847,27 @@ class ResolvedInvocation(BaseModel):
     follow_up: FollowUp | None = None
 
     @property
-    def caller_root(self) -> Path:
-        """The caller's checkout, which holds the run's records: ``repo_root`` unless the run is isolated."""
+    def no_repo(self) -> bool:
+        """A run on files in no repository: ``repo_root`` is an empty private directory."""
+        return self.request.no_repo
+
+    @property
+    def caller_root(self) -> RepoRef:
+        """What the caller named, which lookups and every response carry.
+
+        The repository's checkout, which holds the run's records: ``repo_root``
+        unless the run is isolated. For a no-repo run it is the string
+        ``NO_REPO``, not a path, so joining a path onto it raises rather than
+        acting on a directory relative to the server's.
+        """
+        if self.no_repo:
+            return NO_REPO
         return self.isolation.caller_root if self.isolation is not None else self.repo_root
+
+    @property
+    def named_files(self) -> list[Path]:
+        """The files a no-repo run may read, resolved. A repository run's ``files`` are hints, never grants."""
+        return [Path(item) for item in self.request.files] if self.no_repo else []
 
     @property
     def parent_task_id(self) -> str | None:

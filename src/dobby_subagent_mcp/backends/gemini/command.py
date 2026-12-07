@@ -97,11 +97,15 @@ def mcp_servers_for_tool(tool: ToolName, configured: dict[str, dict]) -> dict[st
     return {name: configured[name] for name in TOOL_MCP_SERVERS[tool] if name in configured}
 
 
+def expressible(path: Path) -> bool:
+    """Whether an agy permission rule can name ``path``: ``action(path)`` has no way to quote one."""
+    return not any(character in str(path) for character in "()\n")
+
+
 def _rule(action: str, path: Path) -> str:
-    text = str(path)
-    if any(character in text for character in "()\n"):
-        raise RunnerError(f"agy permission rules cannot express this path: {text!r}")
-    return f"{action}({text})"
+    if not expressible(path):
+        raise RunnerError(f"agy permission rules cannot express this path: {str(path)!r}")
+    return f"{action}({path})"
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -312,11 +316,18 @@ def build_gemini_settings(
     allow: list[str] = [_rule("write_file", runtime.scratch_root)]
     deny: list[str] = []
     env: dict[str, str] = dict(runtime.scratch_env)
-    granted = [runtime.scratch_root, *spec.sandbox_roots, *spec.writable_roots, *spec.advisory_read_only_roots]
+    # Not a no-repo run's named files: one in a system temp directory is refused
+    # before the run, and a single file never lifts a whole directory's denial.
+    granted = [
+        runtime.scratch_root,
+        *spec.sandbox_roots,
+        *spec.writable_roots,
+        *spec.advisory_read_only_roots,
+    ]
     if read_only:
-        for root in dict.fromkeys([*spec.sandbox_roots, *spec.advisory_read_only_roots]):
-            allow.append(_rule("read_file", root))
-            deny.append(_rule("write_file", root))
+        for path in dict.fromkeys([*spec.sandbox_roots, *spec.advisory_read_only_roots, *spec.named_files]):
+            allow.append(_rule("read_file", path))
+            deny.append(_rule("write_file", path))
         toolchains = _READ_TOOLCHAINS
     else:
         allow.extend(_rule("write_file", root) for root in spec.writable_roots)
@@ -391,14 +402,26 @@ def build_gemini_command(
 
 
 def gemini_prompt(rendered: str, spec: ResolvedInvocation, *, subagents: bool) -> str:
+    if spec.no_repo:
+        where = [
+            "- Your current directory is an empty private scratch directory. There is no repository.",
+            "- Use the absolute paths in the relevant files and the advisory read-only roots listed above.",
+            "- Only those files and folders are accessible, and listing or searching the folder that holds a named "
+            "file is denied, so do not try. A denied tool call can end your turn with no answer, so do not try other "
+            "paths and never ask to bypass the sandbox.",
+        ]
+    else:
+        where = [
+            f"- Your current directory is an empty scratch directory, not the repository. The repository is at "
+            f"{spec.repo_root}. Use absolute paths, and `cd` or `git -C` into it for commands.",
+            "- Repository instruction files are not loaded for you. Read AGENTS.md, CLAUDE.md or README.md at the "
+            "repository root first when they exist.",
+            "- Only the roots listed above are accessible. A denied tool call can end your turn with no answer, so "
+            "do not try paths outside them and never ask to bypass the sandbox.",
+        ]
     lines = [
         "Worker environment:",
-        f"- Your current directory is an empty scratch directory, not the repository. The repository is at "
-        f"{spec.repo_root}. Use absolute paths, and `cd` or `git -C` into it for commands.",
-        "- Repository instruction files are not loaded for you. Read AGENTS.md, CLAUDE.md or README.md at the "
-        "repository root first when they exist.",
-        "- Only the roots listed above are accessible. A denied tool call can end your turn with no answer, so "
-        "do not try paths outside them and never ask to bypass the sandbox.",
+        *where,
         "- Shell commands have no network access.",
         "- Put temporary files in $TMPDIR, your private scratch directory. The system temp directories are "
         "not accessible.",

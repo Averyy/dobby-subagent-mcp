@@ -9,12 +9,15 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dobby_subagent_mcp import retained_sessions
+from dobby_subagent_mcp import ownership, paths, retained_sessions
 from dobby_subagent_mcp.finalize import blocked_response
 from dobby_subagent_mcp.models import (
+    NO_REPO,
+    NO_REPO_RECORD_TTL_SECONDS,
     AsyncRunHandle,
     AsyncRunState,
     Provider,
+    RepoRef,
     ResolvedInvocation,
     ResultArtifactState,
     ReverseEngineerDetails,
@@ -33,6 +36,7 @@ from dobby_subagent_mcp.paths import (
     PathResolutionError,
     read_run_artifact,
     run_artifacts_for_task,
+    run_artifacts_in,
     runs_root_for_repo,
 )
 from dobby_subagent_mcp.runner import ActiveRun, DobbyRunner, _persist
@@ -112,12 +116,12 @@ class BackgroundRunManager:
             parent_task_id=spec.parent_task_id,
         )
 
-    def is_running(self, repo_root: Path, task_id: str) -> bool:
+    def is_running(self, repo_root: RepoRef, task_id: str) -> bool:
         """Whether ``task_id`` is a background run of this server that has not finished."""
         entry = self._entries.get(self._key(repo_root, task_id))
         return entry is not None and not entry.task.done()
 
-    def get(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    def get(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         key = self._key(repo_root, task_id)
         entry = self._entries.get(key)
         if entry is not None:
@@ -145,7 +149,7 @@ class BackgroundRunManager:
 
     async def wait(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_id: str | None,
         task_ids: list[str] | None,
         timeout_seconds: float,
@@ -169,11 +173,12 @@ class BackgroundRunManager:
         else:
             ids = self._live_task_ids_for_repo(repo_root)
             if not ids:
+                where = "among this user's no-repo runs" if repo_root == NO_REPO else "for this repo"
                 return RunLookupResponse(
                     task_id="",
                     state=AsyncRunState.NOT_FOUND,
                     summary=(
-                        "No live background runs found for this repo. After a server "
+                        f"No live background runs found {where}. After a server "
                         "restart, runs survive only as artifacts, not live tasks — call "
                         "list_runs to see recent runs and get_run(task_id=...) to fetch "
                         "one by id."
@@ -187,7 +192,7 @@ class BackgroundRunManager:
 
     async def _wait_single(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_id: str,
         timeout_seconds: float,
         *,
@@ -246,7 +251,7 @@ class BackgroundRunManager:
 
     async def _wait_multi(
         self,
-        repo_root: Path,
+        repo_root: RepoRef,
         task_ids: list[str],
         timeout_seconds: float,
         *,
@@ -353,7 +358,7 @@ class BackgroundRunManager:
             parent_task_id=primary_entry.spec.parent_task_id,
         )
 
-    async def cancel(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    async def cancel(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         """Stop a background run this server started, and return it as get_run would.
 
         The worker group is SIGKILLed at once, the run's task is cancelled
@@ -398,7 +403,7 @@ class BackgroundRunManager:
             if not entry.task.done()
         ]
 
-    def _live_task_ids_for_repo(self, repo_root: Path) -> list[str]:
+    def _live_task_ids_for_repo(self, repo_root: RepoRef) -> list[str]:
         target = self._repo_key(repo_root)
         return [
             entry.spec.artifacts.run_dir.name
@@ -406,7 +411,7 @@ class BackgroundRunManager:
             if root == target and not entry.task.done()
         ]
 
-    def list(self, repo_root: Path, limit: int = 10) -> RunListResponse:
+    def list(self, repo_root: RepoRef, limit: int = 10) -> RunListResponse:
         try:
             runs_root = runs_root_for_repo(repo_root)
         except PathResolutionError:
@@ -414,17 +419,20 @@ class BackgroundRunManager:
         if not runs_root.exists():
             return RunListResponse(repo_root=str(repo_root), runs=[])
 
-        def _mtime(path: Path) -> float:
-            try:
-                return path.stat().st_mtime
-            except OSError:
-                # Run dir deleted/renamed concurrently; sort it last instead of
-                # raising out of list_runs.
-                return 0.0
+        def _started(run_dir: Path) -> float:
+            # request.json is written once, as the run starts. The directory's
+            # own time moves with every later write, the final result's too,
+            # and serves only a run that has no request.json yet.
+            for path in (run_artifacts_in(run_dir).request_json, run_dir):
+                with suppress(OSError):
+                    return path.lstat().st_mtime
+            # Run dir deleted/renamed concurrently; sort it last instead of
+            # raising out of list_runs.
+            return 0.0
 
         run_dirs = sorted(
             (path for path in runs_root.iterdir() if path.is_dir() and not path.is_symlink()),
-            key=_mtime,
+            key=_started,
             reverse=True,
         )
         runs: list[RunSummary] = []
@@ -507,7 +515,7 @@ class BackgroundRunManager:
         for key in stale:
             del self._entries[key]
 
-    def _lookup_from_artifacts(self, repo_root: Path, task_id: str) -> RunLookupResponse:
+    def _lookup_from_artifacts(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         try:
             artifacts = run_artifacts_for_task(repo_root, task_id)
         except PathResolutionError:
@@ -515,7 +523,10 @@ class BackgroundRunManager:
                 task_id=task_id,
                 state=AsyncRunState.NOT_FOUND,
                 summary=(
-                    f"Run not found: could not resolve a runs directory for repo_root "
+                    "Run not found: could not resolve a run directory among this user's no-repo runs. Check the "
+                    "task_id; a repository's run is looked up with that repository as repo_root."
+                    if repo_root == NO_REPO
+                    else f"Run not found: could not resolve a runs directory for repo_root "
                     f"{repo_root}. Lookups are keyed by repo_root + task_id; check the "
                     "repo_root matches the one the run was started with."
                 ),
@@ -526,7 +537,11 @@ class BackgroundRunManager:
                 task_id=task_id,
                 state=AsyncRunState.NOT_FOUND,
                 summary=(
-                    f"Run {task_id} not found under this repo. Lookups are keyed by "
+                    f"Run {task_id} not found among this user's no-repo runs, whose records are kept "
+                    f"{NO_REPO_RECORD_TTL_SECONDS // 86_400} days. Call list_runs with repo_root=\"{NO_REPO}\" to see "
+                    "them; a repository's run is looked up with that repository as repo_root."
+                    if repo_root == NO_REPO
+                    else f"Run {task_id} not found under this repo. Lookups are keyed by "
                     "repo_root + task_id — call list_runs to see recent runs for this "
                     "repo, or check the repo_root matches the one the run was started with."
                 ),
@@ -536,17 +551,35 @@ class BackgroundRunManager:
         result, issue = self._load_result(artifacts)
         if result is not None:
             if result.result_state == ResultArtifactState.PLACEHOLDER:
+                # The placeholder is there from the start of a run, so it says
+                # nothing about a death while a server still holds the run.
+                if ownership.runtime_is_held(paths.private_runtime_base() / task_id):
+                    summary = (
+                        f"{result.tool.value} run {task_id} has no result yet: a Dobby server is still running it, "
+                        "but not as a background run of this one, so wait_run does not wait for it here. Call "
+                        "get_run again later."
+                    )
+                    # What was found before the run, without the placeholder's own text.
+                    warnings = [warning for warning in result.warnings if warning != result.summary]
+                else:
+                    summary = (
+                        "Run directory exists, but only a placeholder result artifact is available; no final result "
+                        "was written."
+                    )
+                    warnings = [
+                        *result.warnings,
+                        "Result artifact is still a placeholder; Dobby did not persist a final ToolResponse.",
+                    ]
                 return RunLookupResponse(
                     task_id=task_id,
                     state=AsyncRunState.UNKNOWN,
-                    summary="Run directory exists, but only a placeholder result artifact is available; no final result was written.",
+                    summary=summary,
                     repo_root=str(repo_root),
                     tool=result.tool,
                     provider=result.provider,
                     result_state=result.result_state,
                     artifact_paths=result.artifact_paths,
-                    warnings=list(result.warnings)
-                    + ["Result artifact is still a placeholder; Dobby did not persist a final ToolResponse."],
+                    warnings=warnings,
                     parent_task_id=self._parent_task_id(result, artifacts),
                 )
             return self._lookup_from_result(repo_root, result.tool, result, artifacts=artifacts)
@@ -565,7 +598,7 @@ class BackgroundRunManager:
         )
 
     def _lookup_from_result(
-        self, repo_root: Path, tool: ToolName, result: ToolResponse, *, artifacts: RunArtifacts | None = None
+        self, repo_root: RepoRef, tool: ToolName, result: ToolResponse, *, artifacts: RunArtifacts | None = None
     ) -> RunLookupResponse:
         """A finished run; ``artifacts``, when known, supply ``parent_task_id`` from request.json if the result lacks it."""
         return RunLookupResponse(
@@ -678,7 +711,11 @@ class BackgroundRunManager:
         return blocked_response(spec, summary, stop_reason=stop_reason)
 
     @staticmethod
-    def _repo_key(repo_root: Path) -> object:
+    def _repo_key(repo_root: RepoRef) -> object:
+        if repo_root == NO_REPO:
+            # Every no-repo run is in one list. A repository's key is an inode
+            # pair or an absolute path, which this is neither of.
+            return NO_REPO
         resolved = repo_root.resolve()
         try:
             stat = resolved.stat()
@@ -687,7 +724,7 @@ class BackgroundRunManager:
         return (stat.st_dev, stat.st_ino)
 
     @staticmethod
-    def _key(repo_root: Path, task_id: str) -> tuple[object, str]:
+    def _key(repo_root: RepoRef, task_id: str) -> tuple[object, str]:
         return (BackgroundRunManager._repo_key(repo_root), task_id)
 
     @staticmethod

@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 import dobby_subagent_mcp.background_runs as background_runs_module
+from dobby_subagent_mcp import ownership
+from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.background_runs import BackgroundRunManager
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.models import (
@@ -215,6 +217,41 @@ def test_background_run_manager_treats_placeholder_result_as_unknown(tmp_path: P
     assert lookup.status is None
     assert lookup.result_state == ResultArtifactState.PLACEHOLDER
     assert "placeholder result artifact" in lookup.summary
+
+
+def test_a_placeholder_speaks_of_a_death_only_when_no_server_holds_the_run(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    spec = _spec(repo_root, "placeholder-held").model_copy(update={"launch_warnings": ["usage is low"]})
+    DobbyRunner._write_aborted_stub(spec)
+    stub = json.loads(spec.artifacts.result_json.read_text(encoding="utf-8"))["summary"]
+    manager = BackgroundRunManager(SimpleNamespace())  # type: ignore[arg-type]
+    root = paths_module.private_runtime_root("placeholder-held", run_dir=spec.artifacts.run_dir)
+
+    # Held, as a live server holds the runtime of a run it is running.
+    held = manager.get(repo_root, "placeholder-held")
+    listed = manager.list(repo_root).runs[0]
+    ownership.release_runtime(root)
+    left = manager.get(repo_root, "placeholder-held")
+
+    assert held.summary == listed.summary == (
+        "review run placeholder-held has no result yet: a Dobby server is still running it, but not as a background "
+        "run of this one, so wait_run does not wait for it here. Call get_run again later."
+    )
+    # What was found before the run stays; the placeholder's own text goes.
+    assert held.warnings == ["usage is low"]
+    assert left.summary == (
+        "Run directory exists, but only a placeholder result artifact is available; no final result was written."
+    )
+    assert left.warnings == [
+        stub,
+        "usage is low",
+        "Result artifact is still a placeholder; Dobby did not persist a final ToolResponse.",
+    ]
+    assert "if no server is still running it, Dobby was cancelled or killed" in stub
+    for lookup in (held, left):
+        assert (lookup.state, lookup.result_state) == (AsyncRunState.UNKNOWN, ResultArtifactState.PLACEHOLDER)
+        assert lookup.result is None and lookup.stop_reason is None
 
 
 @pytest.mark.asyncio
@@ -1103,6 +1140,26 @@ def test_listing_shows_only_real_run_directories_newest_first(tmp_path: Path) ->
 
     assert [run.task_id for run in manager.list(repo_root, limit=10).runs] == ["newest", "middle", "oldest"]
     assert [run.task_id for run in manager.list(repo_root, limit=2).runs] == ["newest", "middle"]
+
+
+def test_listing_orders_runs_by_when_they_started_not_when_they_last_wrote(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    specs = {name: _spec(repo_root, name) for name in ("early", "late", "starting")}
+    now = time.time()
+    # "early" finished last, so its directory is the newest; "starting" has no
+    # request.json yet, and goes by its directory.
+    for name, started, written in (("early", 300, 1), ("late", 100, 90), ("starting", None, 200)):
+        spec = specs[name]
+        write_json(spec.artifacts.result_json, _result(spec).model_dump(mode="json"))
+        if started is not None:
+            write_json(spec.artifacts.request_json, {})
+            os.utime(spec.artifacts.request_json, (now - started, now - started))
+        os.utime(spec.artifacts.run_dir, (now - written, now - written))
+
+    listed = BackgroundRunManager(SimpleNamespace()).list(repo_root).runs  # type: ignore[arg-type]
+
+    assert [run.task_id for run in listed] == ["late", "starting", "early"]
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from dobby_subagent_mcp.binaries import _short_output_excerpt, ensure_minimum_ve
 from dobby_subagent_mcp.errors import RunnerError, UnreadableConfigError
 from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.models import RunArtifacts
-from dobby_subagent_mcp.ownership import cleanup_private_runtime
+from dobby_subagent_mcp.ownership import WORKSPACE_DIRNAME, cleanup_private_runtime
 from dobby_subagent_mcp.process import _communicate_with_deadline, _create_process_with_deadline
 from dobby_subagent_mcp.paths import (
     parse_toml_config,
@@ -252,7 +252,10 @@ def _provider_uses_codex_sign_in(config_path: Path) -> bool:
 def _prepare_child_runtime(
     artifacts: RunArtifacts,
     env: Mapping[str, str] | None = None,
+    *,
+    workspace: bool = False,
 ) -> ChildRuntimeContext:
+    """The run's private runtime; with ``workspace``, an empty working directory in it for a no-repo run."""
     current_env = env or os.environ
     source_codex_home = Path(current_env.get("CODEX_HOME", "~/.codex")).expanduser()
     source_claude_config = Path(current_env.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser()
@@ -269,6 +272,8 @@ def _prepare_child_runtime(
     private_root: Path | None = None
     try:
         private_root = private_runtime_root(artifacts.run_dir.name, run_dir=artifacts.run_dir)
+        if workspace:
+            _ensure_artifact_subdirectory(private_root / WORKSPACE_DIRNAME, "child workspace directory")
         scratch_root = _child_scratch_root(private_root)
         codex_home = _ensure_artifact_subdirectory(private_root / "codex-home", "child Codex home directory")
         _ensure_artifact_subdirectory(codex_home / "sessions", "child Codex sessions directory")

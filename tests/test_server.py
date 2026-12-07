@@ -1167,3 +1167,22 @@ def test_a_folder_that_is_not_a_repository_is_explained_wherever_repo_root_is() 
     assert "git init" in (root / "llms.txt").read_text(encoding="utf-8")
     assert "git init" in server.instructions
     assert "git init" in plan.parameters["properties"]["repo_root"]["description"]
+    # And that the read-only tools can read it without one, only on purpose.
+    assert 'repo_root="no-repo"' in (root / "README.md").read_text(encoding="utf-8")
+    assert 'repo_root="no-repo"' in (root / "llms.txt").read_text(encoding="utf-8")
+    assert 'repo_root="no-repo"' in (root / "AGENTS.md").read_text(encoding="utf-8")
+    assert 'pass repo_root="no-repo" and name them in files or extra_roots' in server.instructions
+    description = plan.parameters["properties"]["repo_root"]["description"]
+    assert "pass exactly `no-repo`" in description and "Never use it for work inside a repository." in description
+
+
+def test_no_repo_is_described_wherever_its_rules_differ() -> None:
+    tools = {tool.name: tool for tool in create_server()._tool_manager.list_tools()}
+    properties = tools["start_run"].parameters["properties"]
+
+    assert "for Codex they focus the work and do not confine it" in properties["files"]["description"]
+    assert "repo_root `no-repo`, absolute paths of existing directories" in properties["extra_roots"]["description"]
+    assert "Not with repo_root `no-repo`" in properties["base"]["description"]
+    assert "keeps the run's files as well as its extra roots" in tools["continue_run"].description
+    assert "every one of this user" in tools["list_runs"].description
+    assert "kept 7 days" in tools["get_run"].description and "kept 7 days" in tools["list_runs"].description

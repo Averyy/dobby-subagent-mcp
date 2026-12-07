@@ -30,6 +30,8 @@ from dobby_subagent_mcp import ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.models import (
     GEMINI_SESSIONS_DIRNAME,
+    NO_REPO_RUNS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
     RETAINED_SESSIONS_DIRNAME,
     Completeness,
     GhidraUsageMode,
@@ -197,6 +199,47 @@ def test_owner_record_learns_the_worker_once_it_is_known(home: Path) -> None:
         assert owner["task_id"] == "task-w" and owner["run_dir"] is None
     finally:
         ownership.release_runtime(root)
+
+
+def test_a_runtime_is_held_exactly_while_a_server_holds_its_lock(home: Path) -> None:
+    root = private_runtime_root("held-run", user_home=home)
+
+    assert ownership.runtime_is_held(root) is True
+    ownership.release_runtime(root)
+    assert ownership.runtime_is_held(root) is False
+    # The probe gave its own lock back.
+    assert _lock_is_free(root)
+
+
+@pytest.mark.parametrize("what", ["no-runtime", "no-owner", "no-lock", "linked-lock", "unlockable"])
+def test_only_a_claimed_runtime_with_a_taken_lock_counts_as_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    root = tmp_path / "runtime"
+    holder = None
+    if what != "no-runtime":
+        root.mkdir()
+        lock = tmp_path / "elsewhere.lock" if what == "linked-lock" else root / ownership.LOCK_FILENAME
+        if what != "no-lock":
+            holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if what == "linked-lock":
+            (root / ownership.LOCK_FILENAME).symlink_to(lock)
+        # Without owner.json it may be a claim in progress, which a probe would make fail.
+        if what != "no-owner":
+            (root / ownership.OWNER_FILENAME).write_text("{}", encoding="utf-8")
+    if what == "unlockable":
+
+        def refuse(fd: int, operation: int) -> bool:
+            raise OSError(errno.ENOLCK, "no locks")
+
+        monkeypatch.setattr(ownership, "_flock_now", refuse)
+    try:
+        assert ownership.runtime_is_held(root) is False
+    finally:
+        if holder is not None:
+            os.close(holder)
+    assert os.path.lexists(root) is (what != "no-runtime")
 
 
 def test_recording_a_worker_for_an_unclaimed_runtime_writes_nothing(tmp_path: Path) -> None:
@@ -1058,13 +1101,35 @@ def test_a_failing_kept_session_sweep_only_logs(base: Path, monkeypatch: pytest.
     assert any(record.exc_info and "sessions boom" in str(record.exc_info[1]) for record in records)
 
 
-@pytest.mark.parametrize("dirname", [RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME])
+_KEPT_DIRNAMES = [
+    RETAINED_SESSIONS_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
+    NO_REPO_RUNS_DIRNAME,
+]
+
+
+@pytest.mark.parametrize("dirname", _KEPT_DIRNAMES)
 def test_no_run_can_take_the_kept_sessions_name(home: Path, dirname: str) -> None:
     from dobby_subagent_mcp.errors import RunnerError
 
     with pytest.raises(RunnerError, match="reserved for kept sessions"):
         private_runtime_root(dirname, user_home=home)
     assert not os.path.lexists(paths_module.private_runtime_base(home) / dirname)
+
+
+@pytest.mark.parametrize("dirname", _KEPT_DIRNAMES)
+def test_the_runtime_sweep_neither_removes_nor_reports_what_is_kept_beside_the_runtimes(
+    base: Path, dirname: str
+) -> None:
+    kept = base / dirname / "run-1"
+    kept.mkdir(parents=True)
+    _age(base / dirname, ownership.LOCKLESS_GRACE_SECONDS + 60)
+
+    report = ownership.sweep_private_runtimes(base)
+
+    assert kept.is_dir()
+    assert report.left == [] and report.young == [] and report.removed == []
 
 
 def test_a_failing_startup_sweep_only_logs(monkeypatch: pytest.MonkeyPatch) -> None:

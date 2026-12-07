@@ -131,8 +131,11 @@ class GeminiWorker:
                 rendered.review_subagent_assignments,
                 self.review_agents_root,
                 self.worker_schema_path.read_text(encoding="utf-8"),
+                no_repo=spec.no_repo,
             )
-            base_prompt = parent_prompt(selected_review_agent_definitions(spec.request.agents), spec.repo_root)
+            base_prompt = parent_prompt(
+                selected_review_agent_definitions(spec.request.agents), None if spec.no_repo else spec.repo_root
+            )
         else:
             base_prompt = rendered.text
         return gemini_prompt(base_prompt, spec, subagents=orchestrated)

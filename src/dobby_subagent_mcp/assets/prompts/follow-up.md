@@ -17,7 +17,7 @@ Execution contract for this turn:
 - Model in effect: {model}
 - Reasoning effort in effect: {reasoning_effort}
 - Hard timeout budget: {timeout_seconds} seconds
-
+{no_repo_note}
 Since your last turn:
 - The repository may have changed since your last turn, your own earlier edits included unless someone reverted them; re-read a file before relying on or editing it.
 - Files in your earlier private runtime, such as a review scope file or scratch files, no longer exist; re-run git or re-read files yourself.

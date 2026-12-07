@@ -9,6 +9,7 @@ which is how a fix to `_build_event_sink` shipped with no regression test.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -271,7 +272,8 @@ async def test_continue_run_asks_both_registries_whether_the_run_is_live(wired, 
     if live_in == "background":
         bg.is_running = lambda repo_root, task_id: task_id == "live"
     else:
-        runner.active_run = lambda task_id: object() if task_id == "live" else None
+        live = SimpleNamespace(spec=SimpleNamespace(no_repo=False))
+        runner.active_run = lambda task_id: live if task_id == "live" else None
 
     with pytest.raises(ToolError, match="Run live is still running"):
         await tools["continue_run"].run({"repo_root": str(repo), "task_id": "live", "prompt": "p"}, Context())

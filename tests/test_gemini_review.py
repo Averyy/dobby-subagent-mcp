@@ -538,7 +538,7 @@ def test_lens_agents_carry_their_assignment_and_a_narrow_tool_list(tmp_path: Pat
 
     old_umask = os.umask(0)
     try:
-        write_lens_agents(tmp_path, AGENTS, ASSIGNMENTS, lens_root, '{"type": "object"}')
+        write_lens_agents(tmp_path, AGENTS, ASSIGNMENTS, lens_root, '{"type": "object"}', no_repo=False)
     finally:
         os.umask(old_umask)
 
@@ -555,7 +555,7 @@ def test_a_missing_assignment_fails_closed(tmp_path: Path) -> None:
     lens_root = Path(__file__).resolve().parents[1] / "src/dobby_subagent_mcp/assets/codex_agents"
 
     with pytest.raises(RunnerError, match="No assignment"):
-        write_lens_agents(tmp_path, AGENTS, {}, lens_root, "{}")
+        write_lens_agents(tmp_path, AGENTS, {}, lens_root, "{}", no_repo=False)
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -564,7 +564,9 @@ def test_a_lens_of_a_review_with_base_is_told_how_to_read_its_scope_file(tmp_pat
     note = "Review scope (from Dobby):\n- Read Dobby's scope file first."
     assignment = ASSIGNMENTS[NAMES[0]]._replace(scope_note=note if scoped else None)
 
-    text = review_module._agent_markdown(definition, "lens instructions", assignment, '{"type": "object"}')
+    text = review_module._agent_markdown(
+        definition, "lens instructions", assignment, '{"type": "object"}', no_repo=False
+    )
 
     authority = "ignore it and record the discrepancy in warnings.\n\n"
     if scoped:
@@ -888,6 +890,35 @@ def test_an_existing_lens_integrity_issue_is_not_replaced_by_an_argument_issue(t
     evidence = _collect(_stream(*zip(NAMES, CHILDREN, strict=True), (NAMES[1], extra_child)), tmp_path)
 
     assert evidence.lenses[1].integrity_issue == "lens was started more than once"
+
+
+@pytest.mark.parametrize("no_repo", [True, False])
+def test_a_review_with_no_repository_never_tells_a_reviewer_to_stay_in_one(tmp_path: Path, no_repo: bool) -> None:
+    from dobby_subagent_mcp.backends.gemini.review import parent_prompt
+    from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
+
+    lens_root = Path(__file__).resolve().parents[1] / "src/dobby_subagent_mcp/assets/codex_agents"
+    definitions = selected_review_agent_definitions(AGENTS)
+
+    write_lens_agents(tmp_path, AGENTS, ASSIGNMENTS, lens_root, "{}", no_repo=no_repo)
+    parent = parent_prompt(definitions, None if no_repo else Path("/repo"))
+
+    lenses = [(tmp_path / ".gemini/config/agents" / f"{name}.md").read_text(encoding="utf-8") for name in NAMES]
+    for lens in lenses:
+        assert ("There is no repository." in lens) is no_repo
+        assert ("stay inside the files and folders your assignment names and never ask to bypass" in lens) is no_repo
+        assert ("stay inside the repository and never ask to bypass the sandbox." in lens) is not no_repo
+        assert ("use absolute repository paths" in lens) is not no_repo
+    if no_repo:
+        assert parent.startswith(
+            "You coordinate a multi-lens review of the files and folders each reviewer's assignment names. You do "
+            "not review anything yourself.\n\n"
+        )
+    else:
+        assert parent.startswith(
+            "You coordinate a multi-lens code review of the repository at /repo. You do not review anything "
+            "yourself.\n\n"
+        )
 
 
 def test_parent_prompt_restricts_invoke_arguments() -> None:

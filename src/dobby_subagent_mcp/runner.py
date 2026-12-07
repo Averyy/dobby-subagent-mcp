@@ -7,14 +7,14 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import ExitStack, suppress
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import ownership, retained_sessions
+from dobby_subagent_mcp import no_repo_runs, ownership, paths, retained_sessions
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -25,7 +25,7 @@ from dobby_subagent_mcp.backends.base import (
 )
 from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
-from dobby_subagent_mcp.backends.gemini.command import mcp_servers_for_tool
+from dobby_subagent_mcp.backends.gemini.command import expressible, mcp_servers_for_tool
 from dobby_subagent_mcp.backends.gemini.runtime import user_mcp_servers
 from dobby_subagent_mcp.backends.gemini.worker import GeminiWorker
 from dobby_subagent_mcp.binaries import worker_binary
@@ -45,12 +45,14 @@ from dobby_subagent_mcp.models import (
     DANGER_TOOLS,
     ISOLATION_TOOLS,
     MUTATING_TOOLS,
+    NO_REPO,
     READ_ONLY_TOOLS,
     RUN_ID_ENV,
     FollowUp,
     InvocationRequest,
     Isolation,
     Provider,
+    RepoRef,
     RepoSnapshot,
     ResolvedInvocation,
     ResultArtifactState,
@@ -67,6 +69,7 @@ from dobby_subagent_mcp.models import (
 from dobby_subagent_mcp.paths import (
     LOG_MAX_BYTES,
     RESULT_MAX_BYTES,
+    PathResolutionError,
     RunDirectoryError,
     create_run_artifacts,
     create_run_log,
@@ -145,13 +148,16 @@ class CheckedRequest:
 
     Nothing here is created or written: the repository, the extra roots,
     and the commits that ``isolation`` and ``base`` name, which git has to
-    resolve and so may take a while.
+    resolve and so may take a while. For a no-repo run there is no
+    repository: ``repo_root`` is ``NO_REPO``, and the files it may read are
+    resolved here too.
     """
 
-    repo_root: Path
+    repo_root: RepoRef
     extra_roots: list[Path]
     start_commit: str | None
     review_scope: ReviewScope | None
+    named_files: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -379,6 +385,9 @@ class DobbyRunner:
             return await self._run_registered(run, spec, event_sink=event_sink)
         finally:
             self._unregister_run(run)
+            if spec.no_repo:
+                # Old records go even on a server that never restarts.
+                no_repo_runs.sweep_in_background()
 
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
@@ -651,7 +660,7 @@ class DobbyRunner:
             data = backend.session_data(spec, runtime, follow_up.session_id)
             try:
                 await _in_thread_to_completion(
-                    lambda: retained_sessions.restore(follow_up.parent_task_id, spec.repo_root, data.root)
+                    lambda: retained_sessions.restore(follow_up.parent_task_id, spec.caller_root, data.root)
                 )
                 backend.check_restored_session(spec, runtime, follow_up.session_id)
                 await _in_thread_to_completion(lambda: backend.hold_session_workspace(spec, runtime))
@@ -680,7 +689,9 @@ class DobbyRunner:
         if overlap is not None:
             return self._preflight_response(spec, started, overlap, as_sandbox_violation=False)
         try:
-            baseline = await _capture_repo_snapshot_with_deadline(
+            # A no-repo run has no repository to watch: its tools are
+            # read-only, and the sandbox is what keeps anything from changing.
+            baseline = RepoSnapshot() if spec.no_repo else await _capture_repo_snapshot_with_deadline(
                 spec.repo_root,
                 deadline,
                 include_head=mutating,
@@ -771,7 +782,7 @@ class DobbyRunner:
         # What continue_run will continue, if the run is kept.
         active_run.session_id = outcome.session_id
         active_run.session_usage = outcome.session_usage
-        after = await _post_run_snapshot(
+        after = RepoSnapshot() if spec.no_repo else await _post_run_snapshot(
             spec, deadline, write_roots, include_head=mutating, use_metadata=use_metadata_fingerprints
         )
         run_usage = await self._run_usage(active_run, run_exit, outcome, usage_after, note)
@@ -994,9 +1005,9 @@ class DobbyRunner:
     @staticmethod
     def _write_aborted_stub(spec: ResolvedInvocation) -> None:
         stub_summary = (
-            "Run did not complete. This placeholder indicates Dobby was cancelled "
-            "or killed before the worker returned a result. The normal completion "
-            "path would have overwritten this file."
+            "Run did not complete. Dobby writes this placeholder when a run starts and replaces it when the run "
+            "ends: if no server is still running it, Dobby was cancelled or killed before the worker returned a "
+            "result."
         )
         _persist(spec, blocked_response(spec, stub_summary, stop_reason=StopReason.CANCELLED, placeholder=True))
 
@@ -1020,6 +1031,8 @@ class DobbyRunner:
         nothing, so a refusal leaves no run directory behind and ``prepare_async``
         can run it in a thread.
         """
+        if request.no_repo:
+            _refuse_what_needs_a_repository(tool, request)
         if tool != ToolName.REVIEW and request.agents:
             raise InvocationValidationError("agents is only supported when tool=review")
         if request.base is not None and tool != ToolName.REVIEW:
@@ -1045,10 +1058,21 @@ class DobbyRunner:
                 raise InvocationValidationError("A follow-up never runs with danger=true")
             if request.isolation != Isolation.NONE:
                 raise InvocationValidationError("A follow-up never runs in an isolated worktree")
+        if request.no_repo:
+            if follow_up is not None:
+                # What the continued run could read first, by itself.
+                with _inherited_from(follow_up):
+                    _check_named_paths(request.provider, follow_up.inherited_files, request.extra_roots)
+            return _check_named_paths(request.provider, request.files, request.extra_roots)
         repo_root = resolve_repo_root(request.repo_root)
-        # Relative extra roots stay relative to the caller's checkout, so the
-        # overlap check refuses them for an isolated build.
-        extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+        # continue_run takes no extra roots: a follow-up's are all inherited.
+        with _inherited_from(follow_up):
+            # Relative extra roots stay relative to the caller's checkout, so
+            # the overlap check refuses them for an isolated build.
+            extra_roots = resolve_extra_roots(repo_root, request.extra_roots)
+            # A danger run has full access whatever its roots are.
+            if tool in MUTATING_TOOLS and not request.danger:
+                _refuse_writable_private_base(extra_roots)
         start_commit = (
             resolve_start_commit(repo_root, request.start_point) if request.isolation == Isolation.WORKTREE else None
         )
@@ -1070,17 +1094,29 @@ class DobbyRunner:
     ) -> ResolvedInvocation:
         if checked is None:
             checked = self.check_request(tool, request, follow_up=follow_up)
-        repo_root = checked.repo_root
+        # None for a no-repo run, which no repository's files or config reach.
+        repo_root = None if checked.repo_root == NO_REPO else checked.repo_root
         extra_roots = checked.extra_roots
         start_commit = checked.start_commit
         review_scope = checked.review_scope
-        if tool in MUTATING_TOOLS:
+        if repo_root is not None and tool in MUTATING_TOOLS:
             ensure_dobby_ignored(repo_root)
-        # Always in the caller's checkout, where lookups find them.
-        artifacts = create_run_artifacts(repo_root)
+        # Always where lookups find them: the caller's checkout, or the no-repo runs' records.
+        artifacts = no_repo_runs.create_record() if repo_root is None else create_run_artifacts(repo_root)
         isolation: WorktreeIsolation | None = None
-        # Where the worker works: the caller's checkout, or an isolated build's worktree.
-        work_root = repo_root
+        # Where the worker works: the caller's checkout, an isolated build's
+        # worktree, or a no-repo run's empty private directory.
+        work_root = no_repo_runs.work_dir(artifacts.run_dir.name) if repo_root is None else repo_root
+        if repo_root is None:
+            # Resolved, so the prompt, the permission rules, request.json and a
+            # kept session all name the same paths, and no "~" reaches a worker
+            # whose HOME is private.
+            request = request.model_copy(
+                update={
+                    "files": [str(path) for path in checked.named_files],
+                    "extra_roots": [str(path) for path in extra_roots],
+                }
+            )
         if start_commit is not None:
             task_id = artifacts.run_dir.name
             work_root = worktree_path(repo_root, task_id)
@@ -1091,8 +1127,9 @@ class DobbyRunner:
                 start_point=request.start_point or "HEAD",
                 start_commit=start_commit,
             )
-        sandbox_roots = [work_root]
-        writable_roots = [work_root]
+        # A no-repo run's worker directory is empty and goes with its runtime: no root.
+        sandbox_roots = [] if repo_root is None else [work_root]
+        writable_roots = [] if repo_root is None else [work_root]
         advisory_read_only_roots: list[Path] = []
         # Each role keeps only the MCP servers TOOL_MCP_SERVERS lists; both
         # backends turn every other configured server off. Review's list is
@@ -1118,9 +1155,7 @@ class DobbyRunner:
 
         for root in extra_roots:
             if tool in READ_ONLY_TOOLS:
-                try:
-                    root.relative_to(repo_root)
-                except ValueError:
+                if repo_root is None or not root.is_relative_to(repo_root):
                     if root not in advisory_read_only_roots:
                         advisory_read_only_roots.append(root)
                     continue
@@ -1204,6 +1239,78 @@ class DobbyRunner:
             },
         }
         write_run_artifact_json(spec.artifacts, spec.artifacts.request_json, payload)
+
+
+def _refuse_what_needs_a_repository(tool: ToolName, request: InvocationRequest) -> None:
+    """The refusals only ``repo_root="no-repo"`` adds.
+
+    danger, isolation and start_point need no rule of their own: every tool a
+    no-repo run allows refuses them.
+    """
+    if tool not in READ_ONLY_TOOLS:
+        raise InvocationValidationError(
+            f'repo_root="{NO_REPO}" runs only plan, research, brainstorm and review, which are read-only; '
+            f"{tool.value} needs a git repository."
+        )
+    if request.base is not None:
+        raise InvocationValidationError(
+            f'base needs git history, and repo_root="{NO_REPO}" has none; omit it and name what to review in files '
+            "or extra_roots."
+        )
+
+
+def _refuse_writable_private_base(extra_roots: Sequence[Path]) -> None:
+    """Refuse a writable extra root that reaches Dobby's private runtime base.
+
+    A worker could then rewrite what Dobby reads back from there: a no-repo
+    run's ``result.json``, which ``get_run`` returns as written, a kept
+    session, or another run's runtime.
+    """
+    for root in extra_roots:
+        base = paths.private_base_overlapping(root)
+        if base is not None:
+            raise PathResolutionError(
+                f"Extra root {root} holds, or lies inside, {base}, where Dobby keeps its private runtimes, kept "
+                "sessions and run records, which a worker could then rewrite; name a narrower directory."
+            )
+
+
+@contextmanager
+def _inherited_from(follow_up: FollowUp | None) -> Iterator[None]:
+    """Say of a path refused inside that a follow-up inherits it: the caller of continue_run never passed it."""
+    try:
+        yield
+    except PathResolutionError as exc:
+        if follow_up is None:
+            raise
+        reason = f"a path its follow-up inherits is no longer usable. Restore it, or start a new run. {exc}"
+        raise PathResolutionError(retained_sessions.cannot_continue(follow_up.parent_task_id, reason)) from None
+
+
+def _check_named_paths(provider: Provider, files: Sequence[str], extra_roots: Sequence[str]) -> CheckedRequest:
+    """A no-repo run's files and extra roots, resolved; nothing of any repository is looked up."""
+    files, extra_roots = no_repo_runs.resolve_named_paths(files, extra_roots)
+    if provider == Provider.GEMINI:
+        for path in (*files, *extra_roots):
+            if not expressible(path):
+                raise PathResolutionError(
+                    f"agy permission rules cannot express a path with parentheses or a newline: {str(path)!r}. "
+                    "Rename it, or use provider codex."
+                )
+            # Every Gemini run denies the system temp directories, which agy's
+            # sandbox otherwise reads and writes, and a denial beats a grant.
+            if paths.is_inside_temp(path):
+                raise PathResolutionError(
+                    f"A Gemini no-repo run cannot read {path}: it is in a system temp directory, and granting it "
+                    "would open that whole directory to the run. Copy it elsewhere, or use provider codex."
+                )
+    return CheckedRequest(
+        repo_root=NO_REPO,
+        extra_roots=extra_roots,
+        start_commit=None,
+        review_scope=None,
+        named_files=tuple(files),
+    )
 
 
 def _persist(spec: ResolvedInvocation, response: ToolResponse) -> ToolResponse:
