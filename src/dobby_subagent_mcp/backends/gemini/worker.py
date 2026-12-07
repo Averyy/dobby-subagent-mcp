@@ -36,6 +36,7 @@ from dobby_subagent_mcp.backends.gemini.runtime import (
     user_mcp_servers,
 )
 from dobby_subagent_mcp.models import ResolvedInvocation, TokenUsage
+from dobby_subagent_mcp.ownership import HeldWorkspace, hold_workspace, release_workspace
 from dobby_subagent_mcp.prompts import RenderedPrompt
 from dobby_subagent_mcp.result_contract import write_salvage_last_message
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
@@ -64,6 +65,8 @@ class GeminiWorker:
         self.binary = binary
         self.worker_schema_path = worker_schema_path
         self.review_agents_root = review_agents_root
+        # A follow-up's conversation workspace, held while it runs.
+        self._workspace: HeldWorkspace | None = None
 
     def check_platform(self) -> None:
         # Before anything is created for the run: off macOS there is no agy
@@ -71,7 +74,11 @@ class GeminiWorker:
         ensure_gemini_platform()
 
     def prepare_runtime(self, spec: ResolvedInvocation) -> GeminiRuntime:
-        return prepare_gemini_runtime(spec.artifacts, mcp_servers_for_tool(spec.tool, user_mcp_servers()))
+        return prepare_gemini_runtime(
+            spec.artifacts,
+            mcp_servers_for_tool(spec.tool, user_mcp_servers()),
+            conversation_task_id=spec.follow_up.workspace_task_id if spec.follow_up is not None else None,
+        )
 
     async def check_cli(self, spec: ResolvedInvocation, runtime: GeminiRuntime, deadline: float) -> None:
         await ensure_agy_ready(
@@ -96,6 +103,17 @@ class GeminiWorker:
     def check_restored_session(self, spec: ResolvedInvocation, runtime: GeminiRuntime, session_id: str) -> None:
         # agy resumes a conversation it cannot find as a new one, without a word.
         check_conversation_database(runtime.conversation_database(session_id))
+
+    def hold_session_workspace(self, spec: ResolvedInvocation, runtime: GeminiRuntime) -> None:
+        # A resumed conversation runs its commands in the first run's workspace,
+        # which went with that run's runtime: without it, no command starts.
+        if runtime.conversation_workspace is not None:
+            self._workspace = hold_workspace(runtime.private_root.parent, spec.follow_up.workspace_task_id)
+
+    def release_session_workspace(self) -> None:
+        if self._workspace is not None:
+            release_workspace(self._workspace)
+            self._workspace = None
 
     def write_roots(self, spec: ResolvedInvocation, runtime: GeminiRuntime) -> WriteRoots:
         # The scratch root aside, which holds no repository; the system temp
@@ -134,7 +152,7 @@ class GeminiWorker:
             argv=command.argv,
             # Never the repository: agy starts a workspace's MCP servers
             # outside its sandbox.
-            cwd=runtime.workspace,
+            cwd=runtime.agy_directory,
             # agy's shell sees its whole environment, so credentials are
             # dropped before Dobby's own overrides and recursion guard.
             env=agy_environment(

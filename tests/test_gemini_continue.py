@@ -21,7 +21,7 @@ from conftest import call_unless_blocked
 from dobby_subagent_mcp.backends.base import RunExit
 from dobby_subagent_mcp.backends.gemini import runtime as runtime_module
 from dobby_subagent_mcp.backends.gemini import worker as worker_module
-from dobby_subagent_mcp.backends.gemini.command import build_gemini_command
+from dobby_subagent_mcp.backends.gemini.command import build_gemini_command, build_gemini_settings, gemini_prompt
 from dobby_subagent_mcp.backends.gemini.results import (
     ContinuedConversation,
     conversation_id,
@@ -589,7 +589,9 @@ def test_a_follow_up_resumes_its_conversation_and_is_otherwise_launched_as_a_new
 ) -> None:
     fresh_spec, _worker, fresh_runtime = _prepared(tmp_path / "fresh", tool, None)
     follow_spec, _worker, follow_runtime = _prepared(
-        tmp_path / "follow", tool, FollowUp(parent_task_id="parent", session_id=CONVERSATION)
+        tmp_path / "follow",
+        tool,
+        FollowUp(parent_task_id="parent", session_id=CONVERSATION, workspace_task_id="parent"),
     )
 
     fresh = _command(fresh_spec, fresh_runtime)
@@ -628,6 +630,74 @@ def test_a_follow_up_gets_a_runtime_of_its_own_with_no_conversation_in_it_until_
     assert runtime.conversation_database(CONVERSATION) == runtime.state_root / "conversations" / f"{CONVERSATION}.db"
     # The one place the restore puts a conversation exists already, empty.
     assert list(runtime.state_root.iterdir()) == []
+
+
+# ------------------------------------------------------------------ where a resumed conversation runs commands
+
+
+FIRST_RUN = FollowUp(parent_task_id="parent", session_id=CONVERSATION, workspace_task_id="first-run")
+
+
+def _launch_directory(spec, runtime):  # type: ignore[no-untyped-def]
+    schema = runtime.private_root / "schema.json"
+    schema.write_text("{}", encoding="utf-8")
+    return GeminiWorker("agy", schema, Path("agents")).launch(spec, runtime, None, "p").cwd
+
+
+def test_a_follow_up_runs_in_the_workspace_of_the_run_that_started_its_conversation(
+    tmp_path: Path, user_home: Path
+) -> None:
+    fresh_spec, _worker, fresh = _prepared(tmp_path / "fresh", ToolName.BUILD, None)
+    follow_spec, _worker, follow = _prepared(tmp_path / "follow", ToolName.BUILD, FIRST_RUN)
+
+    workspace = follow.private_root.parent / "first-run" / "workspace"
+    assert follow.conversation_workspace == workspace and follow.agy_directory == workspace
+    assert fresh.conversation_workspace is None and fresh.agy_directory == fresh.workspace
+    # Preparing the runtime only names it; it is put back just before launch.
+    assert not os.path.lexists(workspace.parent)
+    assert _launch_directory(fresh_spec, fresh) == fresh.workspace
+    assert _launch_directory(follow_spec, follow) == workspace
+    # agy's version is asked for in the run's own empty directory.
+    assert follow.workspace == follow.private_root / "workspace" and follow.workspace.is_dir()
+
+
+@pytest.mark.parametrize("tool", [ToolName.PLAN, ToolName.BUILD])
+def test_only_a_follow_up_may_not_write_its_working_directory(tmp_path: Path, user_home: Path, tool: ToolName) -> None:
+    """Its follow-ups share it, and agy acts on what its workspace holds."""
+    fresh_spec, _worker, fresh = _prepared(tmp_path / "fresh", tool, None)
+    follow_spec, _worker, follow = _prepared(tmp_path / "follow", tool, FIRST_RUN)
+
+    fresh_settings, _env = build_gemini_settings(fresh_spec, fresh, ())
+    follow_settings, _env = build_gemini_settings(follow_spec, follow, ())
+
+    denied = f"write_file({follow.conversation_workspace})"
+    assert denied in follow_settings["permissions"]["deny"]
+    assert not any(rule.endswith("/workspace)") for rule in fresh_settings["permissions"]["deny"])
+    note = "In this follow-up your current directory is read-only"
+    assert note in gemini_prompt("task", follow_spec, subagents=False)
+    assert note not in gemini_prompt("task", fresh_spec, subagents=False)
+
+
+def test_the_worker_holds_the_conversations_workspace_until_it_is_released(tmp_path: Path, user_home: Path) -> None:
+    spec, worker, runtime = _prepared(tmp_path, ToolName.PLAN, FIRST_RUN)
+
+    worker.hold_session_workspace(spec, runtime)
+
+    assert runtime.conversation_workspace.is_dir() and list(runtime.conversation_workspace.iterdir()) == []
+    worker.release_session_workspace()
+    assert not os.path.lexists(runtime.conversation_workspace.parent)
+    # Nothing held: releasing again does nothing.
+    worker.release_session_workspace()
+
+
+def test_a_new_run_holds_no_workspace(tmp_path: Path, user_home: Path) -> None:
+    spec, worker, runtime = _prepared(tmp_path, ToolName.PLAN, None)
+    before = sorted(path.name for path in runtime.private_root.parent.iterdir())
+
+    worker.hold_session_workspace(spec, runtime)
+    worker.release_session_workspace()
+
+    assert sorted(path.name for path in runtime.private_root.parent.iterdir()) == before
 
 
 # ------------------------------------------------------------------ the restored database

@@ -190,3 +190,14 @@ class WorkerBackend(Protocol):
     def check_restored_session(self, spec: ResolvedInvocation, runtime: Any, session_id: str) -> None:
         """Raise a ``RunnerError`` unless the restored session is usable, before the worker launches."""
         ...
+
+    def hold_session_workspace(self, spec: ResolvedInvocation, runtime: Any) -> None:
+        """Before a follow-up launches, put back and hold what its session expects outside the runtime.
+
+        Raises ``RunnerError``. Called in a thread: it may wait for a lock.
+        """
+        ...
+
+    def release_session_workspace(self) -> None:
+        """Give up what ``hold_session_workspace`` holds; nothing when it holds nothing."""
+        ...

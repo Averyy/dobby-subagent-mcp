@@ -29,8 +29,12 @@ rollout holds that plus ``FAKE_FORK_ROLLOUT_TOKENS``.
 continue_run for agy: ``FAKE_CONVERSATION_ID`` makes an ``agy`` run keep a
 conversation, as agy does, in ``$HOME/.gemini/antigravity-cli/conversations/
 <id>.db`` (an SQLite file holding its step count, its running usage, its last
-answer and the HOME it ran in), with a ``brain/`` transcript, caches and a
-presence lock beside it that a follow-up must not need. Its ``init`` event names
+answer, the HOME it ran in and its workspace), with a ``brain/`` transcript,
+caches and a presence lock beside it that a follow-up must not need. The
+workspace is the directory it was started in, where agy runs its commands even
+when resumed elsewhere: the state file's ``command_directory`` names it and
+``command_directory_entries`` lists it, null when it does not exist and a
+command could not start. Its ``init`` event names
 the id, its steps continue the conversation's count, a ``finish`` step ends each
 answered turn, and its result carries the id, the answer as ``response`` and
 ``structured_output``, and the conversation's whole usage and duration so far,
@@ -302,8 +306,13 @@ if NAME == "agy" and (AGY_RESUME or os.environ.get("FAKE_CONVERSATION_ID")):
         # A fresh conversation; one that was asked to resume a missing file starts silently as well.
         CONVERSATION = {
             "id": os.environ.get("FAKE_CONVERSATION_ID") if AGY_RESUME is None else str(uuid.uuid4()),
-            "steps": 0, "turns": 0, "usage": {}, "seconds": 0, "result": None, "homes": [],
+            "steps": 0, "turns": 0, "usage": {}, "seconds": 0, "result": None, "homes": [], "workspace": os.getcwd(),
         }
+# Where agy would start this turn's commands: the conversation's own workspace.
+COMMAND_DIRECTORY = CONVERSATION.get("workspace")
+COMMAND_DIRECTORY_ENTRIES = (
+    sorted(os.listdir(COMMAND_DIRECTORY)) if COMMAND_DIRECTORY and os.path.isdir(COMMAND_DIRECTORY) else None
+)
 # ---- end of the agy block ----
 
 if NAME == "codex":
@@ -327,6 +336,8 @@ CONTINUE_STATE = {
     "conversation_id": CONVERSATION.get("id"),
     "conversation_steps_before": CONVERSATION.get("steps"),
     "agy_state_before": AGY_STATE_BEFORE,
+    "command_directory": COMMAND_DIRECTORY,
+    "command_directory_entries": COMMAND_DIRECTORY_ENTRIES,
     # What agy was given to enforce, which a follow-up must have worked out again.
     "settings": _read_json(_arg_after("--settings")) if NAME == "agy" and "--settings" in ARGS else None,
     "mcp_config": _read_json(os.path.join(AGY_HOME, ".gemini", "config", "mcp_config.json")) if NAME == "agy" else None,

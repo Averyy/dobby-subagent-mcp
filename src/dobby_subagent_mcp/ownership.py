@@ -16,6 +16,11 @@ shaped like the run's own run directory. A runtime without a lock file is
 never deleted: it is skipped while young and only reported when old. One with
 a lock but no ``owner.json`` yet is skipped while young, without taking the
 lock, because its claim may still be in progress.
+
+``hold_workspace`` puts an ended Gemini run's ``<base>/<task id>/workspace``
+back for the follow-ups of its conversation, with a ``.lock`` they share and
+no ``owner.json``: the last to release it removes it, and the same sweep
+removes one that nobody holds any more.
 """
 
 from __future__ import annotations
@@ -31,16 +36,32 @@ import stat
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
-from dobby_subagent_mcp.fsutil import read_regular_file
+from dobby_subagent_mcp.errors import RunnerError
+from dobby_subagent_mcp.fsutil import open_tree_directory, read_regular_file
 from dobby_subagent_mcp.logging_utils import get_logger
-from dobby_subagent_mcp.models import DOBBY_DIRNAME, RETAINED_SESSIONS_DIRNAME, RUNS_DIRNAME
+from dobby_subagent_mcp.models import (
+    DOBBY_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
+    RETAINED_SESSIONS_DIRNAME,
+    RUNS_DIRNAME,
+)
 
 
 LOCK_FILENAME = ".lock"
 OWNER_FILENAME = "owner.json"
+# agy's working directory in a Gemini run's private runtime.
+WORKSPACE_DIRNAME = "workspace"
+# How long a follow-up waits for the workspace while someone makes or removes it.
+WORKSPACE_LOCK_WAIT_SECONDS = 5.0
+_WORKSPACE_LOCK_INTERVAL_SECONDS = 0.05
+# The clock and the pause between those attempts, replaceable in tests.
+_monotonic = time.monotonic
+_sleep = time.sleep
 # A runtime directory exists for a moment before its lock does, and its lock
 # for a moment before it is held and owner.json written.
 LOCKLESS_GRACE_SECONDS = 120.0
@@ -253,6 +274,166 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+# -------------------------------------------------- a conversation's workspace
+
+
+class HeldWorkspace(NamedTuple):
+    # ``<base>/<task id>``, holding the lock and the workspace.
+    root: Path
+    # The lock file, held shared.
+    fd: int
+
+
+def hold_workspace(base: Path, task_id: str) -> HeldWorkspace:
+    """Put back an ended run's ``<base>/<task_id>/workspace`` and share it until ``release_workspace``.
+
+    agy keeps running a resumed conversation's commands in the workspace of
+    the run that started it, which was removed with that run's private
+    runtime. Whoever takes the directory alone empties it first; the others
+    join it as it is, and none of their workers may write it. Raises
+    ``RunnerError`` when it cannot be had: it stays in use for the wait, the
+    run's runtime was never removed, or it is not a directory of ours.
+    """
+    root = base / task_id
+    try:
+        return HeldWorkspace(root, _wait_to_hold(base, task_id))
+    except (OSError, RunnerError) as exc:
+        raise RunnerError(
+            f"Dobby could not put back {root / WORKSPACE_DIRNAME}, where agy runs the continued "
+            f"conversation's commands: {exc}"
+        ) from None
+
+
+def _wait_to_hold(base: Path, task_id: str) -> int:
+    """The shared lock of ``<base>/<task_id>``, trying until ``WORKSPACE_LOCK_WAIT_SECONDS`` are spent."""
+    from dobby_subagent_mcp.paths import _open_private_runtime_base, is_task_id
+
+    if not is_task_id(task_id):
+        # Whoever holds a directory alone empties it: only ever a run's.
+        raise RunnerError(f"{task_id!r} is not a run's task id")
+    root = base / task_id
+    deadline = _monotonic() + WORKSPACE_LOCK_WAIT_SECONDS
+    base_fd = _open_private_runtime_base(base)
+    try:
+        while True:
+            fd = _try_hold(base_fd, root)
+            if fd is not None:
+                return fd
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                raise RunnerError(f"{root} stayed in use or without a lock; try again")
+            _sleep(min(_WORKSPACE_LOCK_INTERVAL_SECONDS, remaining))
+    finally:
+        os.close(base_fd)
+
+
+def _try_hold(base_fd: int, root: Path) -> int | None:
+    """One attempt of ``hold_workspace``: the shared lock's descriptor, or None to try again."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        os.mkdir(root.name, 0o700, dir_fd=base_fd)
+        # Only whoever made the directory makes its lock: one found without
+        # a lock is being made, or removed.
+        flags |= os.O_CREAT | os.O_EXCL
+    except FileExistsError:
+        pass
+    try:
+        root_fd = open_tree_directory(root.name, dir_fd=base_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            lock_fd = os.open(LOCK_FILENAME, flags, 0o600, dir_fd=root_fd)
+        except FileNotFoundError:
+            return None
+        held = False
+        try:
+            held = _share_workspace(root, root_fd, lock_fd)
+        finally:
+            if not held:
+                os.close(lock_fd)
+        return lock_fd if held else None
+    finally:
+        os.close(root_fd)
+
+
+def _share_workspace(root: Path, root_fd: int, lock_fd: int) -> bool:
+    """Take the lock and make the workspace ready; True once it is held shared."""
+    alone = _flock_now(lock_fd, fcntl.LOCK_EX)
+    if not alone and not _flock_now(lock_fd, fcntl.LOCK_SH):
+        return False
+    if not _still_linked(root_fd, lock_fd):
+        # Removed between our open and our lock.
+        return False
+    if os.path.lexists(root / OWNER_FILENAME):
+        # A run's runtime, not ours to empty or to share.
+        raise RunnerError(
+            f"{root} is still that run's private runtime, which Dobby could not remove; "
+            "the next server start removes it"
+        )
+    if alone:
+        os.fchmod(root_fd, 0o700)
+        _empty(root)
+    with suppress(FileExistsError):
+        os.mkdir(WORKSPACE_DIRNAME, 0o700, dir_fd=root_fd)
+    if not stat.S_ISDIR(os.lstat(WORKSPACE_DIRNAME, dir_fd=root_fd).st_mode):
+        raise RunnerError(f"{root / WORKSPACE_DIRNAME} is not a directory")
+    if not alone:
+        return True
+    # Down to a shared lock. Changing it releases it first, so a sweep can
+    # take it in between and remove everything.
+    return _flock_now(lock_fd, fcntl.LOCK_SH) and _still_linked(root_fd, lock_fd)
+
+
+def _flock_now(fd: int, operation: int) -> bool:
+    """``flock`` without waiting; False when someone else's lock is in the way."""
+    try:
+        fcntl.flock(fd, operation | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+            raise
+        return False
+    return True
+
+
+def _still_linked(root_fd: int, lock_fd: int) -> bool:
+    """Whether the locked file is still the directory's lock."""
+    try:
+        linked = os.stat(LOCK_FILENAME, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(linked, os.fstat(lock_fd))
+
+
+def _empty(root: Path) -> None:
+    """Remove everything in ``root`` but its lock, without following anything."""
+    with os.scandir(root) as entries:
+        names = [entry.name for entry in entries if entry.name != LOCK_FILENAME]
+    failures: list[OSError] = []
+    for name in names:
+        _remove_entry(root / name, failures)
+    if failures:
+        raise failures[0]
+
+
+def release_workspace(held: HeldWorkspace, logger: logging.Logger | None = None) -> None:
+    """Give up a held workspace, removing it when no one else holds it.
+
+    A directory that cannot be removed holds nothing of a run's, so it is
+    only logged: the next follow-up empties it, or a startup sweep removes it.
+    """
+    log = logger or _LOGGER
+    try:
+        if _flock_now(held.fd, fcntl.LOCK_EX):
+            failure = _remove_tree(held.root)
+            if failure is not None:
+                log.warning("Could not remove the conversation workspace %s: %s", held.root, failure)
+    except OSError as exc:
+        log.warning("Could not remove the conversation workspace %s: %s", held.root, exc)
+    finally:
+        os.close(held.fd)
+
+
 # ------------------------------------------------------------------- the sweep
 
 
@@ -280,9 +461,10 @@ def sweep_private_runtimes(
         if not stat.S_ISDIR(os.lstat(base).st_mode):
             return report
         with os.scandir(base) as entries:
-            # The kept sessions have their own lock and expiry, and their own
-            # sweep (``retained_sessions.sweep``); this is no runtime.
-            names = sorted(entry.name for entry in entries if entry.name != RETAINED_SESSIONS_DIRNAME)
+            # The kept sessions have their own locks and expiry, and their own
+            # sweep (``retained_sessions.sweep``); these are no runtimes.
+            kept = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME)
+            names = sorted(entry.name for entry in entries if entry.name not in kept)
     except OSError:
         return report
     for name in names:

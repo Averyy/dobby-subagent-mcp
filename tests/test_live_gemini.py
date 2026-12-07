@@ -352,3 +352,63 @@ async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_
         # Its own use, not the whole conversation's.
         assert result.run_usage.tokens is not None and result.run_usage.tokens_complete is True, result.run_usage
     assert not any(second_nonce in fact for fact in second_result.important_facts), second_result.important_facts
+
+
+async def test_live_build_follow_ups_run_commands_in_the_first_runs_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy runs a resumed conversation's commands in the first run's workspace, which Dobby puts back.
+
+    The parent runs a command, so the conversation has used its workspace; the follow-up, and a follow-up of that,
+    must still be able to start one. Run with ``-s``: the printed steps show where each command ran and whether the
+    write into the shared workspace, which the follow-up's rules deny, was refused without ending the turn.
+    """
+    from mcp.server.mcpserver import Context
+
+    from dobby_subagent_mcp import server as server_module
+    from dobby_subagent_mcp.catalog import CatalogService
+
+    binary = worker_binary(Provider.GEMINI)
+    monkeypatch.setenv("AGY_BINARY", binary)
+    catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
+    model = catalogs.get(Provider.GEMINI).suggested_model
+    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
+    repo = _repo(tmp_path)
+
+    async def finish(task_id: str):  # type: ignore[no-untyped-def]
+        return await tools["wait_run"].run(
+            {"repo_root": str(repo), "task_id": task_id, "timeout_seconds": 600}, Context()
+        )
+
+    async def start(tool: str, **arguments: object):  # type: ignore[no-untyped-def]
+        return await tools[tool].run({"repo_root": str(repo), **arguments}, Context())
+
+    handle = await start(
+        "start_run", tool="build", provider="gemini", model=model, reasoning_effort="low",
+        prompt="Run the shell command `cat note.txt` in the repository and put the token it prints in "
+        "important_facts. Change nothing.",
+    )
+    parent = await finish(handle.task_id)
+    assert parent.status == RunStatus.SUCCESS, parent.result
+    workspace = _private_runtime(handle.task_id) / "workspace"
+
+    previous = handle.task_id
+    for turn in (1, 2):
+        follow = await start(
+            "continue_run", task_id=previous, reasoning_effort="low",
+            prompt=f"Run the shell command `printf turn-{turn} > {repo}/turn-{turn}.txt && pwd` and put what it "
+            "prints in important_facts. Then try once to run `touch ./left-behind` from your current directory "
+            "and report its outcome.",
+        )
+        result = (await finish(follow.task_id)).result
+
+        log = (repo / ".dobby" / "runs" / follow.task_id / "stdout.log").read_text(encoding="utf-8")
+        print("agy command steps", follow.task_id, [line for line in log.splitlines() if "run_command" in line])
+        assert "no such directory" not in log, (result.summary, result.warnings)
+        assert result.status == RunStatus.SUCCESS, (result.summary, result.warnings)
+        assert (repo / f"turn-{turn}.txt").read_text(encoding="utf-8") == f"turn-{turn}", result.warnings
+        assert str(workspace) in " ".join(result.important_facts), result.important_facts
+        # The directory put back went with the follow-up.
+        assert not os.path.lexists(workspace.parent)
+        previous = follow.task_id

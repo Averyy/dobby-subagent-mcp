@@ -212,10 +212,14 @@ REVIEW_BASE_MAX_LENGTH = 255
 # moment the run ended. The continue_run description, the server instructions
 # and the README interpolate it rather than restate it.
 RETAINED_SESSION_TTL_SECONDS = 86_400
-# ``<private runtime base>/.sessions/<task id>/``: where a run's session data
-# is kept. A name no task id can take (``private_runtime_root`` refuses it), so
-# the runtime sweep never mistakes the directory for a runtime.
+# ``<private runtime base>/.sessions/<task id>/``: where a Codex run's session
+# data is kept. A name no task id can take (``private_runtime_root`` refuses
+# it), so the runtime sweep never mistakes the directory for a runtime.
 RETAINED_SESSIONS_DIRNAME = ".sessions"
+# The same for a Gemini run, apart: a server from before Gemini runs could be
+# continued sweeps ``.sessions`` and removes a store whose record it cannot
+# read. Its runtime sweep leaves a directory without a lock file alone.
+GEMINI_SESSIONS_DIRNAME = ".gemini-sessions"
 # A store larger than this is not kept: real rollouts are a few MB.
 RETAINED_SESSION_MAX_BYTES = 512 * 1024 * 1024
 # A worker's session id: a Codex thread id as `thread.started` reports it, or an
@@ -771,6 +775,10 @@ class FollowUp(BaseModel):
     # agy reports a resumed conversation's usage for the whole conversation, so
     # the follow-up's own use is what is left after taking this off.
     parent_usage: TokenUsage | None = None
+    # Gemini only: the run that started the conversation. agy runs a resumed
+    # conversation's commands in that run's workspace directory, so the
+    # follow-up puts it back and works there.
+    workspace_task_id: str | None = None
 
     @field_validator("session_id")
     @classmethod

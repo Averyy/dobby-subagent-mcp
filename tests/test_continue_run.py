@@ -48,6 +48,10 @@ from stop_harness import init_repo, kill_group_quietly, make_fake_bins, make_fak
 SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 ROLLOUT_NAME = f"rollout-2026-12-05T00-00-00-{SESSION}.jsonl"
 TTL_HOURS = RETAINED_SESSION_TTL_SECONDS // 3600
+MISSING_SESSION = (
+    "no kept session was found for it: its worker never started one, or the kept session has since been removed. "
+    "Start a new run."
+)
 
 
 @dataclass
@@ -385,7 +389,9 @@ def _cannot(task_id: str, reason: str) -> str:
         ({"stop_reason": StopReason.SANDBOX_VIOLATION},
          "it ended in sandbox_violation. Inspect the files it names before running a worker in this repository "
          "again."),
-        ({"provider": "gemini"}, "agy never reported a conversation, or exited without finishing its turn."),
+        ({"provider": "gemini"},
+         "no kept session was found for it: agy never reported a conversation or exited without finishing its "
+         "turn, or the kept session has since been removed. Start a new run."),
         ({"provider": "gemini", "stop_reason": StopReason.TIMEOUT},
          "it ended on a timeout, and Dobby cannot tell that agy left its conversation whole. Start a new run."),
         ({"provider": "gemini", "stop_reason": StopReason.CANCELLED}, "it was cancelled. Start a new run."),
@@ -396,9 +402,9 @@ def _cannot(task_id: str, reason: str) -> str:
         ({"provider": "gemini", "warnings": (f"{retained_sessions.RETENTION_ISSUE_PREFIX}: disk full.",)},
          "Dobby could not keep its session (see that run's warnings)."),
         ({"isolated": True}, "it ran in an isolated worktree. Start a new isolated build."),
-        ({}, "its worker never started a session."),
+        ({}, MISSING_SESSION),
         # Codex keeps what a timed-out run wrote; only a Gemini run Dobby stopped is refused for it.
-        ({"stop_reason": StopReason.TIMEOUT}, "its worker never started a session."),
+        ({"stop_reason": StopReason.TIMEOUT}, MISSING_SESSION),
         ({"warnings": (f"{retained_sessions.RETENTION_ISSUE_PREFIX}: disk full.",)},
          "Dobby could not keep its session (see that run's warnings)."),
     ],
@@ -430,7 +436,7 @@ async def test_an_eligible_run_whose_store_was_swept_reads_as_expired(world: Wor
             f"(sessions are kept {TTL_HOURS} hours)."
         )
     else:
-        reason = "its worker never started a session."
+        reason = MISSING_SESSION
     assert str(caught.value) == _refusal("continue_run", _cannot("old-run", reason))
 
 

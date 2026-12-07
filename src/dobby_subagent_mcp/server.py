@@ -1077,7 +1077,12 @@ def _build_server(
             record.tool,
             request,
             warnings=usage_warnings,
-            follow_up=FollowUp(parent_task_id=task_id, session_id=record.session_id, parent_usage=record.usage),
+            follow_up=FollowUp(
+                parent_task_id=task_id,
+                session_id=record.session_id,
+                parent_usage=record.usage,
+                workspace_task_id=record.workspace_task_id,
+            ),
         )
         return background_runs.start(spec)
 

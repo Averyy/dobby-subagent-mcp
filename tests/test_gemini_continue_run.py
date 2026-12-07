@@ -10,6 +10,7 @@ starts is killed afterwards. The last section drives the real stdio server.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,7 +31,7 @@ from dobby_subagent_mcp import retained_sessions
 from dobby_subagent_mcp import server as server_module
 from dobby_subagent_mcp.backends.gemini import worker as gemini_worker_module
 from dobby_subagent_mcp.models import (
-    RETAINED_SESSIONS_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
     AsyncRunState,
     Provider,
     ResultArtifactState,
@@ -57,6 +59,10 @@ GEMINI_ONLY_ON_MACOS = pytest.mark.skipif(sys.platform != "darwin", reason="the 
 FIRST_TURN = {"input_tokens": 3, "cache_read_tokens": 4, "output_tokens": 2, "thinking_tokens": 1}
 SECOND_TURN = {"input_tokens": 10, "cache_read_tokens": 6, "output_tokens": 5, "thinking_tokens": 2}
 THIRD_TURN = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50, "thinking_tokens": 20}
+MISSING_CONVERSATION = (
+    "no kept session was found for it: agy never reported a conversation or exited without finishing its turn, or "
+    "the kept session has since been removed. Start a new run."
+)
 
 
 def _tokens(usage: dict) -> TokenUsage:
@@ -142,7 +148,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _store(task_id: str) -> Path:
-    return paths_module.private_runtime_base() / RETAINED_SESSIONS_DIRNAME / task_id
+    return paths_module.private_runtime_base() / GEMINI_SESSIONS_DIRNAME / task_id
 
 
 def _hashes(root: Path) -> dict[str, str]:
@@ -393,6 +399,117 @@ async def test_a_journal_a_run_left_goes_with_its_database_into_every_follow_up(
 
 def _git(world: World, *args: str) -> None:
     subprocess.run(["git", "-C", str(world.repo), *args], check=True, capture_output=True)
+
+
+def _conversation_root(parent: str) -> Path:
+    """Where the run that started the conversation had its private runtime, and its workspace."""
+    return paths_module.private_runtime_base().resolve() / parent
+
+
+async def _worker_states(world: World, *task_ids: str) -> list[dict]:
+    """Each run's worker state, once its fake agy has written it; the loop keeps running meanwhile."""
+    deadline = time.monotonic() + 60
+    while True:
+        states = [world.state(task_id) for task_id in task_ids]
+        if all(states):
+            world.groups.extend(state["pgid"] for state in states)
+            return states
+        assert time.monotonic() < deadline, "a worker never started"
+        await asyncio.sleep(0.05)
+
+
+# ------------------------------------------------------------------ the directory a resumed conversation runs in
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_can_run_commands_in_the_directory_its_conversation_runs_them_in(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy runs a resumed conversation's commands in the first run's workspace, which that run's cleanup removed."""
+    # The first worker leaves a file in its own workspace.
+    monkeypatch.setenv("FAKE_WRITES", json.dumps({"left-by-the-first-run": "x"}))
+    parent = await world.parent(tool="build")
+    monkeypatch.delenv("FAKE_WRITES")
+    root = _conversation_root(parent)
+    workspace = str(root / "workspace")
+    first = world.state(parent)
+    assert (first["cwd"], first["command_directory"]) == (workspace, workspace)
+    assert f"write_file({workspace})" not in first["settings"]["permissions"]["deny"]
+    assert not os.path.lexists(root)
+
+    previous = parent
+    for _turn in range(2):
+        handle = await world.follow(previous)
+        lookup = await world.finish(handle.task_id)
+        assert lookup.status.value == "success", lookup.result
+        state = world.state(handle.task_id)
+        # It exists, empty, and is where agy itself runs: a follow-up of a follow-up uses the first run's too.
+        assert (state["command_directory"], state["command_directory_entries"]) == (workspace, [])
+        assert state["cwd"] == workspace
+        # Never written: other follow-ups share it, and agy acts on what its workspace holds.
+        assert f"write_file({workspace})" in state["settings"]["permissions"]["deny"]
+        prompt = (_run_dir(world, handle.task_id) / "prompt.txt").read_text(encoding="utf-8")
+        assert "your current directory is read-only" in prompt
+        record = _json(_store(handle.task_id) / "session.json")
+        assert record["workspace_task_id"] == parent
+        # Gone again, and so is the follow-up's own runtime.
+        assert not os.path.lexists(root)
+        assert not os.path.lexists(paths_module.private_runtime_base() / handle.task_id)
+        previous = handle.task_id
+    assert _json(_store(parent) / "session.json")["workspace_task_id"] == parent
+    prompt = (_run_dir(world, parent) / "prompt.txt").read_text(encoding="utf-8")
+    assert "read-only in this follow-up" not in prompt and "your current directory is read-only" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_running_at_once_share_the_workspace_and_the_last_one_removes_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = await world.parent()
+    root = _conversation_root(parent)
+    monkeypatch.setenv("FAKE_FORK_SILENCE", "120")
+
+    first = await world.follow(parent, prompt="one")
+    second = await world.follow(parent, prompt="two")
+    states = await _worker_states(world, first.task_id, second.task_id)
+
+    assert [(state["cwd"], state["command_directory_entries"]) for state in states] == [
+        (str(root / "workspace"), [])
+    ] * 2
+
+    async def stop(task_id: str) -> None:
+        await world.call("cancel_run", {"repo_root": str(world.repo), "task_id": task_id})
+        # cancel_run waits only so long for a run to unwind; a loaded machine can take longer.
+        deadline = time.monotonic() + 60
+        while world.runner.active_run(task_id) is not None:
+            assert time.monotonic() < deadline, "the run never unwound"
+            await asyncio.sleep(0.05)
+
+    await stop(first.task_id)
+    assert (root / "workspace").is_dir()
+    await stop(second.task_id)
+    assert not os.path.lexists(root)
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_whose_workspace_cannot_be_put_back_fails_without_starting_a_worker(world: World) -> None:
+    parent = await world.parent()
+    root = _conversation_root(parent)
+    # As if the first run's private runtime had never been removed.
+    root.mkdir()
+    (root / ".lock").write_text("", encoding="utf-8")
+    (root / "owner.json").write_text("{}", encoding="utf-8")
+
+    handle = await world.follow(parent)
+    lookup = await world.finish(handle.task_id)
+
+    assert (lookup.status.value, lookup.stop_reason) == ("error", StopReason.ERROR)
+    assert lookup.summary.startswith(f"Dobby could not put back {root / 'workspace'}")
+    assert "could not remove" in lookup.summary
+    assert lookup.result.sandbox_violations == [] and world.state(handle.task_id) is None
+    assert (root / "owner.json").exists()
+    assert not os.path.lexists(paths_module.private_runtime_base() / handle.task_id)
+
 
 
 @pytest.mark.asyncio
@@ -685,7 +802,7 @@ def _fabricate(
         ({"orchestrated": True},
          "it was a multi-agent review, whose findings come from reviewers that cannot be continued. "
          "Start a new review."),
-        ({}, "agy never reported a conversation, or exited without finishing its turn."),
+        ({}, MISSING_CONVERSATION),
     ],
 )
 async def test_a_gemini_run_that_was_never_kept_is_refused_with_the_reason(
@@ -713,10 +830,7 @@ async def test_a_gemini_run_with_no_conversation_keeps_nothing_and_is_refused(
     assert not any(w.startswith(retained_sessions.RETENTION_ISSUE_PREFIX) for w in lookup.result.warnings)
     with pytest.raises(ToolError) as caught:
         await world.follow(handle.task_id)
-    assert str(caught.value) == _refusal(
-        "continue_run",
-        _cannot(handle.task_id, "agy never reported a conversation, or exited without finishing its turn."),
-    )
+    assert str(caught.value) == _refusal("continue_run", _cannot(handle.task_id, MISSING_CONVERSATION))
 
 
 @pytest.mark.asyncio
@@ -729,7 +843,7 @@ async def test_a_gemini_run_that_exited_without_a_result_keeps_nothing(
 
     assert (lookup.status.value, lookup.stop_reason) == ("error", StopReason.ERROR)
     assert lookup.continuable_until is None and not os.path.lexists(_store(handle.task_id))
-    with pytest.raises(ToolError, match="agy never reported a conversation, or exited without finishing its turn"):
+    with pytest.raises(ToolError, match="agy never reported a conversation or exited without finishing its turn"):
         await world.follow(handle.task_id)
 
 
@@ -813,7 +927,7 @@ def test_a_gemini_run_is_continued_by_another_server_over_the_same_runtime_base(
         parent = first.result(first.call("start_run", {"tool": "plan", **_gemini_arguments(repo)}))["task_id"]
         done = _run_to_the_end(first, repo, parent, groups)
         assert (done["state"], done["result"]["status"]) == ("finished", "success"), done
-        store = first.runtime_base / ".sessions" / parent
+        store = first.runtime_base / ".gemini-sessions" / parent
         kept = _store_hashes(store)
         assert sorted(kept) == [".lock", f"data/conversations/{DATABASE}", "session.json"]
         first.close_stdin()
@@ -834,11 +948,17 @@ def test_a_gemini_run_is_continued_by_another_server_over_the_same_runtime_base(
         state = worker_state(repo / ".dobby" / "runs" / handle["task_id"])
         assert state["argv"][-2:] == ["--conversation", CONVERSATION]
         assert state["agy_state_before"] == ["conversations", f"conversations/{DATABASE}"]
+        # The first server's run directory is put back for the second's follow-up, then removed.
+        workspace = str(second.runtime_base.resolve() / parent / "workspace")
+        assert (state["cwd"], state["command_directory"], state["command_directory_entries"]) == (
+            workspace, workspace, []
+        )
+        assert not os.path.lexists(second.runtime_base / parent)
         # The continued run's store is untouched, and the follow-up's private runtime is gone, keychain link and all.
         assert _store_hashes(store) == kept
         assert not os.path.lexists(second.runtime_base / handle["task_id"])
         assert (second.home / "Library" / "Keychains" / "canary").read_text(encoding="utf-8") == "secret"
-        assert _json(second.runtime_base / ".sessions" / handle["task_id"] / "session.json")["usage"] == _tokens(
+        assert _json(second.runtime_base / ".gemini-sessions" / handle["task_id"] / "session.json")["usage"] == _tokens(
             _sum(FIRST_TURN, SECOND_TURN)
         ).model_dump(mode="json")
         second.close_stdin()
@@ -858,7 +978,7 @@ def test_a_stopped_gemini_follow_up_leaves_the_continued_conversation_as_it_was(
     try:
         parent = server.result(server.call("start_run", {"tool": "plan", **_gemini_arguments(repo)}))["task_id"]
         _run_to_the_end(server, repo, parent, groups)
-        store = server.runtime_base / ".sessions" / parent
+        store = server.runtime_base / ".gemini-sessions" / parent
         kept = _store_hashes(store)
 
         follow_up = server.result(
@@ -872,10 +992,11 @@ def test_a_stopped_gemini_follow_up_leaves_the_continued_conversation_as_it_was(
         server.wait_exit(timeout=30)
 
         wait_for(lambda: not os.path.lexists(server.runtime_base / follow_up), 10)
+        wait_for(lambda: not os.path.lexists(server.runtime_base / parent), 10)
         result = _json(run_dir / "result.json")
         assert (result["result_state"], result["stop_reason"]) == ("final", "cancelled")
         # A stopped follow-up keeps nothing, and the run it continued can still be continued.
-        assert not os.path.lexists(server.runtime_base / ".sessions" / follow_up)
+        assert not os.path.lexists(server.runtime_base / ".gemini-sessions" / follow_up)
         assert _store_hashes(store) == kept
         assert (server.home / "Library" / "Keychains" / "canary").read_text(encoding="utf-8") == "secret"
     finally:

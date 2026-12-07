@@ -207,6 +207,13 @@ class CodexWorker:
         # `codex exec fork` itself refuses a session it cannot find ("Session not found").
         return None
 
+    def hold_session_workspace(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext) -> None:
+        # A fork runs under this run's own -C and roots; nothing of the continued run's directories is needed.
+        return None
+
+    def release_session_workspace(self) -> None:
+        return None
+
     def write_roots(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext) -> WriteRoots:
         # From the private config copy launch reads, so the roots are the ones the profile grants.
         return codex_write_roots(spec, runtime.home_config_path)

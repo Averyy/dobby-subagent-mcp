@@ -439,6 +439,7 @@ class DobbyRunner:
             failure = exc
             raise
         finally:
+            backend.release_session_workspace()
             response = self._release_runtime(run, spec, runtime, response, failure=failure, cancelled=cancelled)
         assert response is not None
         return response
@@ -653,6 +654,7 @@ class DobbyRunner:
                     lambda: retained_sessions.restore(follow_up.parent_task_id, spec.repo_root, data.root)
                 )
                 backend.check_restored_session(spec, runtime, follow_up.session_id)
+                await _in_thread_to_completion(lambda: backend.hold_session_workspace(spec, runtime))
             except RunnerError as exc:
                 return self._preflight_response(spec, started, str(exc), as_sandbox_violation=False)
         return await self._run_worker(

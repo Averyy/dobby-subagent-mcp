@@ -10,6 +10,10 @@ outside the system temp directories, which ``agy``'s terminal sandbox could
 otherwise read and write. Its ``scratch`` directory is the worker's only
 writable place outside granted roots: its ``TMPDIR`` and per-run package
 caches.
+
+``agy`` runs in its empty ``workspace``. A conversation keeps the workspace of
+the run that started it and runs its commands there even when resumed, so a
+follow-up runs in that directory, put back for it (``ownership.hold_workspace``).
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from dobby_subagent_mcp.binaries import ensure_minimum_version
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import write_private_text
 from dobby_subagent_mcp.models import RunArtifacts
-from dobby_subagent_mcp.ownership import remove_private_runtime
+from dobby_subagent_mcp.ownership import WORKSPACE_DIRNAME, remove_private_runtime
 from dobby_subagent_mcp.paths import private_runtime_root, read_user_config
 from dobby_subagent_mcp.safeguards import looks_like_dobby_server
 
@@ -68,6 +72,13 @@ class GeminiRuntime:
     user_home: Path
     # TMPDIR/TMP/TEMP and the per-run caches, every one inside scratch_root.
     scratch_env: dict[str, str]
+    # A follow-up's: the workspace of the run that started its conversation.
+    conversation_workspace: Path | None = None
+
+    @property
+    def agy_directory(self) -> Path:
+        """Where ``agy`` runs: for a follow-up, where its conversation runs commands."""
+        return self.conversation_workspace or self.workspace
 
     @property
     def state_root(self) -> Path:
@@ -154,7 +165,10 @@ def prepare_gemini_runtime(
     artifacts: RunArtifacts,
     mcp_servers: dict[str, dict],
     user_home: Path | None = None,
+    *,
+    conversation_task_id: str | None = None,
 ) -> GeminiRuntime:
+    """Create the run's private runtime. ``conversation_task_id`` names the run that started a follow-up's conversation."""
     user_home = (user_home or Path.home()).resolve()
     try:
         root = private_runtime_root(artifacts.run_dir.name, user_home=user_home, run_dir=artifacts.run_dir)
@@ -162,7 +176,7 @@ def prepare_gemini_runtime(
         raise RunnerError(f"Could not prepare the private Gemini runtime: {exc}") from exc
     try:
         home = root / "home"
-        workspace = root / "workspace"
+        workspace = root / WORKSPACE_DIRNAME
         for directory in (home, workspace, home / ".gemini" / "config", home / ".gemini" / "antigravity-cli",
                           home / "Library"):
             # The root was just created empty (runtimes are never adopted),
@@ -191,6 +205,9 @@ def prepare_gemini_runtime(
         scratch_root=scratch,
         user_home=user_home,
         scratch_env=scratch_env,
+        conversation_workspace=(
+            root.parent / conversation_task_id / WORKSPACE_DIRNAME if conversation_task_id is not None else None
+        ),
     )
 
 
