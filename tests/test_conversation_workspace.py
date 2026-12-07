@@ -336,6 +336,31 @@ def test_a_lock_replaced_while_it_was_taken_is_not_taken_for_the_directorys(
     ownership.release_workspace(held)
 
 
+def test_a_link_back_to_the_locked_file_is_not_the_directorys_lock(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock moved away between open and lock, with a link to it left behind: nothing is emptied or shared."""
+    root = _left_behind(base)
+    (root / "stray").write_text("keep", encoding="utf-8")
+    moved = tmp_path / "moved-lock"
+    real_flock = ownership._flock_now
+
+    def move_once(fd: int, operation: int) -> bool:
+        if not os.path.lexists(moved):
+            (root / ".lock").rename(moved)
+            (root / ".lock").symlink_to(moved)
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(ownership, "_flock_now", move_once)
+    clock = _Clock(monkeypatch)
+
+    with pytest.raises(RunnerError, match="could not put back"):
+        ownership.hold_workspace(base, TASK)
+
+    assert len(clock.pauses) == 1 and (root / "stray").read_text(encoding="utf-8") == "keep"
+    assert _lockable(moved, fcntl.LOCK_EX)
+
+
 def test_what_cannot_be_emptied_is_an_error_and_gives_the_lock_back(
     base: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,6 +9,8 @@ an SQLite file, is in ``test_gemini_continue_run.py``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import errno
 import json
 import os
 import subprocess
@@ -428,6 +430,16 @@ def test_without_inherited_takes_each_kind_off_and_refuses_a_total_that_does_not
 # ------------------------------------------------------------------ a silent cold start
 
 
+def test_the_conversation_a_follow_up_is_judged_against_cannot_be_changed() -> None:
+    continued = ContinuedConversation(CONVERSATION, PARENT_USAGE)
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        continued.conversation_id = OTHER  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        continued.usage = None  # type: ignore[misc]
+    assert continued == CONTINUED
+
+
 def test_a_follow_up_that_resumed_its_conversation_is_accepted() -> None:
     outcome = read_outcome(_resumed(_finish(8), _answered()), "", 0, interrupted=False, continued=CONTINUED)
 
@@ -750,6 +762,29 @@ def test_a_restored_conversation_that_is_a_directory_is_refused(tmp_path: Path) 
     directory.mkdir()
     with pytest.raises(RunnerError, match="is not a regular file"):
         runtime_module.check_conversation_database(directory)
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        pytest.param(OSError(errno.EIO, "Input/output error"), "Input/output error", id="a system error"),
+        pytest.param(OSError("the disk is gone"), "the disk is gone", id="an error with no system text"),
+    ],
+)
+def test_a_restored_conversation_that_cannot_be_read_stops_the_follow_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: OSError, reason: str
+) -> None:
+    path = _database(tmp_path, SQLITE_HEADER)
+
+    def refuse(fd: int, length: int) -> bytes:
+        raise failure
+
+    monkeypatch.setattr(runtime_module.os, "read", refuse)
+    with pytest.raises(RunnerError) as caught:
+        runtime_module.check_conversation_database(path)
+    monkeypatch.undo()
+
+    assert str(caught.value) == f"The restored conversation {path.name} cannot be read: {reason}."
 
 
 def test_a_restored_conversation_that_is_a_fifo_never_blocks(tmp_path: Path) -> None:
