@@ -46,6 +46,7 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "pytest-xdist>=3.8.0",
 ]
 # Only needed by scripts/mutation_test.py, which uses coverage to restrict
 # mutants to lines the suite actually executes.
@@ -71,7 +72,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # --strict-markers: a typo'd marker must be a collection error, not a test
 # that silently drops out of the CI live lane's `-m` selection.
-addopts = ["--strict-markers"]
+# -n auto runs the suite across every core. loadgroup keeps an xdist_group in
+# one process, for module fixtures that are expensive to build twice.
+addopts = ["--strict-markers", "-n", "auto", "--dist", "loadgroup"]
 markers = [
     "live: tests that exercise a real worker CLI (codex or agy); skipped when it is absent, except that DOBBY_REQUIRE_LIVE=1 fails the skip of any live test not also marked live_auth",
     "live_auth: live tests that also need a signed-in worker CLI; opt in with DOBBY_RUN_LIVE_V2=1 (Codex) or DOBBY_RUN_LIVE_GEMINI=1 (Gemini); never run in CI, and DOBBY_REQUIRE_LIVE does not fail their skips",

@@ -358,7 +358,7 @@ def _run_pytest(
         else []
     )
     argv = [
-        sys.executable, *measure, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        sys.executable, *measure, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "0",
         "--basetemp", str(wt / ".pytest-basetemp"), *extra_args,
     ]
     with _LIVE_LOCK:
@@ -427,7 +427,7 @@ def _collect_test_files(wt: Path) -> list[str]:
     """Every test file the suite collects, relative to the worktree."""
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-n", "0"],
             cwd=wt,
             capture_output=True,
             text=True,

@@ -20,6 +20,12 @@ from dobby_subagent_mcp.models import RECURSION_GUARD_ENV, Provider
 from dobby_subagent_mcp.usage import UsageService
 
 
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int:
+    """How many processes ``-n auto`` starts. Most tests launch subprocesses of their own, so one per
+    core swamps a developer's machine and fails the tests that watch real processes stop."""
+    return min(4, os.cpu_count() or 1)
+
+
 def call_unless_blocked(call: Callable[[], object], fifo: Path, timeout: float = 10.0) -> object:
     """``call()``'s result, or the exception it raised, failing the test if it blocks on ``fifo``.
 

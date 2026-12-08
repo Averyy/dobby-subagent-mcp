@@ -65,6 +65,7 @@ jobs:
           --with .
           --with pytest
           --with pytest-asyncio
+          --with pytest-xdist
           pytest -o pythonpath=
 
   live-codex-flags:

@@ -48,6 +48,10 @@ from stop_harness import (
 GEMINI_ONLY_ON_MACOS = pytest.mark.skipif(sys.platform != "darwin", reason="the gemini provider is macOS only")
 PROVIDERS = ["codex", pytest.param("gemini", marks=GEMINI_ONLY_ON_MACOS)]
 
+# The module's `outcomes` fixture runs every real shutdown scenario once; a
+# second worker process would run them all again.
+pytestmark = pytest.mark.xdist_group("shutdown-signals")
+
 
 # ====================================================== in-process coordinator
 

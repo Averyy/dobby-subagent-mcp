@@ -20,15 +20,18 @@ the real checkout.
 - One-time setup: `uv sync --group mutation` (adds `coverage`).
 - Changed lines only, what CI runs on every pull request:
   `uv run python scripts/mutation_test.py sweep --since origin/main --check`
-- Full sweep (about 1,700 mutants and a little over two hours with eight
-  workers; CI repeats it weekly via `mutation-sweep.yml`, split into six
-  `--shard K/6` jobs): `uv run python scripts/mutation_test.py sweep --check`
+- Full sweep (about 2,300 mutants and several hours; `mutation-sweep.yml` runs
+  it on GitHub by hand only, split into six `--shard K/6` jobs):
+  `uv run python scripts/mutation_test.py sweep --check`
 - Refresh the recorded baseline after a full sweep — never from a `--since`
   run: `uv run python scripts/mutation_test.py sweep --update-baseline`
 - Prove that named tests kill hand-written mutations:
   `uv run python scripts/mutation_test.py verify spec.json tests/test_file.py`,
   where `spec.json` is a JSON list of `{"file", "line", "new", "label"}`
   objects (file is a path relative to `src/dobby_subagent_mcp`).
+
+`uv run pytest` runs the suite in up to four processes (`-n auto`, capped in
+`tests/conftest.py`); pass `-n 0` to run it in one.
 
 Tests must hold under load: a sweep runs eight suites at once, and a test that
 fails only because the machine is slow scores as a kill for whatever mutant was

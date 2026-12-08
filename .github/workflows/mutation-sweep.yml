@@ -1,15 +1,7 @@
 name: Mutation sweep
 
 on:
-  schedule:
-    # Weekly, Monday 06:17 UTC. Weekly rather than nightly because every PR
-    # already mutation-tests its own changed lines (ci.yml); this sweep exists
-    # to catch the one class the incremental lane cannot attribute to a diff —
-    # a change to one line weakening the tests that guard an UNchanged line —
-    # and that drift accumulates over weeks, not hours. The odd minute avoids
-    # GitHub's top-of-hour scheduler congestion.
-    - cron: "17 6 * * 1"
-  # On demand, e.g. to confirm a refresh of scripts/mutation_baseline.json.
+  # By hand only: the full sweep takes hours of macOS runner time.
   workflow_dispatch:
 
 permissions:
