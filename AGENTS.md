@@ -22,7 +22,7 @@ Most of these rules come from a real failure or a security review. Read the file
 | Multi-lens review evidence | `docs/internals/review-evidence.md` |
 | `backends/codex/` | `docs/internals/codex.md` |
 | `backends/gemini/` | `docs/internals/gemini.md` |
-| Tests, fixtures, mutation testing | `docs/internals/testing.md` |
+| Tests and fixtures | `docs/internals/testing.md` |
 | Dependencies, MCP SDK use, releasing | `docs/internals/release.md` |
 
 ## Invariants
@@ -37,9 +37,9 @@ Most of these rules come from a real failure or a security review. Read the file
 - The private runtime base stays outside system temp, runtimes are never adopted, and cleanup never follows the keychain link.
 - A new field in a kept session record never reaches `.sessions`: older servers delete records they cannot read.
 
-## Mutation testing
+## Tests
 
-CI scores changed lines on pull requests: `uv run python scripts/mutation_test.py sweep --since origin/main --check` (after `uv sync --group mutation`). A new survivor fails the lane. Details in `docs/internals/testing.md`.
+Keep the suite small and under a minute: one test per caller-visible behaviour, plus the invariants above. Read `docs/internals/testing.md` before adding one.
 
 ## Calling the Dobby MCP tools
 

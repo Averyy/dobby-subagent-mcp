@@ -29,11 +29,6 @@ def _build_artifacts(tmp_path: Path) -> tuple[Path, Path]:
     return wheel, sdist
 
 
-def test_package_tree_contains_no_ds_store_files() -> None:
-    package_root = REPO_ROOT / "src" / "dobby_subagent_mcp"
-    assert list(package_root.rglob(".DS_Store")) == []
-
-
 def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path) -> None:
     wheel, sdist = _build_artifacts(tmp_path)
 

@@ -24,7 +24,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 FAKE_WORKER = FIXTURES / "stop_fake_worker.py"
 SERVER_BOOT = FIXTURES / "stop_server.py"
 # The directory the package under test was imported from, so a server
-# subprocess runs the same code (a mutation worktree's, an installed wheel's).
+# subprocess runs the same code (another checkout's, an installed wheel's).
 PACKAGE_PARENT = Path(dobby_subagent_mcp.__file__).resolve().parents[1]
 MODELS = {"codex": "gpt-fake", "gemini": "gemini-3-pro"}
 

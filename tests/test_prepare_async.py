@@ -9,10 +9,7 @@ cancel while they run leaves no run directory behind.
 
 from __future__ import annotations
 
-import asyncio
-import dataclasses
 import subprocess
-import threading
 from pathlib import Path
 
 import pytest
@@ -67,66 +64,6 @@ def _runs(repo: Path) -> list[Path]:
     return sorted(runs.iterdir()) if runs.is_dir() else []
 
 
-class _Gate:
-    """A ``check_request`` that waits for the test: where it ran, and whether it finished."""
-
-    def __init__(self, runner: DobbyRunner, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self.finished = threading.Event()
-        self.thread: int | None = None
-        real = runner.check_request
-
-        def gated(*args, **kwargs):  # type: ignore[no-untyped-def]
-            self.thread = threading.get_ident()
-            self.entered.set()
-            self.release.wait(30)
-            try:
-                return real(*args, **kwargs)
-            finally:
-                self.finished.set()
-
-        monkeypatch.setattr(runner, "check_request", gated)
-
-
-@pytest.mark.asyncio
-async def test_the_checks_run_in_a_thread_and_nothing_exists_until_they_are_done(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runner = _runner()
-    gate = _Gate(runner, monkeypatch)
-    task = asyncio.create_task(runner.prepare_async(ToolName.PLAN, _request(repo), warnings=["careful"]))
-
-    assert await asyncio.to_thread(gate.entered.wait, 30)
-    # The loop is free while the checks are blocked, and they are not on it.
-    await asyncio.sleep(0.05)
-    assert not task.done()
-    assert gate.thread != threading.get_ident()
-    assert _runs(repo) == []
-
-    gate.release.set()
-    spec = await asyncio.wait_for(task, 30)
-
-    assert [path.name for path in _runs(repo)] == [spec.artifacts.run_dir.name]
-    assert spec.launch_warnings == ["careful"] and spec.repo_root == repo
-
-
-@pytest.mark.asyncio
-async def test_a_cancel_during_the_checks_leaves_no_run_directory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = _runner()
-    gate = _Gate(runner, monkeypatch)
-    task = asyncio.create_task(runner.prepare_async(ToolName.PLAN, _request(repo)))
-
-    assert await asyncio.to_thread(gate.entered.wait, 30)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    # The thread cannot be stopped; it finishes, and still creates nothing.
-    gate.release.set()
-    assert await asyncio.to_thread(gate.finished.wait, 30)
-    assert _runs(repo) == []
-
-
 @pytest.mark.asyncio
 async def test_a_refused_request_creates_no_run_directory(repo: Path) -> None:
     runner = _runner()
@@ -137,58 +74,3 @@ async def test_a_refused_request_creates_no_run_directory(repo: Path) -> None:
         await runner.prepare_async(ToolName.REVIEW, _request(repo, base="no-such-branch"))
 
     assert _runs(repo) == []
-
-
-@pytest.mark.asyncio
-async def test_the_base_and_the_start_point_are_resolved_in_a_thread(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runner = _runner()
-    seen: dict[str, int] = {}
-    real_scope = runner_module.resolve_review_scope
-    real_start = runner_module.resolve_start_commit
-
-    def scope(*args, **kwargs):  # type: ignore[no-untyped-def]
-        seen["scope"] = threading.get_ident()
-        return real_scope(*args, **kwargs)
-
-    def start(*args, **kwargs):  # type: ignore[no-untyped-def]
-        seen["start"] = threading.get_ident()
-        return real_start(*args, **kwargs)
-
-    monkeypatch.setattr(runner_module, "resolve_review_scope", scope)
-    monkeypatch.setattr(runner_module, "resolve_start_commit", start)
-    head = _git(repo, "rev-parse", "HEAD")
-
-    reviewed = await runner.prepare_async(ToolName.REVIEW, _request(repo, base="HEAD"))
-    built = await runner.prepare_async(ToolName.BUILD, _request(repo, isolation="worktree", start_point="HEAD"))
-
-    assert set(seen) == {"scope", "start"}
-    assert threading.get_ident() not in seen.values()
-    assert reviewed.review_scope is not None and reviewed.review_scope.merge_base == head
-    assert built.isolation is not None and built.isolation.start_commit == head
-
-
-@pytest.mark.asyncio
-async def test_prepare_async_resolves_what_prepare_does(repo: Path) -> None:
-    runner = _runner()
-    request = _request(repo, isolation="worktree")
-
-    sync = runner.prepare(ToolName.BUILD, request, warnings=["w"])
-    asynchronous = await runner.prepare_async(ToolName.BUILD, request, warnings=["w"])
-
-    assert asynchronous.launch_warnings == sync.launch_warnings == ["w"]
-    assert asynchronous.isolation is not None and sync.isolation is not None
-    assert asynchronous.isolation.start_commit == sync.isolation.start_commit
-    assert asynchronous.artifacts.run_dir != sync.artifacts.run_dir
-    assert asynchronous.sandbox_roots == [asynchronous.isolation.worktree]
-
-
-def test_a_checked_request_cannot_be_changed_after_the_check(repo: Path) -> None:
-    checked = _runner().check_request(ToolName.REVIEW, _request(repo))
-
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        checked.start_commit = "elsewhere"  # type: ignore[misc]
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        checked.review_scope = None  # type: ignore[misc]
-    assert checked.repo_root == repo

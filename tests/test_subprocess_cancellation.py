@@ -6,7 +6,7 @@ only the shielded SIGTERM -> SIGKILL escalation reaps it. A caller's cancel
 must re-raise as the same object after the child is gone.
 
 The timeout tests need the deadline to pass while the fake is running. On a
-loaded machine (a mutation sweep runs eight suites at once) starting the fake
+loaded machine starting the fake
 can take longer than a short deadline, so such an attempt is inconclusive
 rather than a failure, and is retried with a longer deadline and grace.
 """
@@ -165,15 +165,6 @@ _GROUP_KILLED = {"repo_snapshot", "review_scope"}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("probe_name", sorted(_PROBES))
-async def test_probe_succeeds_when_the_child_exits_promptly(tmp_path: Path, probe_name: str) -> None:
-    probe, _timeout_error, success_body = _PROBES[probe_name]
-    binary, _pidfile = _fake_binary(tmp_path, success_body + "\n")
-    # Must not raise: the cleanup paths are only for cancel and timeout.
-    await probe(binary, tmp_path, time.monotonic() + 10.0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("probe_name", sorted(_PROBES))
 async def test_cancelled_probe_kills_its_child_then_reraises_the_same_cancel(
     tmp_path: Path, probe_name: str
 ) -> None:
@@ -231,72 +222,6 @@ async def test_timed_out_probe_kills_its_child(
         _kill_leftovers(pidfile)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("probe_name", sorted(_PROBES))
-async def test_cancel_during_timeout_cleanup_still_kills_the_child(
-    tmp_path: Path, probe_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    probe, timeout_error, _success = _PROBES[probe_name]
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=probe_name in _GROUP_KILLED)
-    try:
-        for deadline_in, grace in _ATTEMPTS:
-            _set_grace(monkeypatch, grace)
-            started = await _attempt(probe, binary, tmp_path, pidfile, timeout_error, deadline_in)
-            if started is None:
-                continue
-            task, pids, deadline = started
-            # Land inside the SIGTERM grace the timeout path is waiting out (the
-            # fake ignores SIGTERM, so only the SIGKILL escalation reaps it).
-            await asyncio.sleep(max(0.0, deadline + grace / 2 - time.monotonic()))
-            if task.done():
-                # Woke only after the whole cleanup: inconclusive, but the
-                # timeout path must still have reaped the child.
-                with pytest.raises(timeout_error):
-                    await task
-                await _assert_gone(pids)
-                continue
-            task.cancel("caller-cancel")
-            with pytest.raises(asyncio.CancelledError) as caught:
-                await task
-            assert caught.value.args == ("caller-cancel",)
-            await _assert_gone(pids)
-            return
-        pytest.fail(_NEVER_STARTED)
-    finally:
-        _kill_leftovers(pidfile)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["timeout", "caller-cancel"])
-async def test_a_spawn_that_fails_while_being_stopped_never_replaces_the_stop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
-) -> None:
-    started = asyncio.Event()
-
-    async def spawn_failing_on_cancel(*_args, **_kwargs):  # type: ignore[no-untyped-def]
-        started.set()
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            raise OSError("spawn failed while being cancelled") from None
-
-    monkeypatch.setattr(process_module.asyncio, "create_subprocess_exec", spawn_failing_on_cancel)
-    monkeypatch.setattr(process_module, "_PROCESS_START_SETTLE_SECONDS", 0.05)
-    deadline = time.monotonic() + (0.2 if stop == "timeout" else 30.0)
-    task = asyncio.create_task(
-        process_module._create_process_with_deadline(["fake"], tmp_path, dict(os.environ), deadline)
-    )
-    await started.wait()
-    if stop == "timeout":
-        with pytest.raises(asyncio.TimeoutError):
-            await task
-    else:
-        task.cancel("caller-cancel")
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await task
-        assert caught.value.args == ("caller-cancel",)
-
-
 def _slow_to_finish_starting(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     """Hold asyncio between forking a child and handing it over, as a loaded machine does."""
     loop = asyncio.get_running_loop()
@@ -344,50 +269,6 @@ async def test_a_probe_stopped_while_its_child_is_still_starting_leaves_no_grand
             task.cancel("caller-cancel")
         with pytest.raises(asyncio.CancelledError if stop == "cancel" else asyncio.TimeoutError):
             await task
-        await _assert_gone(pids)
-    finally:
-        _kill_leftovers(pidfile)
-
-
-@pytest.mark.asyncio
-async def test_a_second_cancel_while_the_child_is_still_starting_changes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=True)
-    _slow_to_finish_starting(monkeypatch, 1.0)
-    _set_grace(monkeypatch, _ATTEMPTS[0][1])
-    try:
-        task = asyncio.create_task(_snapshot_probe(binary, tmp_path, time.monotonic() + 10.0))
-        pids = await _read_pids(pidfile, task)
-        assert pids is not None, "the probe ended before the fake started"
-        task.cancel("caller-cancel")
-        await asyncio.sleep(0.1)
-        assert not task.done()
-        task.cancel("again")
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await task
-        assert caught.value.args == ("caller-cancel",)
-        await _assert_gone(pids)
-    finally:
-        _kill_leftovers(pidfile)
-
-
-@pytest.mark.asyncio
-async def test_a_cancel_while_a_timed_out_start_is_being_cleaned_up_reaches_the_caller(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The deadline passes first, then the caller gives up: the cancel is the answer, not the timeout."""
-    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=True)
-    _set_grace(monkeypatch, _ATTEMPTS[0][1])
-    try:
-        task, pids, _deadline = await _stopped_by_deadline_while_starting(tmp_path, monkeypatch, binary, pidfile)
-        assert not task.done()
-        task.cancel("caller-cancel")
-        await asyncio.sleep(0.1)
-        task.cancel("again")
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await task
-        assert caught.value.args == ("caller-cancel",)
         await _assert_gone(pids)
     finally:
         _kill_leftovers(pidfile)

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
-import logging
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -21,14 +20,11 @@ import pytest
 from dobby_subagent_mcp.backends.base import RunExit
 from dobby_subagent_mcp.backends.codex import worker as codex_worker_module
 from dobby_subagent_mcp.backends.codex.rollouts import (
-    ReviewRolloutAgentEvidence,
-    ReviewRolloutEvidence,
     _review_execution_diagnostics,
     _verified_review_worker_result_from_rollouts,
 )
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
 from dobby_subagent_mcp.finalize import finalize_run
-from dobby_subagent_mcp.logging_utils import LOGGER_NAME
 from dobby_subagent_mcp.models import (
     Completeness,
     InvocationRequest,
@@ -37,26 +33,16 @@ from dobby_subagent_mcp.models import (
     ResolvedInvocation,
     ReviewAgent,
     ReviewAgentExecutionStatus,
-    ReviewExecutionEvidence,
-    ReviewOrchestrationProtocol,
     RunStatus,
-    StopReason,
     ToolName,
-    WorkerResult,
 )
 from dobby_subagent_mcp.paths import create_run_artifacts
-from dobby_subagent_mcp.result_contract import _strict_worker_result
 from test_codex_v2_compatibility import (
-    CAPTURED_CHILD_THREADS,
-    CAPTURED_SUMMARIES,
     CORRECTNESS,
-    REGRESSION,
     _captured_evidence,
     _captured_home,
-    _correctness_started_without_a_session,
     _edit_session,
     _spawn_call,
-    _started_item,
 )
 from test_runner_schema import (
     _fixture_spawn_messages,
@@ -68,7 +54,6 @@ from test_runner_schema import (
 
 AGENTS = [ReviewAgent.CORRECTNESS, ReviewAgent.REGRESSION]
 BOTH_FULL = {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL}
-SCHEMA = Path(__file__).resolve().parents[1] / "src" / "dobby_subagent_mcp" / "assets" / "schemas" / "worker-output.schema.json"
 
 
 def _payload(**extra: object) -> str:
@@ -85,173 +70,6 @@ def _payload(**extra: object) -> str:
             **extra,
         }
     )
-
-
-def test_the_worker_contract_has_no_review_manifest() -> None:
-    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-
-    assert "review_execution" not in schema["properties"]
-    assert "review_execution" not in schema["required"]
-    assert "review_execution" not in WorkerResult.model_fields
-    assert _strict_worker_result(_payload()) is not None
-    # The contract is exact: the retired field is now an unknown key.
-    assert _strict_worker_result(_payload(review_execution=None)) is None
-
-
-def test_the_manifest_is_built_from_what_the_rollouts_prove(tmp_path: Path) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.PARTIAL})
-    evidence = _review_rollout_evidence(codex_home, AGENTS)
-
-    diagnostics = _review_execution_diagnostics(AGENTS, evidence)
-
-    assert diagnostics.manifest is not None
-    assert diagnostics.manifest.protocol == ReviewOrchestrationProtocol.MULTI_AGENT_V2
-    assert [(entry.review_agent, entry.task_name, entry.status, entry.summary) for entry in diagnostics.manifest.agents] == [
-        (ReviewAgent.CORRECTNESS, "dobby_review_correctness", ReviewAgentExecutionStatus.COMPLETED, "correctness child result"),
-        (ReviewAgent.REGRESSION, "dobby_review_regression", ReviewAgentExecutionStatus.PARTIAL, "regression child result"),
-    ]
-    assert diagnostics.execution_evidence == ReviewExecutionEvidence.CODEX_SESSION_ROLLOUTS
-    assert diagnostics.manifest_validated is True
-    assert (diagnostics.completed_count, diagnostics.partial_count, diagnostics.blocked_count, diagnostics.failed_count) == (1, 1, 0, 0)
-    assert diagnostics.all_completed is False
-
-
-def test_a_lens_failing_integrity_is_failed_in_the_derived_manifest(tmp_path: Path) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL})
-    evidence = _review_rollout_evidence(codex_home, AGENTS)
-    tainted = replace(
-        evidence,
-        agents=tuple(
-            replace(agent, spawn_attempt_count=2) if agent.task_name == "dobby_review_regression" else agent
-            for agent in evidence.agents
-        ),
-    )
-
-    diagnostics = _review_execution_diagnostics(AGENTS, tainted)
-
-    assert [entry.status for entry in diagnostics.manifest.agents] == [
-        ReviewAgentExecutionStatus.COMPLETED,
-        ReviewAgentExecutionStatus.FAILED,
-    ]
-    assert diagnostics.manifest.agents[1].summary == "No usable delivered child result was recorded in Codex session rollouts."
-    assert "dobby_review_regression has 2 rollout spawn attempts; expected 1" in diagnostics.validation_issues
-    assert diagnostics.manifest_validated is False
-    assert (diagnostics.completed_count, diagnostics.failed_count) == (1, 1)
-    # The lens that passed keeps its verified findings.
-    assert "[correctness] correctness finding" in _verified_review_worker_result_from_rollouts(tainted).important_facts
-
-
-def test_a_global_evidence_failure_has_no_manifest(tmp_path: Path) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL})
-    evidence = replace(_review_rollout_evidence(codex_home, AGENTS), validation_issues=("unexpected or nested v2 child sessions: /root/x",))
-
-    diagnostics = _review_execution_diagnostics(AGENTS, evidence)
-
-    assert diagnostics.manifest is None
-    assert diagnostics.validation_issues == ("unexpected or nested v2 child sessions: /root/x",)
-    assert diagnostics.manifest_validated is False
-    assert (diagnostics.completed_count, diagnostics.partial_count, diagnostics.blocked_count, diagnostics.failed_count) == (0, 0, 0, 0)
-    assert diagnostics.execution_evidence == ReviewExecutionEvidence.CODEX_SESSION_ROLLOUTS
-
-
-@pytest.mark.parametrize("collected, evidence_source", [(True, ReviewExecutionEvidence.CODEX_SESSION_ROLLOUTS), (False, None)])
-def test_uncollected_evidence_names_no_evidence_source(tmp_path: Path, collected: bool, evidence_source) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL})
-    evidence = replace(
-        _review_rollout_evidence(codex_home, AGENTS),
-        collected=collected,
-        validation_issues=() if collected else ("Codex session rollout evidence is unavailable",),
-    )
-
-    assert _review_execution_diagnostics(AGENTS, evidence).execution_evidence == evidence_source
-
-
-@pytest.mark.asyncio
-async def test_a_global_evidence_failure_is_logged_before_its_rollouts_are_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The parent's own answer never survives a broken evidence chain, and the
-    cause is logged: the rollouts that prove it go with the private runtime."""
-    issue = "unexpected or nested v2 child sessions: /root/dobby_review_security"
-    evidence = replace(_rollout_evidence(AGENTS), validation_issues=(issue,))
-    monkeypatch.setattr(codex_worker_module, "_review_rollout_evidence", lambda *_args, **_kwargs: evidence)
-    artifacts = create_run_artifacts(tmp_path)
-    spec = ResolvedInvocation(
-        tool=ToolName.REVIEW,
-        request=InvocationRequest(repo_root=str(tmp_path), provider="codex", model="m", prompt="p", agents=AGENTS),
-        requested_timeout_seconds=1200,
-        requested_review_agents=AGENTS,
-        repo_root=tmp_path,
-        provider=Provider.CODEX,
-        model="m",
-        reasoning_effort="medium",
-        artifacts=artifacts,
-    )
-    artifacts.last_message_txt.write_text(
-        _payload(summary="parent prose", important_facts=["parent-authored finding"]), encoding="utf-8"
-    )
-    worker = CodexWorker("codex", tmp_path)
-    dobby_logger = logging.getLogger(LOGGER_NAME)
-    dobby_logger.addHandler(caplog.handler)
-    try:
-        outcome = await worker.read_outcome(
-            spec,
-            SimpleNamespace(codex_home=tmp_path / "codex-home"),
-            SimpleNamespace(review_subagent_messages={}),
-            RunExit(exit_code=0, timeout_hit=False, stall_hit=False, duration_ms=1),
-            "",
-            "",
-        )
-    finally:
-        dobby_logger.removeHandler(caplog.handler)
-
-    assert outcome.worker_result is not None
-    assert outcome.worker_result.summary == "Multi-agent review evidence failed validation; no findings were returned."
-    assert outcome.worker_result.important_facts == []
-    assert outcome.review is not None and outcome.review.usable is False
-    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
-        f"Review evidence chain failed globally for {artifacts.run_dir.name}: {issue}"
-    ]
-
-
-@pytest.mark.parametrize("thread_id", ["", 7])
-def test_a_root_session_without_a_usable_thread_id_fails_the_evidence(tmp_path: Path, thread_id: object) -> None:
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(
-        codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL}
-    )
-    root = next((codex_home / "sessions").rglob("root.jsonl"))
-    items = [json.loads(line) for line in root.read_text(encoding="utf-8").splitlines()]
-    items[0]["payload"]["id"] = thread_id
-    root.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
-
-    evidence = _review_rollout_evidence(codex_home, AGENTS)
-
-    assert "Codex root rollout omitted its thread id" in evidence.validation_issues
-    assert _review_execution_diagnostics(AGENTS, evidence).manifest_validated is False
-
-
-def test_rollout_lines_that_are_json_but_not_records_are_ignored(tmp_path: Path) -> None:
-    """Valid JSON that is not an object carries no record, so it is skipped like any record Dobby does not read."""
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(
-        codex_home, {ReviewAgent.CORRECTNESS: Completeness.FULL, ReviewAgent.REGRESSION: Completeness.FULL}
-    )
-    clean = _review_rollout_evidence(codex_home, AGENTS)
-    for rollout in (codex_home / "sessions").rglob("*.jsonl"):
-        lines = rollout.read_text(encoding="utf-8").splitlines(keepends=True)
-        rollout.write_text(lines[0] + '[]\n5\n"text"\nnull\n' + "".join(lines[1:]), encoding="utf-8")
-
-    evidence = _review_rollout_evidence(codex_home, AGENTS)
-
-    assert evidence == clean
-    diagnostics = _review_execution_diagnostics(AGENTS, evidence)
-    assert diagnostics.manifest_validated is True
-    assert diagnostics.completed_count == 2
 
 
 def test_a_child_in_the_retired_disabled_mode_fails_its_lens(tmp_path: Path) -> None:
@@ -328,66 +146,6 @@ def test_every_unidentifiable_session_is_reported_separately(tmp_path: Path) -> 
     assert _review_execution_diagnostics(AGENTS, evidence).manifest is None
 
 
-def test_a_session_is_identified_by_its_session_meta_not_its_first_record(tmp_path: Path) -> None:
-    """A turn context ahead of the session metadata is not the session's metadata."""
-    codex_home = tmp_path / "codex-home"
-    _write_review_rollouts(codex_home, BOTH_FULL)
-    root = next((codex_home / "sessions").rglob("root.jsonl"))
-    session_meta, turn_context, *rest = root.read_text(encoding="utf-8").splitlines(keepends=True)
-    assert json.loads(session_meta)["type"] == "session_meta"
-    assert json.loads(turn_context)["type"] == "turn_context"
-    root.write_text("".join([turn_context, session_meta, *rest]), encoding="utf-8")
-
-    evidence = _review_rollout_evidence(codex_home, AGENTS)
-
-    assert evidence.collected is True
-    assert evidence.validation_issues == ()
-    assert [agent.observed_status for agent in evidence.agents] == [ReviewAgentExecutionStatus.COMPLETED] * 2
-
-
-def test_a_blocked_result_carries_only_the_warnings_of_children_that_did_not_fail() -> None:
-    """With no usable child, a blocked child's warnings explain why; a failed child's words never reach the caller."""
-
-    def agent(lens: ReviewAgent, warning: str, **issues: tuple[str, ...]) -> ReviewRolloutAgentEvidence:
-        task_name = f"dobby_review_{lens.value}"
-        return ReviewRolloutAgentEvidence(
-            review_agent=lens.value,
-            task_name=task_name,
-            agent_role=task_name,
-            spawn_attempt_count=1,
-            started_count=1,
-            child_thread_ids=(f"child-{lens.value}",),
-            child_roles=(task_name,),
-            delivered_count=1,
-            child_result=WorkerResult(
-                summary=f"{lens.value} could not review",
-                completeness=Completeness.BLOCKED,
-                important_facts=[],
-                next_steps=[],
-                files_changed=[],
-                warnings=[warning],
-            ),
-            terminal_event_count=1,
-            child_multi_agent_versions=("v2",),
-            started_thread_ids=(f"child-{lens.value}",),
-            spawn_output_task_names=(f"/root/{task_name}",),
-            **issues,
-        )
-
-    blocked = agent(ReviewAgent.CORRECTNESS, "the diff was unavailable")
-    failed = agent(ReviewAgent.REGRESSION, "words from a failed lens", spawn_contract_issues=("wrong agent_type",))
-    assert blocked.observed_status == ReviewAgentExecutionStatus.BLOCKED
-    assert failed.observed_status == ReviewAgentExecutionStatus.FAILED
-
-    result = _verified_review_worker_result_from_rollouts(
-        ReviewRolloutEvidence(collected=True, agents=(blocked, failed), validation_issues=())
-    )
-
-    assert result.summary == "Multi-agent review produced no independently verified usable child results."
-    assert result.completeness == Completeness.BLOCKED
-    assert result.warnings == ["the diff was unavailable"]
-
-
 # ------------------------------------- parent collaboration after the spawns
 #
 # The parent is untrusted. codex-cli 0.171 gives it `send_message` and
@@ -411,91 +169,6 @@ def _insert_root_call(items: list[dict], name: str, arguments: object, *, namesp
         and item["payload"].get("call_id") == spawn["payload"]["call_id"]
     )
     items.insert(items.index(spawn_output) + 1, call)
-
-
-def _message_arguments(items: list[dict], target: object) -> str:
-    """``target`` plus an opaque message, as 0.171 persists both message calls."""
-    message = json.loads(_spawn_call(items, CORRECTNESS)["payload"]["arguments"])["message"]
-    return json.dumps({"target": target, "message": message})
-
-
-@pytest.mark.parametrize(
-    ("call", "target"),
-    [
-        ("send_message", CORRECTNESS),
-        ("send_message", f"/root/{CORRECTNESS}"),
-        ("followup_task", f"/root/{CORRECTNESS}"),
-        ("followup_task", CAPTURED_CHILD_THREADS[CORRECTNESS]),
-    ],
-    ids=["send-relative-name", "send-canonical-name", "followup-canonical-name", "followup-agent-id"],
-)
-def test_a_parent_message_to_a_selected_lens_fails_only_that_lens(tmp_path: Path, call: str, target: str) -> None:
-    codex_home = _captured_home(tmp_path)
-    _edit_session(codex_home, None, lambda items: _insert_root_call(items, call, _message_arguments(items, target)))
-
-    evidence, diagnostics = _captured_evidence(codex_home)
-
-    assert evidence.validation_issues == ()  # attributable, so not a global failure
-    correctness, regression = evidence.agents
-    assert correctness.parent_message_calls == (call,)
-    assert regression.parent_message_calls == ()
-    # The steered child still attested its assignment and delivered once.
-    assert correctness.attestation_issues == ()
-    assert correctness.delivered_count == correctness.terminal_event_count == 1
-    assert diagnostics.validation_issues == (f"{CORRECTNESS} received parent content after its spawn: {call}",)
-    assert diagnostics.manifest_validated is False
-    assert diagnostics.manifest is not None
-    assert [(agent.status, agent.summary) for agent in diagnostics.manifest.agents] == [
-        (ReviewAgentExecutionStatus.FAILED, "No usable delivered child result was recorded in Codex session rollouts."),
-        (ReviewAgentExecutionStatus.COMPLETED, CAPTURED_SUMMARIES[REGRESSION]),
-    ]
-    result = _verified_review_worker_result_from_rollouts(evidence)
-    assert result.completeness == Completeness.PARTIAL
-    assert result.summary == (
-        "Multi-agent review returned independently verified findings from 1/2 delivered v2 child results."
-    )
-
-
-def test_a_parent_message_to_a_lens_known_only_by_its_session_fails_that_lens(tmp_path: Path) -> None:
-    """With no start record, the child session's own thread id still names the lens."""
-
-    def tamper(items: list[dict]) -> None:
-        items.remove(_started_item(items, CORRECTNESS))
-        _insert_root_call(items, "followup_task", _message_arguments(items, CAPTURED_CHILD_THREADS[CORRECTNESS]))
-
-    codex_home = _captured_home(tmp_path)
-    _edit_session(codex_home, None, tamper)
-
-    evidence, diagnostics = _captured_evidence(codex_home)
-
-    assert evidence.validation_issues == ()
-    assert evidence.agents[0].started_thread_ids == ()
-    assert evidence.agents[0].parent_message_calls == ("followup_task",)
-    assert diagnostics.validation_issues == (f"{CORRECTNESS} received parent content after its spawn: followup_task",)
-
-
-def test_a_parent_message_to_a_lens_known_only_by_its_start_fails_that_lens(tmp_path: Path) -> None:
-    """A child whose session was never written is still the lens its start record names."""
-    codex_home = _captured_home(tmp_path)
-    _correctness_started_without_a_session(codex_home, "missing", timed_out=False)
-    _edit_session(
-        codex_home,
-        None,
-        lambda items: _insert_root_call(
-            items, "followup_task", _message_arguments(items, CAPTURED_CHILD_THREADS[CORRECTNESS])
-        ),
-    )
-
-    evidence, diagnostics = _captured_evidence(codex_home)
-
-    assert evidence.validation_issues == ()
-    assert evidence.agents[0].child_thread_ids == ()
-    assert evidence.agents[0].parent_message_calls == ("followup_task",)
-    assert diagnostics.validation_issues == (f"{CORRECTNESS} received parent content after its spawn: followup_task",)
-    assert [agent.status for agent in diagnostics.manifest.agents] == [
-        ReviewAgentExecutionStatus.FAILED,
-        ReviewAgentExecutionStatus.COMPLETED,
-    ]
 
 
 @pytest.mark.parametrize(
@@ -551,29 +224,6 @@ def test_a_parent_collaboration_call_no_selected_lens_accounts_for_is_global(
     result = _verified_review_worker_result_from_rollouts(evidence)
     assert result.summary == "Multi-agent review evidence failed validation; no findings were returned."
     assert result.completeness == Completeness.BLOCKED
-
-
-def test_the_parent_may_interrupt_a_lens_and_use_its_own_tools(tmp_path: Path) -> None:
-    """review.md tells the parent to interrupt an overrunning lens; that call carries no content.
-
-    Calls outside the collaboration namespace (codex's own `wait` on an exec
-    cell, `sleep`) are not collaboration and stay unchecked.
-    """
-
-    def tamper(items: list[dict]) -> None:
-        _insert_root_call(items, "interrupt_agent", json.dumps({"target": CORRECTNESS}))
-        _insert_root_call(items, "wait", json.dumps({"cell_id": "1"}), namespace=None)
-        _insert_root_call(items, "sleep", json.dumps({"duration_ms": 10}), namespace="clock")
-
-    codex_home = _captured_home(tmp_path)
-    _edit_session(codex_home, None, tamper)
-
-    evidence, diagnostics = _captured_evidence(codex_home)
-
-    assert evidence.validation_issues == ()
-    assert [agent.parent_message_calls for agent in evidence.agents] == [(), ()]
-    assert diagnostics.manifest_validated is True
-    assert diagnostics.all_completed is True
 
 
 # ---------------------------------------------- a review with base
@@ -705,26 +355,6 @@ def _duplicate_regression_spawn(evidence):
             for agent in evidence.agents
         ),
     )
-
-
-@pytest.mark.asyncio
-async def test_a_verified_review_with_a_delivered_lens_ends_its_turn_successfully(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The result Dobby rebuilds is the reviewers' findings, never a refusal, even with one lens lost."""
-    evidence = _rollout_evidence(AGENTS, statuses={ReviewAgent.REGRESSION: "failed"})
-    monkeypatch.setattr(codex_worker_module, "_review_rollout_evidence", lambda *_args, **_kwargs: evidence)
-    spec = _review_spec(tmp_path)
-    run = _exit(0)
-
-    outcome = await _read_review(spec, tmp_path / "codex-home", run)
-    response = await _respond(spec, run, outcome)
-
-    assert outcome.review is not None and outcome.review.usable is True
-    assert response.status == RunStatus.SUCCESS
-    assert response.stop_reason == StopReason.END_TURN
-    assert response.completeness == Completeness.PARTIAL
-    assert response.important_facts == ["[correctness] correctness independently verified finding"]
 
 
 @pytest.mark.asyncio

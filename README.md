@@ -215,4 +215,4 @@ DOBBY_RUN_LIVE_V2=1 uv run pytest -n 0 -m live tests/test_live_codex_v2.py tests
 DOBBY_RUN_LIVE_GEMINI=1 uv run pytest -n 0 -m live tests/test_live_gemini.py
 ```
 
-Release and mutation-testing notes are in [docs/internals](https://github.com/Averyy/dobby-subagent-mcp/tree/main/docs/internals). Release tags must match `project.version` (`v0.2.0` for 0.2.0).
+Release and testing notes are in [docs/internals](https://github.com/Averyy/dobby-subagent-mcp/tree/main/docs/internals). Release tags must match `project.version` (`v0.2.0` for 0.2.0).

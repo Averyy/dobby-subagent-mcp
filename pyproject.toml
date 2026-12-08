@@ -48,11 +48,6 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-xdist>=3.8.0",
 ]
-# Only needed by scripts/mutation_test.py, which uses coverage to restrict
-# mutants to lines the suite actually executes.
-mutation = [
-    "coverage>=7.18",
-]
 
 [tool.ruff]
 target-version = "py312"
