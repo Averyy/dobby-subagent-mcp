@@ -1748,3 +1748,31 @@ async def test_cancel_run_cleans_up_a_run_that_ignores_its_cancellation(
     finally:
         release.set()
         await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_wait_on_several_runs_with_one_already_finished_leaves_only_the_others_pending(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    release = asyncio.Event()
+
+    class FakeRunner:
+        async def run_resolved(self, resolved: ResolvedInvocation, *, event_sink=None) -> ToolResponse:
+            name = resolved.artifacts.run_dir.name
+            if name == "slow":
+                await release.wait()
+            return _result(resolved, summary=name)
+
+    manager = BackgroundRunManager(FakeRunner())  # type: ignore[arg-type]
+    manager.start(_spec(repo_root, "quick"))
+    manager.start(_spec(repo_root, "slow"))
+    quick, slow = (manager._entries[manager._key(repo_root, name)] for name in ("quick", "slow"))
+    try:
+        await quick.task
+        lookup = await manager.wait(repo_root, task_id=None, task_ids=["quick", "slow"], timeout_seconds=5)
+    finally:
+        release.set()
+        await slow.task
+
+    assert lookup.result is not None and lookup.result.summary == "quick"
+    assert lookup.pending_task_ids == ["slow"]
