@@ -354,3 +354,29 @@ async def test_a_second_cancel_while_the_child_is_still_starting_changes_nothing
         await _assert_gone(pids)
     finally:
         _kill_leftovers(pidfile)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_a_timed_out_start_is_being_cleaned_up_reaches_the_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline passes first, then the caller gives up: the cancel is the answer, not the timeout."""
+    binary, pidfile = _hanging_binary(tmp_path, with_grandchild=True)
+    _slow_to_finish_starting(monkeypatch, 2.0)
+    _set_grace(monkeypatch, _ATTEMPTS[0][1])
+    try:
+        deadline = time.monotonic() + 1.0
+        task = asyncio.create_task(_snapshot_probe(binary, tmp_path, deadline))
+        pids = await _read_pids(pidfile, task)
+        assert pids is not None, "the probe ended before the fake started"
+        await asyncio.sleep(max(0.0, deadline + 0.3 - time.monotonic()))
+        assert not task.done()
+        task.cancel("caller-cancel")
+        await asyncio.sleep(0.1)
+        task.cancel("again")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("caller-cancel",)
+        await _assert_gone(pids)
+    finally:
+        _kill_leftovers(pidfile)
