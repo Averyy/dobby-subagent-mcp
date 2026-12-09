@@ -1,6 +1,6 @@
 # dobby-subagent-mcp
 
-Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.7). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
+Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.8). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
 
 Install: `uv tool install dobby-subagent-mcp`, or run `uvx dobby-subagent-mcp`. Needs Python 3.12+, `uv` and the CLI of each provider used, signed in: `codex-cli` >= 0.170.0 with file-based credentials or `CODEX_API_KEY`, or `agy` >= 1.5.24 (>= 1.5.25 for follow-ups). `CODEX_BINARY` / `AGY_BINARY` override the CLI paths.
 

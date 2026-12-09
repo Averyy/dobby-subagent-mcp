@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.8 - 2026-12-09
 
 - The `continue_run` description and `list_models`' `premium` field now say that a follow-up keeps its run's model and is never refused for it under low usage.
 
