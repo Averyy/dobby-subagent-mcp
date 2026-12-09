@@ -87,6 +87,31 @@ def test_unreadable_codex_replies_raise(account: dict, limits: dict, message: st
         parse_codex_usage(account, limits)
 
 
+@pytest.mark.parametrize(
+    "limits",
+    [
+        _limits(allowed=False),
+        _limits(reached="rate_limit_reached"),
+        _limits(primary={"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796515121}, allowed=None),
+        _limits(secondary={"usedPercent": 100, "windowDurationMins": 10080}, allowed=None),
+    ],
+)
+def test_codex_limit_is_used_up_when_the_backend_or_a_window_says_so(limits: dict) -> None:
+    assert parse_codex_usage(CHATGPT, limits).limit_reached is True
+
+
+@pytest.mark.parametrize("credits", [{"hasCredits": True, "unlimited": False}, {"hasCredits": False, "unlimited": True}])
+def test_credits_cover_a_used_up_codex_limit_but_not_the_premium_model(credits: dict) -> None:
+    """Credits are money: ordinary runs go on spending them, the model that spends them fastest does not."""
+    usage = parse_codex_usage(CHATGPT, _limits(allowed=False, reached="rate_limit_reached", credits=credits, primary={
+        "usedPercent": 100, "windowDurationMins": 300}))
+
+    assert usage.limit_reached is False
+    assert _service(usage).check(Provider.CODEX)  # goes ahead, warning that the window is empty
+    with pytest.raises(InvocationValidationError):
+        _service(usage).check(Provider.CODEX, premium_model="gpt-6.2-astra")
+
+
 # ---------------------------------------------------------------- agy
 
 AGY_USAGE = {
@@ -269,7 +294,9 @@ def test_check_refuses_a_used_up_limit_naming_when_each_spent_window_resets() ->
     )
 
 
-# ---------------------------------------------------------------- the server and runner
+def test_check_lets_a_run_go_ahead_when_usage_cannot_be_read() -> None:
+    """A failed reading never blocks a run, the premium model included: it warns instead."""
+    unread = _service(ProviderUsage(error="agy is not signed in", limit_reached=True))
 
-
-# ---------------------------------------------------------------- end to end
+    assert len(unread.check(Provider.GEMINI)) == 1
+    assert len(unread.check(Provider.GEMINI, premium_model="gemini-4-carbon")) == 1

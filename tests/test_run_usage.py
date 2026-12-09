@@ -27,9 +27,6 @@ def _tokens(input_tokens: int, cached: int, output: int, reasoning: int | None) 
     )
 
 
-# ---------------------------------------------------------------- shared helpers
-
-
 # ---------------------------------------------------------------- Codex
 
 

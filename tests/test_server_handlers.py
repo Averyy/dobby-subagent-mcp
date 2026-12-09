@@ -210,6 +210,15 @@ async def test_low_usage_refuses_the_premium_model_unless_allowed(tmp_path: Path
     assert any("allow_premium" in w for w in runner.calls[0]["warnings"])
     assert runner.calls[1]["warnings"] == []
 
+    # start_run is checked the same way, and hands off through prepare_async (the fake runner has no blocking prepare).
+    with pytest.raises(Exception, match="premium model"):
+        await tools["start_run"].run({**call, "tool": "build", "model": "gpt-6.2-astra"}, Context())
+    await tools["start_run"].run({**call, "tool": "build", "model": "gpt-6.2-sol"}, Context())
+    assert runner.calls[-1]["prepared"] and runner.calls[-1]["request"].model == "gpt-6.2-sol"
+
+    listed = await tools["list_models"].run({"provider": "codex"}, Context())
+    assert {m.model: m.premium for m in listed.providers[0].models} == {"gpt-6.2-sol": False, "gpt-6.2-astra": True}
+
     # continue_run takes no allow_premium, so a follow-up of a premium run must never be refused for its model.
     record = SimpleNamespace(
         tool=ToolName.BUILD, provider=Provider.CODEX, model="gpt-6.2-astra", reasoning_effort="medium",

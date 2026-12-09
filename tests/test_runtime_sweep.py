@@ -190,9 +190,6 @@ def test_process_table_parsing_skips_malformed_rows(monkeypatch: pytest.MonkeyPa
     assert ownership.process_table() == [(12, 12, "/bin/worker --settings /x"), (13, 12, "")]
 
 
-# ------------------------------------------------------- concurrent sweepers
-
-
 # ------------------------------------------------------- kept sessions
 
 

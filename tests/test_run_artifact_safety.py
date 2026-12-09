@@ -206,12 +206,6 @@ def test_a_run_directory_swapped_for_a_symlink_is_never_written_through(tmp_path
     assert "[Errno" not in str(raised.value)
 
 
-# ------------------------------------------------------------- get_run / list
-
-
-# ------------------------------------------------------------ other readers
-
-
 # ------------------------------------------------------------- whole runs
 
 

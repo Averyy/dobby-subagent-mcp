@@ -710,7 +710,7 @@ class ModelInfo(BaseModel):
         description=(
             "The provider's most capable model, which spends its usage limits fastest. Refused while any of "
             f"the provider's usage windows has under {PREMIUM_USAGE_PERCENT}% left, unless the call sets "
-            "allow_premium."
+            "allow_premium; a continue_run follow-up keeps its run's model and is never refused for it."
         ),
     )
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import time
 
 import pytest
 
@@ -51,12 +52,6 @@ def _head(repo: Path) -> str:
     return _git(repo, "rev-parse", "HEAD").strip()
 
 
-# ------------------------------------------------------------ the base parameter
-
-
-# ------------------------------------------------------------ resolve_commit
-
-
 # ------------------------------------------------------------ resolve_review_scope
 
 
@@ -64,9 +59,6 @@ def _head(repo: Path) -> str:
 def test_files_outside_the_root_are_refused_with_base(item: str) -> None:
     with pytest.raises(InvocationValidationError, match=f"With base, files must name paths inside repo_root: {item}"):
         rs._scope_paths(Path("/repo"), ["ok.py", item])
-
-
-# ------------------------------------------------------------ collect_review_scope
 
 
 # ------------------------------------------------------------ choosing patches
@@ -135,12 +127,6 @@ def test_a_section_that_cannot_be_parsed_names_no_path(section: bytes) -> None:
     assert rs._section_path(section) is None
 
 
-# ------------------------------------------------------------ running git bounded
-
-
-# ------------------------------------------------------------ hardening
-
-
 # ------------------------------------------------------------ the helper process
 
 
@@ -158,6 +144,23 @@ def test_the_helper_main_prints_one_line_for_a_runner_error(
 
     assert review_scope_worker.main(["--repo-root", str(repo), "--merge-base", _head(repo), "--path=base.txt"]) == 0
     assert rs.CollectedScope.model_validate_json(capsys.readouterr().out) == rs.CollectedScope()
+
+
+@pytest.mark.parametrize("module", ["json.py", "dobby_subagent_mcp/__init__.py"])
+async def test_the_scope_helper_never_imports_a_module_planted_in_the_repository(tmp_path: Path, module: str) -> None:
+    """With -m from the repository, Python would import these from it: the worker's code, unsandboxed."""
+    repo = _repo(tmp_path)
+    marker = tmp_path / "planted-code-ran"
+    planted = repo / module
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    head = _head(repo)
+    scope = ReviewScope(base="main", base_commit=head, merge_base=head, head_commit=head, paths=[])
+
+    collected = await rs.capture_review_scope_with_deadline(repo, scope, time.monotonic() + 60)
+
+    assert not marker.exists()
+    assert collected.untracked
 
 
 # ------------------------------------------------------------ finishing the scope
@@ -188,6 +191,3 @@ def test_too_many_files_is_an_error_naming_the_count(paths: list[str], under: st
         f"The change from {'m' * 40} to the working tree touches more than 1000 files{under}, more than a review "
         "with base covers; narrow it with files."
     )
-
-
-# ------------------------------------------------------------ writing the scope file

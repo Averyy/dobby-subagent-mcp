@@ -20,6 +20,7 @@ from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.models import (
     GEMINI_SESSIONS_DIRNAME,
+    FollowUp,
     RETAINED_SESSION_TTL_SECONDS,
     RETAINED_SESSIONS_DIRNAME,
     InvocationRequest,
@@ -161,12 +162,6 @@ def _age(path: Path, seconds: float) -> None:
     os.utime(path, (when, when), follow_symlinks=False)
 
 
-# ------------------------------------------------------------------ keeping
-
-
-# ------------------------------------------------------------------ eligibility
-
-
 # ------------------------------------------------------------------ loading
 
 
@@ -231,9 +226,6 @@ def test_restore_fails_closed(tmp_path: Path, base: Path, repo: Path, problem: s
     if problem == "file in the way":
         assert (home / "session_index.jsonl").read_text(encoding="utf-8") == "mine\n"
     assert not (home / "auth.json").exists()
-
-
-# ------------------------------------------------------------------ discarding
 
 
 # ------------------------------------------------------------------ sweeping
@@ -314,9 +306,6 @@ def test_a_session_that_was_removed_is_not_blamed_on_the_worker(tmp_path: Path, 
     assert _explained(repo) == MISSING_MESSAGE
 
 
-# ------------------------------------------------------------------ follow-up identity
-
-
 # ------------------------------------------------------------------ the shared lock's wait
 
 
@@ -342,13 +331,13 @@ def test_restore_gives_up_once_the_wait_is_spent(
     assert taken == pytest.approx(pauses)
 
 
-# ------------------------------------------------------------------ the sweep's grace
+# ------------------------------------------------------------------ keeping
 
 
-# ------------------------------------------------------------------ private trees
-
-
-# ------------------------------------------------------------------ an agy conversation
-
-
-# ------------------------------------------------------------------ explaining a Gemini run that was not kept
+def test_a_codex_record_never_names_a_workspace(tmp_path: Path, base: Path, repo: Path) -> None:
+    """An older server that reads a Codex store deletes a record with a field it does not know."""
+    follow_up = _spec(repo).model_copy(
+        update={"follow_up": FollowUp(parent_task_id="run-0", session_id=SESSION, workspace_task_id="run-0")}
+    )
+    retained_sessions.retain(follow_up, SESSION, _runtime(tmp_path), clock=lambda: NOW)
+    assert "workspace_task_id" not in json.loads((_store(base) / "session.json").read_text(encoding="utf-8"))

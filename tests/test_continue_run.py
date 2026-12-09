@@ -146,12 +146,6 @@ async def test_continue_run_forks_the_kept_session_in_a_new_background_run(world
     assert parent_lookup.parent_task_id is None and parent_lookup.continuable_until is not None
 
 
-# ------------------------------------------------------------------ refusals
-
-
-# ------------------------------------------------------------------ what a follow-up can continue
-
-
 # ------------------------------------------------------------------ cancellation while keeping
 
 
@@ -178,6 +172,3 @@ async def test_a_cancel_waits_for_the_thread_then_runs_its_cleanup() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished == ["thread", "cleanup"]
-
-
-# ------------------------------------------------------------------ helpers

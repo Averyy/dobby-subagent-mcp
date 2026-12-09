@@ -197,6 +197,3 @@ def test_startup_loads_catalogs_concurrently() -> None:
     described = service.describe_at_startup(5.0)
 
     assert described == "codex: codex-m (suggested) [medium]\ngemini: gemini-m (suggested) [medium]"
-
-
-# ------------------------------------------------------------- list_models

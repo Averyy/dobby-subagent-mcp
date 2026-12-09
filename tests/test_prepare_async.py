@@ -9,7 +9,9 @@ cancel while they run leaves no run directory behind.
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -74,3 +76,70 @@ async def test_a_refused_request_creates_no_run_directory(repo: Path) -> None:
         await runner.prepare_async(ToolName.REVIEW, _request(repo, base="no-such-branch"))
 
     assert _runs(repo) == []
+
+
+class _Gate:
+    """A ``check_request`` that waits for the test: which thread ran it."""
+
+    def __init__(self, runner: DobbyRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.thread: int | None = None
+        real = runner.check_request
+
+        def gated(*args, **kwargs):  # type: ignore[no-untyped-def]
+            self.thread = threading.get_ident()
+            self.entered.set()
+            self.release.wait(30)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(runner, "check_request", gated)
+
+
+@pytest.mark.asyncio
+async def test_the_checks_run_in_a_thread_and_nothing_exists_until_they_are_done(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git's lookups can take seconds; on the loop they would stall every other run's progress and wait_run."""
+    runner = _runner()
+    gate = _Gate(runner, monkeypatch)
+    task = asyncio.create_task(runner.prepare_async(ToolName.PLAN, _request(repo), warnings=["careful"]))
+
+    assert await asyncio.to_thread(gate.entered.wait, 30)
+    assert gate.thread != threading.get_ident()
+    assert not task.done()
+    assert _runs(repo) == []
+
+    gate.release.set()
+    spec = await asyncio.wait_for(task, 30)
+
+    assert [path.name for path in _runs(repo)] == [spec.artifacts.run_dir.name]
+
+
+@pytest.mark.asyncio
+async def test_the_base_and_the_start_point_are_resolved_in_a_thread(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lookups that can take seconds are the ones that must stay off the loop."""
+    runner = _runner()
+    seen: dict[str, int] = {}
+    real_scope = runner_module.resolve_review_scope
+    real_start = runner_module.resolve_start_commit
+
+    def scope(*args, **kwargs):  # type: ignore[no-untyped-def]
+        seen["scope"] = threading.get_ident()
+        return real_scope(*args, **kwargs)
+
+    def start(*args, **kwargs):  # type: ignore[no-untyped-def]
+        seen["start"] = threading.get_ident()
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "resolve_review_scope", scope)
+    monkeypatch.setattr(runner_module, "resolve_start_commit", start)
+    head = _git(repo, "rev-parse", "HEAD")
+
+    reviewed = await runner.prepare_async(ToolName.REVIEW, _request(repo, base="HEAD"))
+    built = await runner.prepare_async(ToolName.BUILD, _request(repo, isolation="worktree", start_point="HEAD"))
+
+    assert set(seen) == {"scope", "start"}
+    assert threading.get_ident() not in seen.values()
+    assert reviewed.review_scope is not None and reviewed.review_scope.merge_base == head
+    assert built.isolation is not None and built.isolation.start_commit == head

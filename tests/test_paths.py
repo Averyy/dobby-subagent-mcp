@@ -2,8 +2,11 @@ from pathlib import Path
 
 import pytest
 
+from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES
 from dobby_subagent_mcp.paths import (
     PathResolutionError,
+    mcp_server_is_enabled,
+    read_repo_codex_config,
     resolve_extra_roots,
     reverse_engineer_default_writable_roots,
 )
@@ -58,3 +61,18 @@ def test_ghidra_writable_roots_come_from_the_users_config_never_the_repositorys(
     _no_live_ghidra_sockets(tmp_path, monkeypatch)
 
     assert reverse_engineer_default_writable_roots() == [users_helper.resolve()]
+
+
+def test_an_oversized_repository_codex_config_is_left_unread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker can write the repository's config, so Dobby reads at most CONFIG_MAX_BYTES of it."""
+    _codex_home_with(tmp_path, monkeypatch, None)
+    repo_root = tmp_path / "repo"
+    (repo_root / ".codex").mkdir(parents=True)
+    with (repo_root / ".codex" / "config.toml").open("wb") as handle:
+        handle.write(b'[mcp_servers.fetchaller]\ncommand = "fetchaller"\n')
+        handle.truncate(CONFIG_MAX_BYTES + 1)
+
+    read = read_repo_codex_config(repo_root)
+
+    assert read.data is None and read.too_large is True
+    assert mcp_server_is_enabled("fetchaller", repo_root=repo_root) is False

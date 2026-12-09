@@ -61,12 +61,6 @@ def _resumed(*events: dict) -> str:
     return _stream(_init(), _step(7), *events)
 
 
-# ------------------------------------------------------------------ which conversation a stream names
-
-
-# ------------------------------------------------------------------ a fresh run is judged as before
-
-
 # ------------------------------------------------------------------ hazard 1: a stale structured_output
 
 
@@ -95,9 +89,6 @@ def test_a_follow_up_never_takes_the_continued_runs_answer_for_its_own(response:
         "agy returned no output matching the worker schema",
         StopReason.ERROR,
     )
-
-
-# ------------------------------------------------------------------ hazard 2: a conversation's cumulative usage
 
 
 # ------------------------------------------------------------------ a silent cold start
@@ -142,18 +133,3 @@ def test_a_follow_up_in_another_conversation_than_the_one_it_continued_fails(
     assert outcome.worker_result is None
     assert (outcome.error, outcome.stop_reason) == (message, StopReason.ERROR)
     assert outcome.conversation_id is None
-
-
-# ------------------------------------------------------------------ launching a resume
-
-
-# ------------------------------------------------------------------ where a resumed conversation runs commands
-
-
-# ------------------------------------------------------------------ the restored database
-
-
-# ------------------------------------------------------------------ the oldest agy that can resume
-
-
-# ------------------------------------------------------------------ what the worker reports for retention

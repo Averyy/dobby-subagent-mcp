@@ -948,9 +948,6 @@ def test_reverse_engineer_default_writable_roots_fall_back_to_macos_socket_scan(
 # whether a record becomes evidence. Relaxing one to `or` admits a malformed
 # record as a spawn, a start, or a delivery that never happened, which then
 # feeds the per-lens counts the integrity verdict is built from.
-# ---------------------------------------------------------------------------
-
-
 # ------------------------------------------------------------ review with base
 
 

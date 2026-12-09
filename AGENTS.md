@@ -33,7 +33,7 @@ Most of these rules come from a real failure or a security review. Read the file
 - Never make the target repository `agy`'s working directory or `--add-dir`, never pass `--dangerously-skip-permissions`, and keep `"agentMode": ""` in every run's settings.
 - Never launch a worker with MCP servers Dobby could not list and turn off.
 - Never send Codex's `account/rateLimitResetCredit/consume`: it spends the user's limit resets.
-- A handler on the event loop calls `runner.prepare_async`; a new refusal goes in `check_request`, before anything is created.
+- A handler on the event loop calls `runner.prepare_async`; a new refusal goes in `check_request`, before anything is created. The usage-limit refusals (a used-up limit, a premium model under low usage) are the exception: `UsageService.check`, called from `server._launchable`, also before anything is created.
 - The private runtime base stays outside system temp, runtimes are never adopted, and cleanup never follows the keychain link.
 - A new field in a kept session record never reaches `.sessions`: older servers delete records they cannot read.
 

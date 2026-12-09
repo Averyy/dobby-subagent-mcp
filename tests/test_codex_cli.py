@@ -152,9 +152,16 @@ def test_read_only_tool_maps_to_read_only_sandbox(tmp_path: Path) -> None:
 def test_codex_write_roots_are_the_profile_s_roots_and_tmp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: ToolName, danger: bool, excluded: bool, expected_temp: bool
 ) -> None:
-    """What detection compares: the user's own writable roots and /tmp too, which `--add-dir` and `:workspace` grant."""
+    """What detection compares: the user's own writable roots and /tmp too, which `--add-dir` and `:workspace` grant.
+
+    A worker can write the repository's .codex/config.toml, so its writable_roots never count."""
     monkeypatch.setattr(command_module, "SLASH_TMP", Path("/tmp"))
     spec = make_spec(tmp_path, tool, danger=danger)
+    planted = (tmp_path / "planted-root").resolve()
+    (spec.repo_root / ".codex").mkdir()
+    (spec.repo_root / ".codex" / "config.toml").write_text(
+        f'[sandbox_workspace_write]\nwritable_roots = ["{planted}"]\n', encoding="utf-8"
+    )
     users_root = (tmp_path / "users-root").resolve()
     home_config = tmp_path / "config.toml"
     home_config.write_text(
@@ -372,6 +379,3 @@ def test_orchestrated_review_fails_closed_without_out_of_band_assignments(
             },
             review_agent_config_dir=tmp_path / "child-agents",
         )
-
-
-# ------------------------------------------------------------------ continue_run follow-ups

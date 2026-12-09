@@ -32,6 +32,7 @@ from dobby_subagent_mcp.models import (
     ToolName,
 )
 from dobby_subagent_mcp.paths import create_run_artifacts
+from dobby_subagent_mcp.prompts import RenderedPrompt
 from dobby_subagent_mcp.server import create_runner
 
 
@@ -159,6 +160,12 @@ def test_the_repository_is_never_the_workspace(tmp_path: Path, user_home: Path) 
     assert "--dangerously-skip-permissions" not in command.argv
     assert command.argv[command.argv.index("--model") + 1] == "gemini-test"
     assert command.argv[command.argv.index("--effort") + 1] == "medium"
+    # agy starts a workspace's MCP servers outside its sandbox, so it never runs from the repository.
+    schema = tmp_path / "worker.schema.json"
+    schema.write_text("{}", encoding="utf-8")
+    worker = gemini_worker_module.GeminiWorker("agy", schema, tmp_path)
+    plan = worker.launch(spec, runtime, RenderedPrompt("p", {}, {}), "p")
+    assert Path(plan.cwd) == runtime.agy_directory and repo not in Path(plan.cwd).resolve().parents
 
 
 def _notes(tmp_path: Path) -> Path:
@@ -288,9 +295,6 @@ async def test_session_worker_timeout_kills_process_group_before_draining(tmp_pa
     # whole group before draining ends the run this soon.
     assert elapsed < timeout + 3.0
     await _assert_gone(grandchild_pid)
-
-
-# ------------------------------------------------------------------ Item 4: private runtime
 
 
 # ------------------------------------------------------------------ Item 5: Ghidra activity & MCP titles
@@ -451,20 +455,8 @@ def test_gemini_ghidra_activity_is_structural_only() -> None:
     assert helper_calls == ["decompile_function"]
 
 
-# ------------------------------------------------------------------ Item 6: exit status & violations
-
-
-# ------------------------------------------------------------------ Item 7: provider-aware messages
-
-
 # ------------------------------------------------------------------ Item 8: ensure_agy_ready
 
 
 # Cancellation and timeout reaping of the real `agy --version` child is
 # covered in tests/test_subprocess_cancellation.py.
-
-
-# ------------------------------------------------------------------ Item 9: post-run parity
-
-
-# ------------------------------------------------------------------ stalls

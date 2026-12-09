@@ -139,9 +139,6 @@ def _isolated(repo: Path, **extra) -> InvocationRequest:
     return _request(repo, isolation="worktree", **extra)
 
 
-# ------------------------------------------------------------------ the git version gate
-
-
 # ------------------------------------------------------------------ start points
 
 
@@ -149,12 +146,6 @@ def _isolated(repo: Path, **extra) -> InvocationRequest:
 def test_a_start_point_that_is_no_revision_is_refused(given: str) -> None:
     with pytest.raises(ValidationError, match="start_point"):
         InvocationRequest(repo_root="/r", prompt="p", start_point=given)
-
-
-# ------------------------------------------------------------------ creating the worktree
-
-
-# ------------------------------------------------------------------ removing it
 
 
 # ------------------------------------------------------------------ the commands it tells the caller to run
@@ -176,9 +167,6 @@ def test_the_cleanup_commands_quote_a_path_with_spaces(tmp_path: Path) -> None:
     assert f"`git worktree remove --force {quoted}` and `git update-ref -d refs/heads/{isolation.branch}`" in next_step
     assert f"Dobby kept the worktree {worktree} and branch {isolation.branch}: " in warning
     assert f"with `git worktree remove --force {quoted}` and `git update-ref -d refs/heads/{isolation.branch}`." in warning
-
-
-# ------------------------------------------------------------------ the overlap check
 
 
 # ------------------------------------------------------------------ runs

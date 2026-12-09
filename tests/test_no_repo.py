@@ -29,24 +29,6 @@ def _base() -> Path:
     return paths_module.private_runtime_base()
 
 
-# ------------------------------------------------------------------ choosing it
-
-
-# ------------------------------------------------------------------ what it refuses
-
-
-# ------------------------------------------------------------------ what a run is
-
-
-# ------------------------------------------------------------------ results
-
-
-# ------------------------------------------------------------------ lookups
-
-
-# ------------------------------------------------------------------ follow-ups
-
-
 # ------------------------------------------------------------------ the records sweep
 
 
@@ -112,6 +94,3 @@ def test_the_startup_sweep_removes_old_records_and_logs_its_own_failure(
     monkeypatch.setattr(no_repo_runs, "sweep", explode)
     ownership.start_startup_sweep(base, logger=logger).join(timeout=30)
     assert any(entry.exc_info and "records boom" in str(entry.exc_info[1]) for entry in records)
-
-
-# ------------------------------------------------------------------ the real stdio server

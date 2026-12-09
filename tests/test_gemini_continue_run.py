@@ -182,24 +182,3 @@ async def test_continue_run_resumes_the_conversation_in_a_new_background_run(wor
     assert _conversation(handle.task_id)["turns"] == 2 and _conversation(parent)["turns"] == 1
     parent_lookup = await world.call("get_run", {"repo_root": str(world.repo), "task_id": parent})
     assert parent_lookup.parent_task_id is None and parent_lookup.continuable_until is not None
-
-
-# ------------------------------------------------------------------ everything else is worked out again
-
-
-# ------------------------------------------------------------------ the directory a resumed conversation runs in
-
-
-# ------------------------------------------------------------------ hazard 1: a denial in a follow-up
-
-
-# ------------------------------------------------------------------ a silent cold start
-
-
-# ------------------------------------------------------------------ before launch
-
-
-# ------------------------------------------------------------------ what is never kept
-
-
-# ------------------------------------------------------------------ the real stdio server (macOS, like the stop tests)

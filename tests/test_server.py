@@ -61,6 +61,3 @@ async def test_an_invalid_base_is_a_tool_error(tmp_path: Path) -> None:
              "model": "test-model", "base": "--output=/tmp/x"},
             Context(),
         )
-
-
-# ------------------------------------------------------------ second opinion

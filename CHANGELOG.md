@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- The `continue_run` description and `list_models`' `premium` field now say that a follow-up keeps its run's model and is never refused for it under low usage.
+
 ## 0.2.7 - 2026-12-09
 
 - Each provider's premium model (`gpt-6.2-astra`, `gemini-4-carbon`) is marked `premium` in `list_models`. While any of the provider's usage windows has under 25% left, a call for it is refused before it starts, naming the cheaper models, unless it sets the new `allow_premium` parameter. `continue_run` follow-ups are never refused for their model.
