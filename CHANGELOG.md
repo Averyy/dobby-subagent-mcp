@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.2.7 - 2026-12-09
 
 - Each provider's premium model (`gpt-6.2-astra`, `gemini-4-carbon`) is marked `premium` in `list_models`. While any of the provider's usage windows has under 25% left, a call for it is refused before it starts, naming the cheaper models, unless it sets the new `allow_premium` parameter. `continue_run` follow-ups are never refused for their model.
 - `list_models` never suggests a premium model while the provider offers another, even when your Codex config or `agy` settings name it: the first model listed that is not premium is suggested instead.
