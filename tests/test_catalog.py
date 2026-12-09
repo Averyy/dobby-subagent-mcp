@@ -70,12 +70,12 @@ def test_each_model_says_what_it_is_for() -> None:
     gemini_catalog = parse_gemini_catalog(GEMINI_TEXT + "gemini-4-boron-low\tGemini 4 Boron (Low)\n")
 
     assert codex.startswith(
-        "codex: gpt-6.2-sol (suggested) [medium]: Fast, go-to model for coding and everyday work; gpt-6.2-astra [medium]: "
+        "codex: gpt-6.2-sol (suggested) [medium]: Fast, go-to model for coding and everyday work; gpt-6.2-astra (premium) [medium]: "
     )
     assert codex.endswith("gpt-6-luna [medium]: Fast and affordable model for easier tasks")
     assert gemini_catalog.describe() == (
         "gemini: gemini-4-neon (suggested) [low, high]: Deeper reasoning than Hydrogen and faster than Carbon, for "
-        "complex work such as multi-file refactoring and repository-wide debugging; gemini-4-carbon [medium]: "
+        "complex work such as multi-file refactoring and repository-wide debugging; gemini-4-carbon (premium) [medium]: "
         "Slowest and most thorough, for long, deep work such as security audits and deep research, "
         "or when Neon gets stuck; gemini-4-boron [low]"
     )
@@ -83,6 +83,16 @@ def test_each_model_says_what_it_is_for() -> None:
     # A model with no purpose gets no separator, whatever its description.
     bare = Catalog(Provider.CODEX, (ModelOption("m", ("low",), "M"), ModelOption("n", ("low",), "N.", "N.")), "m")
     assert bare.describe() == "codex: m (suggested) [low]; n [low]: N"
+
+
+def test_a_premium_model_is_never_suggested() -> None:
+    """Callers use the suggested model for most work, so a premium model in the user's
+    settings, or first in the catalog, gives way to the first cheaper one."""
+    assert parse_codex_catalog(_versioned_codex_payload(), "gpt-6.2-astra").suggested_model == "gpt-6.2-sol"
+    assert parse_codex_catalog(_versioned_codex_payload(), "gpt-6-luna").suggested_model == "gpt-6-luna"
+    assert parse_gemini_catalog(GEMINI_TEXT, "Gemini 4 Carbon (Medium)").suggested_model == "gemini-4-neon"
+    carbon_first = "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n" + GEMINI_TEXT
+    assert parse_gemini_catalog(carbon_first).suggested_model == "gemini-4-neon"
 
 
 def test_a_fifo_in_place_of_either_providers_settings_never_blocks_the_suggestion(

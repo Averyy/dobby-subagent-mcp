@@ -13,7 +13,7 @@ Dobby carries no model list. Options are read live, cached for 10 minutes, and r
 | Source | `codex debug models` | `agy models` |
 | `model` | catalog slug | family, such as `gemini-4-neon` (the effort suffix is `reasoning_effort`) |
 | Not offered | hidden entries, older models and the `ultra` effort | non-Gemini models, orchestrators and older models |
-| Suggested | the model in your Codex config, else the catalog's first | the model in your `agy` settings, else the first listed |
+| Suggested | the model in your Codex config, else the catalog's first; never the premium model while another is offered | the model in your `agy` settings, else the first listed; never the premium model while another is offered |
 
 Only the newest models are offered. A model is older when the same catalog lists a newer version of it (`gpt-6.1-sol` beside `gpt-6.2-sol`), or a newer major version under the same prefix (`gpt-5.6-luna` beside any `gpt-6`), or when Codex itself describes it as legacy or previous-generation. Asking for an older model fails with the current options, and an older model in your own settings is never suggested. Each option says what the model is for: Codex's own description, or for Gemini, whose catalog gives only names, a one-line note from Google's model guide. A Gemini model the guide does not cover is listed without one.
 
@@ -25,6 +25,8 @@ Which to pick, as of December 2026, following OpenAI's and Google's own guidance
 
 - **Codex:** `gpt-6.2-sol` for everyday coding, pull request review and revising code after feedback; `gpt-6.2-astra` for the hardest work, such as tracing a bug across services or a research question across sources.
 - **Gemini:** `gemini-4-hydrogen`, the fastest and cheapest, for everyday coding and routine edits; `gemini-4-neon` for complex work such as multi-file refactoring and repository-wide debugging; `gemini-4-carbon`, the slowest, for long, deep work such as security audits and deep research, or when Neon gets stuck.
+
+Each provider's premium model, its most capable and the one that spends usage fastest, is marked `premium` in `list_models` and `(premium)` in the options Dobby lists: the `astra` line for Codex and the `carbon` line for Gemini, so a new version of either is covered. Callers are told to use the suggested model for most work, a faster, cheaper one for routine edits, and the premium one only for the hardest work or after a cheaper model fell short. The premium model is never suggested while another is offered, even when your own settings name it. See [Usage limits](#usage-limits) for when it is refused.
 
 Which effort level: higher levels reason longer, so they are slower and use more quota. `low` suits quick, well-scoped tasks; `medium`, Dobby's default outside `review`, balances speed and depth for everyday work; `high`, the `review` default, suits multi-step work, tracing logic across files, and reviews or security checks (OpenAI recommends it for reviewer agents, and it is Google's default for Neon and Hydrogen); `xhigh` is for hard problems where `high` falls short; Codex's `max` gives the single hardest task the most reasoning, which most tasks do not need.
 
@@ -38,7 +40,7 @@ Both providers meter usage in a 5-hour window and a weekly window. `list_models`
 | Used up | the backend withholds ordinary usage, names a reached limit, or a window is fully used, unless credits cover it | a window with nothing left |
 | No reading | an API-key sign-in, or a model provider that does not use Codex's sign-in (`usage` is null) | off macOS |
 
-Before every worker call and `start_run`, Dobby checks the chosen provider. A used-up limit refuses the call before any worker starts, naming when each spent window resets, so the caller can switch provider or wait. A window under 10% left lets the run go ahead with a warning in its response. A reading that fails never blocks a run: the run goes ahead with a warning that its limits went unchecked. Dobby never spends Codex's free limit resets.
+Before every worker call and `start_run`, Dobby checks the chosen provider. A used-up limit refuses the call before any worker starts, naming when each spent window resets, so the caller can switch provider or wait. A window under 10% left lets the run go ahead with a warning in its response. While any window has under 25% left, a call for the provider's premium model is refused too, naming how much is left and the models to use instead, unless it sets `allow_premium=true`, which callers should do only when the user asked for that model or a cheaper one already fell short; such a run carries a warning that it ran on the override. Credits that cover a used-up Codex window do not lift this refusal, since the premium model would spend them fastest. A `continue_run` follow-up keeps the model of the run it continues and is never refused for it. A reading that fails never blocks a run: the run goes ahead with a warning that its limits went unchecked. Dobby never spends Codex's free limit resets.
 
 ### What a run used
 

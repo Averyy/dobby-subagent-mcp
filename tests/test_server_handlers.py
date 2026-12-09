@@ -9,18 +9,24 @@ which is how a fix to `_build_event_sink` shipped with no regression test.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp.catalog import Catalog, CatalogService, ModelOption
 from dobby_subagent_mcp.models import (
     AsyncRunHandle,
+    Provider,
+    ProviderUsage,
     RunListResponse,
     RunLookupResponse,
     ToolName,
     ToolResponse,
+    UsageWindow,
 )
+from dobby_subagent_mcp.usage import UsageService
 
 
 def _response(tool: ToolName) -> ToolResponse:
@@ -97,6 +103,10 @@ class _RecordingBackground:
 
 @pytest.fixture
 def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    return _wire(tmp_path, monkeypatch)
+
+
+def _wire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import subprocess
 
     repo = tmp_path / "repo"
@@ -171,3 +181,42 @@ async def test_omitting_danger_keeps_every_mutating_tool_sandboxed(wired) -> Non
     runner.calls.clear()
     await tools["validate"].run({"provider": "codex", "model": "test-model", "prompt": "p", "repo_root": str(repo)}, Context())
     assert runner.calls[0]["request"].danger is False
+
+
+@pytest.mark.asyncio
+async def test_low_usage_refuses_the_premium_model_unless_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under 25% left, a premium request is refused naming the cheaper model; allow_premium runs it anyway."""
+    from mcp.server.mcpserver import Context
+
+    options = tuple(ModelOption(m, ("medium",), m) for m in ("gpt-6.2-sol", "gpt-6.2-astra"))
+    monkeypatch.setattr(
+        server_module,
+        "create_catalogs",
+        lambda: CatalogService({Provider.CODEX: lambda: Catalog(Provider.CODEX, options, "gpt-6.2-sol")}),
+    )
+    low = ProviderUsage(windows=[UsageWindow(window="5h", remaining_percent=20), UsageWindow(window="weekly", remaining_percent=60)])
+    monkeypatch.setattr(server_module, "create_usage", lambda: UsageService({Provider.CODEX: lambda: low}))
+    _server, tools, runner, _bg, repo = _wire(tmp_path, monkeypatch)
+    call = {"provider": "codex", "prompt": "p", "repo_root": str(repo)}
+
+    with pytest.raises(Exception) as refused:
+        await tools["build"].run({**call, "model": "gpt-6.2-astra"}, Context())
+    assert "gpt-6.2-sol" in str(refused.value)
+    assert runner.calls == []
+
+    await tools["build"].run({**call, "model": "gpt-6.2-astra", "allow_premium": True}, Context())
+    await tools["build"].run({**call, "model": "gpt-6.2-sol"}, Context())
+    assert [c["request"].model for c in runner.calls] == ["gpt-6.2-astra", "gpt-6.2-sol"]
+    assert any("allow_premium" in w for w in runner.calls[0]["warnings"])
+    assert runner.calls[1]["warnings"] == []
+
+    # continue_run takes no allow_premium, so a follow-up of a premium run must never be refused for its model.
+    record = SimpleNamespace(
+        tool=ToolName.BUILD, provider=Provider.CODEX, model="gpt-6.2-astra", reasoning_effort="medium",
+        session_id="01a23fbb-30f2-7521-92ee-7886ceb2d80f", extra_roots=[], agents=[], usage=None, workspace_task_id=None, files=None,
+    )
+    monkeypatch.setattr(server_module.retained_sessions, "load_or_explain", lambda *_a, **_k: record)
+    monkeypatch.setattr(server_module.retained_sessions, "sweep_quietly", lambda: None)
+    await tools["continue_run"].run({"repo_root": str(repo), "task_id": "t0", "prompt": "more"}, Context())
+    assert runner.calls[-1]["follow_up"] is not None
+    assert runner.calls[-1]["request"].model == "gpt-6.2-astra"

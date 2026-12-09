@@ -4,7 +4,8 @@ Dobby carries no model list. Every model and effort level comes from the CLI
 that will run it, so a new release needs no Dobby change. Only the newest
 models are offered: one the same catalog lists in a newer version, or that the
 CLI itself calls legacy or previous-generation, is not. The "suggested" model
-comes from the user's own CLI settings, falling back to the catalog's ordering.
+comes from the user's own CLI settings, falling back to the catalog's ordering,
+and is never the premium model while another is offered.
 """
 
 from __future__ import annotations
@@ -62,6 +63,27 @@ _GEMINI_MODEL_PURPOSES = {
         "deep research, or when Neon gets stuck."
     ),
 }
+# Each provider's premium model line: its most capable model, which spends the
+# usage limits fastest. Named by line, so a new version (gpt-6.3-astra) is
+# covered; a line renamed in a new generation is not premium until named here.
+_PREMIUM_LINES = {Provider.CODEX: frozenset({"astra"}), Provider.GEMINI: frozenset({"carbon"})}
+
+
+def is_premium(provider: Provider, model: str) -> bool:
+    """Whether ``model`` is ``provider``'s premium model, which low usage refuses."""
+    match = _VERSIONED_SLUG_RE.match(model)
+    return match is not None and match["line"] in _PREMIUM_LINES.get(provider, frozenset())
+
+
+def _suggested(provider: Provider, options: tuple[ModelOption, ...], configured: str | None) -> str:
+    """The user's configured model, else the first listed; a premium one only when nothing else is offered.
+
+    Callers are told to use the suggested model for most work, so suggesting
+    the premium model would spend usage fastest on routine runs.
+    """
+    names = [option.model for option in options]
+    candidates = [name for name in names if not is_premium(provider, name)] or names
+    return configured if configured in candidates else candidates[0]
 
 
 class CatalogError(RuntimeError):
@@ -89,10 +111,17 @@ class Catalog:
     def find(self, model: str) -> ModelOption | None:
         return next((option for option in self.models if option.model == model), None)
 
+    def non_premium_models(self) -> list[str]:
+        """The models low usage never refuses, the suggested one first."""
+        names = [option.model for option in self.models if not is_premium(self.provider, option.model)]
+        return sorted(names, key=lambda name: name != self.suggested_model)
+
     def describe(self) -> str:
         parts = []
         for option in self.models:
             marker = " (suggested)" if option.model == self.suggested_model else ""
+            if is_premium(self.provider, option.model):
+                marker += " (premium)"
             purpose = f": {option.purpose.rstrip('.')}" if option.purpose else ""
             parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]{purpose}")
         return f"{self.provider.value}: " + "; ".join(parts)
@@ -182,9 +211,7 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
         option.model for option in options if option.description.lower().startswith(_OLDER_MODEL_DESCRIPTIONS)
     }
     options, older_models = _newest(options, older)
-    names = {option.model for option in options}
-    suggested = configured_model if configured_model in names else options[0].model
-    return Catalog(Provider.CODEX, options, suggested, older_models)
+    return Catalog(Provider.CODEX, options, _suggested(Provider.CODEX, options, configured_model), older_models)
 
 
 def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> Catalog:
@@ -229,8 +256,7 @@ def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> C
         _replaced_by_newer(efforts),
     )
     configured = label_families.get(configured_label or "")
-    suggested = configured if configured in {option.model for option in options} else options[0].model
-    return Catalog(Provider.GEMINI, options, suggested, older_models)
+    return Catalog(Provider.GEMINI, options, _suggested(Provider.GEMINI, options, configured), older_models)
 
 
 def _configured_codex_model() -> str | None:

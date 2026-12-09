@@ -18,6 +18,7 @@ from dobby_subagent_mcp.catalog import (
     STARTUP_CATALOG_TIMEOUT_SECONDS,
     CatalogError,
     CatalogService,
+    is_premium,
     load_codex_catalog,
     load_gemini_catalog,
 )
@@ -57,7 +58,13 @@ from dobby_subagent_mcp.paths import PathResolutionError, resolve_caller_root
 from dobby_subagent_mcp.review_agents import review_agent_assets_root, review_uses_orchestrator
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.runner import DobbyRunner
-from dobby_subagent_mcp.usage import LOW_USAGE_PERCENT, UsageService, load_codex_usage, load_gemini_usage
+from dobby_subagent_mcp.usage import (
+    LOW_USAGE_PERCENT,
+    PREMIUM_USAGE_PERCENT,
+    UsageService,
+    load_codex_usage,
+    load_gemini_usage,
+)
 from dobby_subagent_mcp.shutdown import serve_stdio
 
 
@@ -327,9 +334,26 @@ ModelParam = Annotated[
         description=(
             "REQUIRED. A model ID from the chosen provider's live catalog (for gemini, the model family without "
             "an effort suffix). There is no default. Call list_models for current IDs, the suggested one, and "
-            "what each is for. Start with the suggested model; pick the provider's most capable model for the "
-            "hardest work (tracing a bug across services, security review, deep research) and its fastest for "
-            "routine edits. Only the newest models are offered."
+            "what each is for. Use the suggested model for most work, builds, reviews and plans included, and a "
+            "faster, cheaper one for routine edits. The suggested model is never the premium one while another "
+            "is offered. The premium model (marked in "
+            "list_models) spends usage fastest: pick it only for the hardest work (tracing a bug across "
+            "services, a security review, deep research) or after a cheaper model fell short, never because a "
+            "brief asks for the best or strongest. While any of the provider's usage windows has under "
+            f"{PREMIUM_USAGE_PERCENT}% left, the premium model is refused unless allow_premium is set. Only the "
+            "newest models are offered."
+        )
+    ),
+]
+
+AllowPremiumParam = Annotated[
+    bool,
+    Field(
+        description=(
+            "Run the provider's premium model (marked in list_models) even though one of its usage windows has "
+            f"under {PREMIUM_USAGE_PERCENT}% left. Set it only when the user asked for that model or a cheaper "
+            "model already fell short on this task; otherwise pick a model that is not premium. Has no effect "
+            "on other models or with more usage left."
         )
     ),
 ]
@@ -598,6 +622,14 @@ def _build_wait_event_sink(ctx: Context | None):
     return sink
 
 
+def _non_premium_models(catalogs: CatalogService, provider: Provider) -> list[str]:
+    """What a premium request refused for low usage can use instead; empty when the catalog is unreadable."""
+    try:
+        return catalogs.get(provider).non_premium_models()
+    except CatalogError:
+        return []
+
+
 def _list_models(
     catalogs: CatalogService, usage: UsageService, providers: tuple[Provider, ...]
 ) -> ModelListResponse:
@@ -614,7 +646,12 @@ def _list_models(
                 provider=provider,
                 suggested_model=catalog.suggested_model,
                 models=[
-                    ModelInfo(model=o.model, reasoning_efforts=list(o.efforts), description=o.purpose or o.description)
+                    ModelInfo(
+                        model=o.model,
+                        reasoning_efforts=list(o.efforts),
+                        description=o.purpose or o.description,
+                        premium=is_premium(provider, o.model),
+                    )
                     for o in catalog.models
                 ],
                 usage=remaining,
@@ -692,6 +729,11 @@ def _build_server(
             "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
             "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
             f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
+            "Each catalog marks its premium model, which spends usage fastest: use the suggested model for "
+            "most work, a faster, cheaper one for routine edits, and the premium one only for the hardest work. "
+            f"While any usage window of its provider has under {PREMIUM_USAGE_PERCENT}% left, a premium run is "
+            "refused unless allow_premium is set; a continue_run follow-up keeps its run's model and is never "
+            "refused for it. "
             "Every worker response's run_usage reports how much of each usage window the run took, in whole "
             "percents, and the tokens behind it; it is usage, not money. "
             "Pass base to review (a git ref such as origin/main, or HEAD for uncommitted changes only) to review "
@@ -709,10 +751,29 @@ def _build_server(
         + options,
     )
 
-    async def _launchable(**params) -> tuple[InvocationRequest, list[str]]:
-        """The caller's request and warnings about its provider's usage; refused when a limit is used up."""
+    async def _launchable(
+        *, allow_premium: bool = False, follow_up: bool = False, **params
+    ) -> tuple[InvocationRequest, list[str]]:
+        """The caller's request and warnings about its provider's usage.
+
+        Refused when a limit is used up, or when usage is low and the request
+        names the premium model without allow_premium. A follow-up keeps the
+        model of the run it continues, so it is never refused for that.
+        """
         request = await asyncio.to_thread(_request_from_params, catalogs=catalogs, **params)
-        return request, await asyncio.to_thread(usage.check, request.provider)
+
+        def check() -> list[str]:
+            provider, model = request.provider, request.model
+            if follow_up or provider is None or model is None or not is_premium(provider, model):
+                return usage.check(request.provider)
+            return usage.check(
+                provider,
+                premium_model=model,
+                alternatives=_non_premium_models(catalogs, provider),
+                allow_premium=allow_premium,
+            )
+
+        return request, await asyncio.to_thread(check)
 
     @server.tool(
         name="plan",
@@ -733,6 +794,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         ctx: Context | None = None,
     ) -> ToolResponse:
         request, usage_warnings = await _launchable(
@@ -746,6 +808,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
         )
         return await runner.run(ToolName.PLAN, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -769,6 +832,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         ctx: Context | None = None,
     ) -> ToolResponse:
         request, usage_warnings = await _launchable(
@@ -782,6 +846,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
         )
         return await runner.run(ToolName.RESEARCH, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -805,6 +870,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         ctx: Context | None = None,
     ) -> ToolResponse:
         request, usage_warnings = await _launchable(
@@ -818,6 +884,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
         )
         return await runner.run(ToolName.BRAINSTORM, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -843,6 +910,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         danger: DangerParam = DEFAULT_DANGER,
         isolation: IsolationParam = Isolation.NONE,
         start_point: StartPointParam = "",
@@ -859,6 +927,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
             danger=danger,
             isolation=isolation,
             start_point=start_point,
@@ -886,6 +955,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         ctx: Context | None = None,
     ) -> ToolResponse:
         request, usage_warnings = await _launchable(
@@ -899,6 +969,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
         )
         return await runner.run(ToolName.VALIDATE, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
 
@@ -930,6 +1001,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         agents: ReviewAgentsParam = None,
         base: BaseParam = "",
         ctx: Context | None = None,
@@ -949,6 +1021,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
             agents=agents,
             base=base,
         )
@@ -975,6 +1048,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         danger: DangerParam = DEFAULT_DANGER,
         ctx: Context | None = None,
     ) -> ToolResponse:
@@ -989,6 +1063,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
             danger=danger,
         )
         return await runner.run(ToolName.REVERSE_ENGINEER, request, event_sink=_build_event_sink(ctx), warnings=usage_warnings)
@@ -1020,6 +1095,7 @@ def _build_server(
         provider: ProviderParam = None,
         model: ModelParam = None,
         reasoning_effort: ReasoningEffortParam = None,
+        allow_premium: AllowPremiumParam = False,
         agents: ReviewAgentsParam = None,
         danger: DangerParam = DEFAULT_DANGER,
         base: BaseParam = "",
@@ -1043,6 +1119,7 @@ def _build_server(
             extra_roots=extra_roots,
             model=model,
             reasoning_effort=reasoning_effort,
+            allow_premium=allow_premium,
             agents=agents,
             danger=danger,
             base=base,
@@ -1085,6 +1162,7 @@ def _build_server(
             provider=record.provider.value,
             model=record.model,
             reasoning_effort=reasoning_effort or record.reasoning_effort,
+            follow_up=True,
             prompt=prompt,
             repo_root=repo_root,
             # A no-repo run's files are what it was allowed to read, so its
@@ -1121,7 +1199,9 @@ def _build_server(
             "each model's description says what it is for. usage gives each provider's remaining 5-hour and "
             "weekly limits, read within the last minute and again right after each run; Dobby refuses a run on a "
             "provider whose limit is used "
-            "up, so choose one with room. Use it to choose provider and model for a worker tool or start_run. A "
+            "up, so choose one with room. Each model's premium flag marks the provider's most capable model, "
+            f"which spends usage fastest and is refused while any window has under {PREMIUM_USAGE_PERCENT}% left "
+            "unless the call sets allow_premium. Use list_models to choose provider and model for a worker tool or start_run. A "
             "provider whose catalog cannot be read reports why in error."
         ),
     )

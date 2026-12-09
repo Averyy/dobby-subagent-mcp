@@ -37,6 +37,7 @@ Optional:
 - `base` (`review` only): review only what changed since this git revision (`origin/main`, a branch, a commit), including uncommitted and untracked files; `HEAD` means uncommitted only. Never fetches. `files` narrows it. Limits: 1000 files, 128 KiB of diff, 32 KiB per file; untracked files are listed, not diffed. Nothing to review is an error.
 - `isolation` (`build` only): `none` (default) or `worktree`. `start_point`: revision the worktree starts from (default `HEAD`).
 - `danger` (`build` and `reverse_engineer` with `codex` only): no sandbox.
+- `allow_premium`: run the provider's premium model (`premium` in `list_models`) even though a usage window has under 25% left. Only when the user asked for that model or a cheaper one already fell short.
 
 Unknown argument names are rejected.
 
@@ -58,13 +59,13 @@ Any other non-git folder is refused. To change files there, copy it into a scrat
 
 ## Control tools
 
-- `list_models(provider?)`: current models, efforts, the suggested model and remaining `usage` (5-hour and weekly windows, cached 1 min, refreshed right after each run). A used-up provider is refused before any worker starts; under 10% left runs with a warning. Gemini `model` is the family without the effort suffix.
+- `list_models(provider?)`: current models, efforts, the suggested model and remaining `usage` (5-hour and weekly windows, cached 1 min, refreshed right after each run). A used-up provider is refused before any worker starts; under 10% left runs with a warning. Each model has `premium`: true for the provider's most capable model, which spends usage fastest. Use the suggested model for most work, a faster one for routine edits, and the premium one only for the hardest; the suggested model is never the premium one while another is offered; under 25% left in any window, the premium one is refused unless `allow_premium` is set. Gemini `model` is the family without the effort suffix.
 - `start_run(tool, prompt, repo_root, provider, model, ...)`: any worker tool in the background; returns `task_id` at once.
 - `wait_run(repo_root, task_id? | task_ids?, timeout_seconds=540)`: blocks until a run finishes.
 - `get_run(repo_root, task_id)`: state without blocking, and the result once finished.
 - `list_runs(repo_root, limit=10)`: recent runs, newest start first, to recover task ids.
 - `cancel_run(repo_root, task_id)`: stops a background run this server started.
-- `continue_run(repo_root, task_id, prompt, files?, important_context?, timeout_seconds?, reasoning_effort?)`: follow-up in a finished run's own worker session (`codex exec fork`, or `agy --conversation`), in the background. It keeps the run's tool, provider, model, extra roots and lens. Sandbox and permissions are worked out again, and `files_changed` covers only the follow-up. Available for 24 h (`continuable_until`), any number of times. Not available for: running, cancelled, multi-agent review, `danger`, `sandbox_violation`, isolated builds, Gemini runs that timed out, or an inherited path that is gone. A Gemini follow-up needs `agy` 1.5.25 or newer.
+- `continue_run(repo_root, task_id, prompt, files?, important_context?, timeout_seconds?, reasoning_effort?)`: follow-up in a finished run's own worker session (`codex exec fork`, or `agy --conversation`), in the background. It keeps the run's tool, provider, model, extra roots and lens, and is never refused for a premium model under low usage. Sandbox and permissions are worked out again, and `files_changed` covers only the follow-up. Available for 24 h (`continuable_until`), any number of times. Not available for: running, cancelled, multi-agent review, `danger`, `sandbox_violation`, isolated builds, Gemini runs that timed out, or an inherited path that is gone. A Gemini follow-up needs `agy` 1.5.25 or newer.
 
 ## Call patterns
 

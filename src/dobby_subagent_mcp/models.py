@@ -163,6 +163,9 @@ DOBBY_DIRNAME = ".dobby"
 RUNS_DIRNAME = "runs"
 DOBBY_GITIGNORE_ENTRY = ".dobby/"
 RECURSION_GUARD_ENV = "DOBBY_ACTIVE"
+# A usage window with less than this much left refuses the provider's premium
+# model unless the caller sets allow_premium.
+PREMIUM_USAGE_PERCENT = 25
 # Set in every worker's environment to the run's task id.
 RUN_ID_ENV = "DOBBY_RUN_ID"
 READ_ONLY_TOOLS = frozenset({ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVIEW})
@@ -702,6 +705,14 @@ class ModelInfo(BaseModel):
     description: str = Field(
         default="", description="What the model is for, when the provider or its maker says; else its name."
     )
+    premium: bool = Field(
+        default=False,
+        description=(
+            "The provider's most capable model, which spends its usage limits fastest. Refused while any of "
+            f"the provider's usage windows has under {PREMIUM_USAGE_PERCENT}% left, unless the call sets "
+            "allow_premium."
+        ),
+    )
 
 
 class UsageWindow(BaseModel):
@@ -726,7 +737,10 @@ class ProviderModels(BaseModel):
     provider: Provider
     suggested_model: str | None = Field(
         default=None,
-        description="The model in the user's own CLI settings, else the catalog's first; never an older model.",
+        description=(
+            "The model in the user's own CLI settings, else the catalog's first; never an older model, and never "
+            "the premium one while another is offered."
+        ),
     )
     models: list[ModelInfo] = Field(default_factory=list)
     error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")

@@ -100,6 +100,7 @@ Worker tools and `start_run` take:
 | `base` | `review` only: review what changed since this git revision. |
 | `isolation`, `start_point` | `build` only: work in a separate git worktree. |
 | `danger` | `build` and `reverse_engineer` on `codex` only: no sandbox. |
+| `allow_premium` | Run the premium model even when usage is under 25%. |
 
 Unknown argument names are rejected.
 
@@ -112,11 +113,11 @@ Unknown argument names are rejected.
 - **Codex:** `gpt-6.2-sol` for everyday work, `gpt-6.2-astra` for the hardest.
 - **Gemini:** `gemini-4-hydrogen` (fastest, cheapest) for routine work, `gemini-4-neon` for complex multi-file work, `gemini-4-carbon` (slowest) for audits and deep research.
 
-Higher effort is slower and uses more quota.
+`gpt-6.2-astra` and `gemini-4-carbon` are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
 
 ### Usage limits
 
-`list_models` reports what is left of each provider's 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. A window under 10% left lets the run go ahead with a warning. A Codex API-key sign-in reports no limits.
+`list_models` reports what is left of each provider's 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. A window under 10% left lets the run go ahead with a warning. While any window has under 25% left, the premium model is refused unless the call sets `allow_premium`; the error names the cheaper models. A `continue_run` follow-up keeps its run's model and is never refused for it. A Codex API-key sign-in reports no limits.
 
 Each result's `run_usage` gives the percentage points of each window the run took and its token counts. It is usage, not money. Providers report whole percents, so short runs often show 0. The reading after a run is waited for at most 10 seconds, and other use of the account in that time counts too.
 

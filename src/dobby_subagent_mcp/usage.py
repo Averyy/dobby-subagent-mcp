@@ -7,13 +7,15 @@ cached for ``USAGE_TTL_SECONDS``. A run's ``run_usage`` compares the reading its
 check used with a fresh one taken right after its worker exits.
 
 Only a limit the provider reports as used up refuses a run, before any
-worker starts. A reading that fails never blocks one: the run goes ahead
+worker starts, and so does a request for the provider's premium model while
+any window has under ``PREMIUM_USAGE_PERCENT`` left, unless the caller sets
+allow_premium. A reading that fails never blocks one: the run goes ahead
 with a warning saying its limits went unchecked.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -31,7 +33,7 @@ import time
 from dobby_subagent_mcp._version import __version__
 from dobby_subagent_mcp.catalog import CatalogError, run_catalog_command, tracked_probe
 from dobby_subagent_mcp.errors import InvocationValidationError
-from dobby_subagent_mcp.models import Provider, ProviderUsage, UsageWindow
+from dobby_subagent_mcp.models import PREMIUM_USAGE_PERCENT, Provider, ProviderUsage, UsageWindow
 
 USAGE_TTL_SECONDS = 60.0
 USAGE_COMMAND_TIMEOUT_SECONDS = 15.0
@@ -338,8 +340,20 @@ class UsageService:
             self._cache[provider] = (self._clock(), usage)
         return usage
 
-    def check(self, provider: Provider) -> list[str]:
-        """Warnings for a run on ``provider``; an InvocationValidationError when its limit is used up."""
+    def check(
+        self,
+        provider: Provider,
+        *,
+        premium_model: str | None = None,
+        alternatives: Sequence[str] = (),
+        allow_premium: bool = False,
+    ) -> list[str]:
+        """Warnings for a run on ``provider``; an InvocationValidationError when its limit is used up.
+
+        ``premium_model`` names the provider's premium model when the run
+        asks for it: under ``PREMIUM_USAGE_PERCENT`` left in any window, that
+        is refused too, pointing at ``alternatives``, unless ``allow_premium``.
+        """
         usage = self.get(provider)
         if usage is None:
             return []
@@ -356,9 +370,30 @@ class UsageService:
                 f"{name}'s usage limit is used up, so Dobby did not start the run.{resets} Use the other "
                 "provider or wait; list_models shows each provider's remaining usage."
             )
-        return [
+        warnings = [
             f"{name} has {window.remaining_percent}% of its {window.window} usage limit left{_resets(window)}; "
             "a long run may stop when it runs out."
             for window in usage.windows
             if window.remaining_percent < LOW_USAGE_PERCENT
         ]
+        low = [window for window in usage.windows if window.remaining_percent < PREMIUM_USAGE_PERCENT]
+        if premium_model is None or not low:
+            return warnings
+        left = " and ".join(f"{window.remaining_percent}% of its {window.window}" for window in low)
+        if allow_premium:
+            return [
+                *warnings,
+                f"{name} has {left} usage limit left; {premium_model}, its premium model, ran because "
+                "allow_premium was set.",
+            ]
+        options = " or ".join(f"`{model}`" for model in alternatives)
+        instead = (
+            f"Use {options} instead"
+            if options
+            else "Use a model list_models does not mark premium, the other provider, or wait for the limit to reset"
+        )
+        raise InvocationValidationError(
+            f"{name} has {left} usage limit left, so Dobby did not start `{premium_model}`, its premium model, "
+            f"which spends the limit fastest. {instead}. Pass allow_premium=true only if the user asked for "
+            f"`{premium_model}` or a cheaper model already fell short on this task."
+        )
