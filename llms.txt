@@ -1,6 +1,6 @@
 # dobby-subagent-mcp
 
-Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.9). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
+Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.10). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
 
 Install: `uv tool install dobby-subagent-mcp`, or run `uvx dobby-subagent-mcp`. Needs Python 3.12+, `uv` and the CLI of each provider used, signed in: `codex-cli` >= 0.170.0 with file-based credentials or `CODEX_API_KEY`, or `agy` >= 1.5.24 (>= 1.5.25 for follow-ups). `CODEX_BINARY` / `AGY_BINARY` override the CLI paths.
 
@@ -59,7 +59,7 @@ Any other non-git folder is refused. To change files there, copy it into a scrat
 
 ## Control tools
 
-- `list_models(provider?)`: current models, efforts, the suggested model and remaining `usage` (5-hour and weekly windows, cached 1 min, refreshed right after each run). A used-up provider is refused before any worker starts; under 10% left runs with a warning. Each model has `premium`: true for the provider's most capable model, which spends usage fastest. Use the suggested model for most work, a faster one for routine edits, and the premium one only for the hardest; the suggested model is never the premium one while another is offered; under 25% left in any window, the premium one is refused unless `allow_premium` is set. Gemini `model` is the family without the effort suffix.
+- `list_models(provider?)`: current models, efforts, the suggested model and remaining `usage` (5-hour and weekly windows, cached 1 min, refreshed right after each run). A used-up provider is refused before any worker starts; under 10% left runs with a warning. Each model has `premium`: true for the provider's most capable model, which spends usage fastest. Use the suggested model for most work, a faster one for routine edits, and the premium one only for the hardest; the suggested model is never the premium one while another is offered; under 25% left in any window, the premium one is refused unless `allow_premium` is set. A provider's `update_hint`, when not null, says its CLI may be too old for a newer model: tell the user. Gemini `model` is the family without the effort suffix.
 - `start_run(tool, prompt, repo_root, provider, model, ...)`: any worker tool in the background; returns `task_id` at once.
 - `wait_run(repo_root, task_id? | task_ids?, timeout_seconds=540)`: blocks until a run finishes.
 - `get_run(repo_root, task_id)`: state without blocking, and the result once finished.

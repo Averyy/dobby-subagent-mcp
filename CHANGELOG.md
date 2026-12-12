@@ -2,6 +2,13 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.10 - 2026-12-12
+
+- Fixed: a new major version that starts with its top model no longer takes every other model off the list. `gpt-6-astra` shipped 19 days before `gpt-6-sol`, and a `gpt-7-astra` shipping first would have left it as the only Codex model, suggested for all work. Older everyday models now stay until the new generation has one of its own, and an older premium model until it has a premium one.
+- A Codex model described as "our most capable" is premium whatever its line is called, so a renamed top model is never suggested for everyday work and is refused under low usage. Before, only the `astra` line was.
+- `list_models` gives each provider an `update_hint` when Codex calls a model it still offers previous-generation but lists no successor: the installed `codex-cli` may be too old for the new one, or your plan may not include it. Asking for a model newer than any listed says the same in its error.
+- A Gemini model's one-line note now follows its line (Hydrogen, Neon, Carbon) to new versions.
+
 ## 0.2.9 - 2026-12-12
 
 - GPT-6.3 Astra is supported. It is Codex's premium model (the `astra` line already was), and appears in `list_models` once your `codex-cli` is 0.177.0 or newer.
