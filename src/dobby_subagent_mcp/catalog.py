@@ -3,7 +3,7 @@
 Dobby carries no model list. Every model and effort level comes from the CLI
 that will run it, so a new release needs no Dobby change. Only the newest
 models are offered: one the same catalog lists in a newer version, or that the
-CLI itself calls legacy or previous-generation, is not. The "suggested" model
+CLI itself calls legacy, is not. The "suggested" model
 comes from the user's own CLI settings, falling back to the catalog's ordering,
 and is never the premium model while another is offered.
 """
@@ -40,13 +40,15 @@ _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # A model slug that names its version, such as gpt-6.2-sol or gemini-4-neon:
 # a maker prefix, a dotted version, then the model line.
 _VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)-(?P<line>[a-z][a-z0-9-]*)$")
-# How `codex debug models` describes a model a newer one replaces.
-_OLDER_MODEL_DESCRIPTIONS = ("legacy", "previous generation")
-# Codex levels Dobby does not offer. `ultra` is "Maximum reasoning with
-# automatic task delegation": it runs at the catalog's multi-agent effort
+# The Codex levels Dobby offers: the ones that only set how deeply one worker
+# reasons. Codex also lists modes as efforts, so a level not named here stays
+# out until someone has checked what it does. `ultra` is "Maximum reasoning
+# with automatic task delegation": it runs at the catalog's multi-agent effort
 # (xhigh, below max) and lets the model spawn subagents of its own, which a
 # multi-agent review's evidence check rejects as unexpected children.
-_UNOFFERED_CODEX_EFFORTS = frozenset({"ultra"})
+# `persistent` (gpt-6.3-astra) keeps working on one request for hours, past
+# any Dobby timeout.
+_OFFERED_CODEX_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 # What each Gemini model is for, from Google's "Choosing a model" guide
 # (aistudio.google.com/docs/choosing-a-model, December 2026). `agy models`
 # gives only display names. A note never decides what is offered: a model
@@ -64,7 +66,7 @@ _GEMINI_MODEL_PURPOSES = {
     ),
 }
 # Each provider's premium model line: its most capable model, which spends the
-# usage limits fastest. Named by line, so a new version (gpt-6.3-astra) is
+# usage limits fastest. Named by line, so a new version (gpt-6.4-astra) is
 # covered; a line renamed in a new generation is not premium until named here.
 _PREMIUM_LINES = {Provider.CODEX: frozenset({"astra"}), Provider.GEMINI: frozenset({"carbon"})}
 
@@ -157,6 +159,20 @@ def _replaced_by_newer(models: Iterable[str]) -> set[str]:
     }
 
 
+def _described_as_older(option: ModelOption) -> bool:
+    """Whether Codex's own description retires ``option``.
+
+    "Legacy" always does. "Previous generation" does only for a slug
+    ``_replaced_by_newer`` cannot compare: OpenAI relabels a model the day its
+    successor ships, but lists the successor only to a CLI new enough to run
+    it, so on an older CLI the relabelled model is still the newest there is.
+    """
+    description = option.description.lower()
+    return description.startswith("legacy") or (
+        description.startswith("previous generation") and _VERSIONED_SLUG_RE.match(option.model) is None
+    )
+
+
 def _newest(
     options: tuple[ModelOption, ...], older: set[str]
 ) -> tuple[tuple[ModelOption, ...], frozenset[str]]:
@@ -195,7 +211,7 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
                     [
                         effort
                         for level in entry["supported_reasoning_levels"]
-                        if (effort := str(level["effort"])) not in _UNOFFERED_CODEX_EFFORTS
+                        if (effort := str(level["effort"])) in _OFFERED_CODEX_EFFORTS
                     ]
                 ),
                 description=str(entry.get("description") or ""),
@@ -208,7 +224,7 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
     if not options:
         raise CatalogError("`codex debug models` listed no visible models")
     older = _replaced_by_newer(option.model for option in options) | {
-        option.model for option in options if option.description.lower().startswith(_OLDER_MODEL_DESCRIPTIONS)
+        option.model for option in options if _described_as_older(option)
     }
     options, older_models = _newest(options, older)
     return Catalog(Provider.CODEX, options, _suggested(Provider.CODEX, options, configured_model), older_models)

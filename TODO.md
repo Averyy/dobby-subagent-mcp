@@ -84,11 +84,11 @@ Every rollout check assumes the read-only-sandboxed parent Codex process cannot 
 
 ### Smaller open items
 
-- `-c`/`--config` is deprecated in the codex-cli 0.176 alphas (#65357): unknown keys are rejected even inside inline tables, and new keys will not be accepted through `-c` at all. Every key Dobby passes today is on the frozen allowlist (`codex-rs/utils/cli/src/legacy_fields.rs`). Before Dobby needs a new one, move its overrides into the private `config.toml` or a `-p` profile, after checking how those rank against a trusted project's config, which `-c` beats today.
+- `-c`/`--config` is deprecated since codex-cli 0.175.0 (#65357): unknown keys are rejected even inside inline tables, and new keys will not be accepted through `-c` at all. Every key Dobby passes today is on the frozen allowlist (`codex-rs/utils/cli/src/legacy_fields.rs`, read at 0.177.3). Before Dobby needs a new one, move its overrides into the private `config.toml` or a `-p` profile, after checking how those rank against a trusted project's config, which `-c` beats today.
 - A non-review worker can still spawn subagents through the `multi_agent` feature, on by default though deprecated; since 0.170 they keep the parent's sandbox. Turning it off (`features.multi_agent=false`) for every other role is untested live.
 - A saved Fast speed (`service_tier`) carries into every worker, since Dobby copies your config, and costs more usage per run. Dobby neither pins nor reports it.
 - `sandbox_mode`, `agents.enabled` and `features.multi_agent_v2` in Dobby's review child agent files probably do nothing: Codex's subagent docs say custom agent files cannot override `sandbox_mode`, `approval_policy`, `model_provider` or `mcp_servers`, and list only a few feature keys. Harmless while the parent runs read-only and the rollout checks reject nested sessions.
-- The catalog gives each model a `default_reasoning_level` (`low` for gpt-6.2-sol and astra, `medium` for gpt-6-luna) that Dobby ignores in favour of its flat `medium`.
+- The catalog gives each model a `default_reasoning_level` (`low` for gpt-6.2-sol and gpt-6.3-astra, `medium` for gpt-6-luna) that Dobby ignores in favour of its flat `medium`.
 
 - Capture a codex-cli 0.171 multi-agent review with a partial failure. The
   sanitized capture in `tests/fixtures/codex-0.171-v2-review` is a fully

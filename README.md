@@ -110,10 +110,10 @@ Unknown argument names are rejected.
 
 `list_models` reads the catalogs live from each CLI and offers only the newest models. As of December 2026:
 
-- **Codex:** `gpt-6.2-sol` for everyday work, `gpt-6.2-astra` for the hardest.
+- **Codex:** `gpt-6.2-sol` for everyday work, `gpt-6.3-astra` for the hardest. Codex lists a new model only to a CLI new enough to run it: `gpt-6.3-astra` needs `codex-cli` 0.177.0 or newer.
 - **Gemini:** `gemini-4-hydrogen` (fastest, cheapest) for routine work, `gemini-4-neon` for complex multi-file work, `gemini-4-carbon` (slowest) for audits and deep research.
 
-`gpt-6.2-astra` and `gemini-4-carbon` are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
+`gpt-6.3-astra` and `gemini-4-carbon` are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
 
 ### Usage limits
 

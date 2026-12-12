@@ -95,6 +95,32 @@ def test_a_premium_model_is_never_suggested() -> None:
     assert parse_gemini_catalog(carbon_first).suggested_model == "gemini-4-neon"
 
 
+def test_a_codex_cli_too_old_for_the_newest_model_still_offers_the_one_before_it() -> None:
+    """OpenAI relabels a model the day its successor ships, but lists the successor only to
+    CLIs new enough to run it: codex-cli 0.174 was left with no Astra when GPT-6.3 came out."""
+    payload = json.loads(_versioned_codex_payload())
+    astra = next(entry for entry in payload["models"] if entry["slug"] == "gpt-6.2-astra")
+    astra["description"] = "Previous generation model for complex coding and professional work."
+    before_upgrade = parse_codex_catalog(json.dumps(payload))
+
+    payload["models"].append({**astra, "slug": "gpt-6.3-astra", "description": "Our most capable and intuitive model."})
+    after_upgrade = parse_codex_catalog(json.dumps(payload))
+
+    assert [m.model for m in before_upgrade.models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
+    assert "gpt-6.3-astra" in [m.model for m in after_upgrade.models]
+    assert "gpt-6.2-astra" in after_upgrade.older_models
+
+
+def test_only_codex_efforts_that_set_reasoning_depth_are_offered() -> None:
+    """GPT-6.3 Astra lists `persistent`, which works for hours on one request, beside `ultra`,
+    which spawns subagents. A mode Dobby has not checked is not offered either."""
+    payload = json.loads(_versioned_codex_payload())
+    payload["models"][0]["supported_reasoning_levels"] = [
+        {"effort": effort} for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent", "some-new-mode")
+    ]
+    assert parse_codex_catalog(json.dumps(payload)).models[0].efforts == ("low", "medium", "high", "xhigh", "max")
+
+
 def test_a_fifo_in_place_of_either_providers_settings_never_blocks_the_suggestion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

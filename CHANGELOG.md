@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.9 - 2026-12-12
+
+- GPT-6.3 Astra is supported. It is Codex's premium model (the `astra` line already was), and appears in `list_models` once your `codex-cli` is 0.177.0 or newer.
+- Fixed: a `codex-cli` too old for a new model was left without the one before it. OpenAI relabelled `gpt-6.2-astra` as previous-generation the day GPT-6.3 Astra shipped, so Dobby stopped offering any Astra to a CLI that does not list the new one. It now offers the newest version your CLI lists.
+- Codex's `persistent` effort, new with GPT-6.3 Astra, is not offered: it works on one request for hours, past any Dobby timeout. A level Codex adds later is not offered either until Dobby supports it; before, only `ultra` was held back.
+
 ## 0.2.8 - 2026-12-09
 
 - The `continue_run` description and `list_models`' `premium` field now say that a follow-up keeps its run's model and is never refused for it under low usage.
