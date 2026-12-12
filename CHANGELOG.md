@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.11 - 2026-12-12
+
+- Fixed a process leak: a process the worker left in the background, such as an emulator or a development server, kept running after its run ended, for weeks in one case. Codex starts every command in a process group of its own, which killing the worker's group missed. Dobby now finds what a run left by the environment it inherited, stops it when the run ends, however it ends, and names it in `warnings`. On macOS a leftover made only of Apple's own programs (a shell loop around `sleep`, say) is still missed, since macOS hides their environment.
+- Run logs no longer pile up: when a run ends, its repository's run directories in `.dobby/runs/` older than 30 days are deleted. A run in progress is never touched, nor one whose isolated worktree still exists. Copy out any log you want to keep longer.
+- Versions before 0.2.0 wrote to `.codex-dobby/`, which nothing uses any more; delete it by hand.
+
 ## 0.2.10 - 2026-12-12
 
 - Fixed: a new major version that starts with its top model no longer takes every other model off the list. `gpt-6-astra` shipped 19 days before `gpt-6-sol`, and a `gpt-7-astra` shipping first would have left it as the only Codex model, suggested for all work. Older everyday models now stay until the new generation has one of its own, and an older premium model until it has a premium one.

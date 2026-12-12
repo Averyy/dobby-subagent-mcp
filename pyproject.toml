@@ -1,6 +1,6 @@
 [project]
 name = "dobby-subagent-mcp"
-version = "0.2.10"
+version = "0.2.11"
 description = "Local stdio MCP server that delegates scoped tasks to Codex or Gemini (Antigravity) worker subagents"
 readme = "README.md"
 license = "MIT"

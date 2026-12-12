@@ -1,6 +1,6 @@
 # dobby-subagent-mcp
 
-Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.10). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
+Local stdio MCP server (client key `dobby`, command `dobby-subagent-mcp`, version 0.2.11). It hands one scoped task to a worker CLI and returns a structured result plus saved artifacts. Providers: `codex` (OpenAI models via `codex exec`, macOS and Linux) and `gemini` (Google models via the Antigravity CLI `agy`, macOS only). Full detail: README.md and docs/reference.md.
 
 Install: `uv tool install dobby-subagent-mcp`, or run `uvx dobby-subagent-mcp`. Needs Python 3.12+, `uv` and the CLI of each provider used, signed in: `codex-cli` >= 0.170.0 with file-based credentials or `CODEX_API_KEY`, or `agy` >= 1.5.24 (>= 1.5.25 for follow-ups). `CODEX_BINARY` / `AGY_BINARY` override the CLI paths.
 
@@ -101,4 +101,4 @@ Input errors are MCP tool errors that say what to fix.
 - Workspace-write never covers git metadata, git hooks or config, `.dobby/`, `.codex/`, `.agents/`, `.claude/`, `.gemini/` or `.mcp.json` (Codex `danger` excepted). A change to git config, hooks or agent config during a mutating run fails it, including your own edits made meanwhile.
 - MCP servers in a worker: fetchaller for `plan`, `research`, `brainstorm`, `build`; fetchaller and ghidra for `reverse_engineer`; none for `validate` and `review`.
 - Gemini workers have no shell network, are denied system temp (unless the repository is in it) and have no stall detection.
-- Run records are unredacted logs in `<repo_root>/.dobby/runs/<task-id>/`. Dobby refuses to run inside a Dobby worker.
+- Run records are unredacted logs in `<repo_root>/.dobby/runs/<task-id>/`, kept 30 days: copy out what must last longer. A process a worker leaves in the background is stopped when its run ends. Dobby refuses to run inside a Dobby worker.
