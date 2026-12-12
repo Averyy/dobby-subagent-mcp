@@ -1312,7 +1312,7 @@ def _build_server(
         name="list_runs",
         structured_output=True,
         description=(
-            "List a repository's most recent runs from .dobby/runs, newest start first, with each run's task_id, "
+            "List a repository's most recent runs from .dobby/runs (kept 30 days), newest start first, with each run's task_id, "
             "provider, tool, state, status, stop_reason, summary, parent_task_id (the run a follow-up continued) "
             "and continuable_until (until when continue_run can continue it). Use it to recover a task_id after "
             f"a caller-side timeout. repo_root `{NO_REPO}` lists no-repo runs: every one of this user, from any "

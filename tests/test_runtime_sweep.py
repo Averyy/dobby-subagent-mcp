@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ import pytest
 from dobby_subagent_mcp import ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp.models import (
+    RUN_ID_ENV,
     GhidraUsageMode,
     InvocationRequest,
     Provider,
@@ -178,6 +180,32 @@ def test_the_lockless_grace_boundary_uses_the_sweep_clock(base: Path) -> None:
 
 
 # ------------------------------------------------------- killing orphan groups
+
+
+def test_a_dead_servers_leftovers_are_killed_and_a_process_that_only_names_the_run_is_not(
+    home: Path, base: Path, repo: Path
+) -> None:
+    spec = _spec(repo)
+    root = _orphan(home, spec)
+    owner = json.loads((root / ownership.OWNER_FILENAME).read_text(encoding="utf-8"))
+    # A worker group that is gone: only what left it is still running.
+    owner["worker_pid"] = owner["worker_pgid"] = 2**30
+    (root / ownership.OWNER_FILENAME).write_text(json.dumps(owner), encoding="utf-8")
+    sleeper = [sys.executable, "-I", "-c", "import time; time.sleep(600)"]
+    task_id = spec.artifacts.run_dir.name
+    leftover = subprocess.Popen(sleeper, env={**os.environ, RUN_ID_ENV: task_id}, start_new_session=True)
+    # Someone reading the run's log, say.
+    reader = subprocess.Popen([*sleeper, f"{RUN_ID_ENV}={task_id}", str(spec.artifacts.stdout_log), f"{root}/x"])
+    try:
+        ownership.sweep_private_runtimes(base)
+
+        assert leftover.wait(timeout=10) < 0
+        assert reader.poll() is None
+        assert not root.exists()
+    finally:
+        for process in (leftover, reader):
+            process.kill()
+            process.wait()
 
 
 def test_process_table_parsing_skips_malformed_rows(monkeypatch: pytest.MonkeyPatch) -> None:

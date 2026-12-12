@@ -9,7 +9,8 @@ lock can be taken has no live owner.
 
 A server sweeps the base on startup, in a thread. An orphan's worker group is
 killed only when a live member's command line names the run's own runtime or
-run directory, which a reused pid cannot. The keychain link is unlinked first,
+run directory, which a reused pid cannot; what left that group is found by its
+environment (see ``leftovers``). The keychain link is unlinked first,
 the tree is removed without following links, and a placeholder
 ``result.json`` becomes a final cancelled result, but only in a directory
 shaped like the run's own run directory. A runtime without a lock file is
@@ -47,6 +48,7 @@ from typing import NamedTuple
 
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import open_tree_directory, read_regular_file
+from dobby_subagent_mcp.leftovers import stop_leftovers
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
     DOBBY_DIRNAME,
@@ -552,6 +554,10 @@ def _clean_orphan(root: Path, report: SweepReport, logger: logging.Logger) -> No
     run_dir = _owner_run_dir(owner, root)
     unlink_keychain_link(root)
     _kill_proven_group(owner, root, run_dir, report, logger)
+    if owner.get("worker_pid") is not None:
+        leftovers = stop_leftovers(root, grace=0)
+        if leftovers is not None:
+            logger.warning("%s: %s", root, leftovers)
     # Before the removal: until the tree (its lock last) is gone, a sweeper
     # that dies here leaves an orphan the next sweep finishes.
     if run_dir is not None and _mark_interrupted(run_dir):

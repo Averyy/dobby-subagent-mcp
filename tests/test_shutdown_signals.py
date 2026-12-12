@@ -23,6 +23,7 @@ import pytest
 import dobby_subagent_mcp.runner as runner_module
 from dobby_subagent_mcp import shutdown
 from dobby_subagent_mcp.background_runs import BackgroundRunManager
+from dobby_subagent_mcp.models import InvocationRequest, RunStatus, ToolName
 from dobby_subagent_mcp.review_agents import review_agent_assets_root
 from dobby_subagent_mcp.runner import (
     DobbyRunner,
@@ -219,7 +220,7 @@ def test_serve_stdio_owns_a_fresh_loop_and_installs_the_handlers(monkeypatch: py
 def _stop_a_real_server(root: Path, provider: str, mode: str, stop) -> None:  # type: ignore[no-untyped-def]
     """Start the stdio server as an MCP client does, stop it mid-run, and check nothing is left behind."""
     repo = init_repo(root / "repo")
-    server = DobbyServer(root / "world")
+    server = DobbyServer(root / "world", env={"FAKE_DETACHED": "1"})
     groups: list[int] = []
     try:
         keychains = server.home / "Library" / "Keychains"
@@ -237,14 +238,14 @@ def _stop_a_real_server(root: Path, provider: str, mode: str, stop) -> None:  # 
             return None
 
         run_dir, state = wait_for(started_worker, 60)
-        groups.append(state["pgid"])
+        groups.extend((state["pgid"], state["detached_pid"]))
         stop(server)
         server.wait_exit(timeout=shutdown.WATCHDOG_SECONDS + 10)
 
         def result() -> dict:
             return json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
 
-        wait_for(lambda: not pid_alive(state["pid"]) and not pid_alive(state["grandchild_pid"]), 10)
+        wait_for(lambda: not any(pid_alive(state[key]) for key in ("pid", "grandchild_pid", "detached_pid")), 10)
         assert (result()["result_state"], result()["stop_reason"]) == ("final", "cancelled"), server.stderr()
         assert not os.path.lexists(server.runtime_base / run_dir.name), server.stderr()
         # The keychain link was unlinked, never followed.
@@ -253,6 +254,27 @@ def _stop_a_real_server(root: Path, provider: str, mode: str, stop) -> None:  # 
         server.close()
         for pgid in groups:
             kill_group_quietly(pgid)
+
+
+@pytest.mark.asyncio
+async def test_a_process_that_left_the_workers_group_is_stopped_when_the_run_ends(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, runner, _background, groups = world
+    monkeypatch.setenv("FAKE_SILENCE", "0")
+    monkeypatch.setenv("FAKE_DETACHED", "1")
+
+    response = await runner.run(
+        ToolName.PLAN, InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-fake", prompt="p")
+    )
+
+    state = worker_state(Path(response.artifact_paths["run_dir"]))
+    assert state is not None
+    detached = state["detached_pid"]
+    groups.append(detached)
+    assert response.status == RunStatus.SUCCESS
+    wait_for(lambda: not pid_alive(detached), 5)
+    assert any(str(detached) in warning for warning in response.warnings), response.warnings
 
 
 def test_sigterm_stops_a_background_codex_run_and_leaves_nothing_behind(tmp_path: Path) -> None:

@@ -9,6 +9,8 @@ seconds before answering.
 
 ``FAKE_IGNORE_TERM=1`` makes the worker and its grandchild ignore SIGTERM, so
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
+``FAKE_DETACHED=1`` also starts a process in a session of its own, as Codex
+starts each command, and leaves it running: the state file's ``detached_pid``.
 The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
 used and ``FAKE_GEMINI_REMAINING`` of Gemini's left; the run-usage knobs below
 make each finished worker run use some more.
@@ -368,6 +370,18 @@ grandchild = subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
+detached = None
+if os.environ.get("FAKE_DETACHED"):
+    # Its command line names nothing of the run: only its environment shows whose it is.
+    detached = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(600)", "stoptest-detached"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def emit(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
@@ -396,6 +410,7 @@ state = {
     "pgid": os.getpgrp(),
     "sid": os.getsid(0),
     "grandchild_pid": grandchild.pid,
+    "detached_pid": detached.pid if detached is not None else None,
     "argv": sys.argv,
     "home": os.environ.get("HOME"),
     "run_id": os.environ.get("DOBBY_RUN_ID"),

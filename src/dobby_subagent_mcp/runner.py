@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import json
 import os
 import subprocess
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import no_repo_runs, ownership, paths, retained_sessions
+from dobby_subagent_mcp import no_repo_runs, ownership, paths, retained_sessions, run_records
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -39,6 +40,7 @@ from dobby_subagent_mcp.finalize import (
     with_runtime_cleanup_failure,
 )
 from dobby_subagent_mcp.gitignore import ensure_dobby_ignored
+from dobby_subagent_mcp.leftovers import stop_leftovers
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.ownership import cleanup_private_runtime, cleanup_scratch_root
 from dobby_subagent_mcp.models import (
@@ -183,6 +185,8 @@ class ActiveRun:
     # ``(st_dev, st_ino)`` of an isolated build's worktree once Dobby created
     # it, so only that directory is ever handed to git for removal.
     worktree_identity: tuple[int, int] | None = None
+    # Whether the processes the worker left outside its group were stopped, or there were none.
+    leftovers_stopped: bool = False
     # The worker's own session, once its output named one: what continue_run
     # can continue after the run.
     session_id: str | None = None
@@ -264,6 +268,9 @@ class DobbyRunner:
             return False
         try:
             cleanup_issue = None
+            # Before the runtime they may be writing in goes, and while a
+            # client that stops waiting for the server can still kill it.
+            leftover_issue = self._stop_leftovers_now(run)
             if run.private_root is not None:
                 cleanup_issue = cleanup_private_runtime(run.private_root, self.logger)
             if _result_is_final(run.spec.artifacts):
@@ -272,13 +279,25 @@ class DobbyRunner:
                 run.spec,
                 run.started,
                 run.stop_reason or reason,
-                [cleanup_issue] if cleanup_issue is not None else [],
+                [issue for issue in (leftover_issue, cleanup_issue) if issue is not None],
                 launched=run.process is not None,
                 summary=cleanup_issue,
             )
             return True
         finally:
             self._finalize_lock.release()
+
+    def _stop_leftovers_now(self, run: ActiveRun) -> str | None:
+        """SIGKILL what a stopped or failed run's worker left outside its group; the warning, or None.
+
+        Synchronous, for the paths that cannot await. Nothing to do once
+        ``_launch`` did it for a worker that ended by itself.
+        """
+        worker = getattr(run.process, "pid", None)
+        if run.leftovers_stopped or run.private_root is None or not isinstance(worker, int):
+            return None
+        run.leftovers_stopped = True
+        return stop_leftovers(run.private_root, killed_group=worker, grace=0)
 
     def _register_run(self, spec: ResolvedInvocation) -> ActiveRun:
         run = ActiveRun(spec=spec, task=asyncio.current_task())
@@ -388,6 +407,8 @@ class DobbyRunner:
             if spec.no_repo:
                 # Old records go even on a server that never restarts.
                 no_repo_runs.sweep_in_background()
+            else:
+                run_records.sweep_in_background(spec.artifacts.run_dir.parent)
 
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
@@ -503,13 +524,14 @@ class DobbyRunner:
         cancelled: bool,
     ) -> ToolResponse | None:
         """Remove the run's private runtime on every exit path, and report what could not be removed."""
+        leftover_issue = self._stop_leftovers_now(run)
         # The child's scratch tree (TMPDIR and caches) can reach hundreds of
         # MB per run. Unlike the rest of the private runtime it holds no
         # credentials, so a failed delete is a warning rather than a
         # run-failing error.
         scratch_issue = cleanup_scratch_root(runtime.scratch_root, self.logger)
         cleanup_issue = cleanup_private_runtime(runtime.private_root, self.logger)
-        cleanup_warnings = [issue for issue in (scratch_issue, cleanup_issue) if issue is not None]
+        cleanup_warnings = [issue for issue in (leftover_issue, scratch_issue, cleanup_issue) if issue is not None]
         if failure is not None:
             # The run raised. Replace the aborted stub, which claims Dobby was
             # cancelled or killed, with the actual cause plus any cleanup
@@ -928,6 +950,13 @@ class DobbyRunner:
             # The streaming helper closes them; a worker that never started never got that far.
             for log in (stdout_log, stderr_log, events_log):
                 _close_log(log)
+        run, worker = self.active_run(spec.artifacts.run_dir.name), getattr(process, "pid", None)
+        if run is not None and run.private_root is not None and isinstance(worker, int):
+            # Before the snapshot of the repository that follows, which would
+            # miss what a leftover writes after it.
+            stop = functools.partial(stop_leftovers, run.private_root, killed_group=worker)
+            io_report.leftovers = await _in_thread_to_completion(stop)
+            run.leftovers_stopped = True
         return RunExit(
             exit_code=exit_code,
             timeout_hit=timeout_hit,
@@ -1427,6 +1456,8 @@ class _ProcessIoReport:
         # OSError writing stdout.log. A dead pump stops reading its pipe, so
         # without this the run would only look like a stall.
         self.pump_errors: list[str] = []
+        # What Dobby did about the processes that left the group, or None when it found none.
+        self.leftovers: str | None = None
 
     def warnings(self, worker: str) -> list[str]:
         """Response warnings describing what the drain revealed."""
@@ -1434,7 +1465,9 @@ class _ProcessIoReport:
             f"Dobby stopped copying the worker's {failure}; its logs and results may be incomplete."
             for failure in self.pump_errors
         ]
-        if self.pipes_held_after_group_kill:
+        if self.leftovers is not None:
+            warnings.append(self.leftovers)
+        elif self.pipes_held_after_group_kill:
             warnings.append(
                 f"{worker}'s output pipes were still held open after Dobby killed its process group: a "
                 "descendant process left the group (for example with setsid) and may still be running."

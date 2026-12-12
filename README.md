@@ -189,7 +189,7 @@ Worker tools return: `task_id`, `tool`, `status` (`success` or `error`), `summar
 
 `stop_reason` is `end_turn`, `refusal`, `cancelled`, `timeout`, `stall` (Codex went silent), `sandbox_violation` or `error`.
 
-Run files are in `<repo_root>/.dobby/runs/<task-id>/`, including `result.json` and the worker's logs. They are unredacted. Progress is also sent as MCP `notifications/progress` when the call carries a `progressToken`.
+Run files are in `<repo_root>/.dobby/runs/<task-id>/`, including `result.json` and the worker's logs. They are unredacted, and removed 30 days after the run by a later run in the same repository. Progress is also sent as MCP `notifications/progress` when the call carries a `progressToken`.
 
 ## Safety
 

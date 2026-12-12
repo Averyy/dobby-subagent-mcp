@@ -161,6 +161,8 @@ DEFAULT_TOOL_TIMEOUT_SECONDS: dict["ToolName", int] = {}  # populated after Tool
 DOBBY_DIRNAME = ".dobby"
 # Run directories are ``<repo_root>/.dobby/runs/<task id>``.
 RUNS_DIRNAME = "runs"
+# How long a run directory is kept after the last write into it.
+RUN_RECORD_TTL_SECONDS = 30 * 86_400
 DOBBY_GITIGNORE_ENTRY = ".dobby/"
 RECURSION_GUARD_ENV = "DOBBY_ACTIVE"
 # A usage window with less than this much left refuses the provider's premium
