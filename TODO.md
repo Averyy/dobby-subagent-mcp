@@ -2,10 +2,6 @@
 
 Open work only. Finished work is in CHANGELOG.md and git history.
 
-## Release 0.2.0
-
-- Register a PyPI trusted publisher for `dobby-subagent-mcp` (repository `Averyy/dobby-subagent-mcp`, workflow `publish.yml`, no environment), tag `v0.2.0` to publish, then change the README and `llms.txt` install sections to the published package and point the GitHub repository's homepage at the new PyPI project.
-
 ## Gemini backend — open items
 
 As built:
@@ -32,6 +28,8 @@ Open:
 
 Related, not Gemini-specific:
 
+- A process a worker leaves outside its process group is found by the environment it inherited (`leftovers.py`), which macOS hides for Apple's own programs. One made of nothing else (a `zsh` loop around `sleep`) still outlives its run there. Recording the worker's descendants while it runs would catch it.
+- `.dobby/runs/` is swept only when a run ends in that repository, so one Dobby is no longer used in keeps its last logs.
 - Codex: the Ghidra socket directories `reverse_engineer` mounts are writable roots; read access may be enough.
 - Codex: the per-run permission profile carries over only the user's own `[sandbox_workspace_write]` grants. Grants in `/etc/codex/config.toml` no longer apply to mutating runs.
 - Codex: an administrator's `allowed_permission_profiles` requirement that does not allow `dobby_<task id>` makes Codex fall back to another profile, without Dobby's read-only entries. Dobby does not detect it.
