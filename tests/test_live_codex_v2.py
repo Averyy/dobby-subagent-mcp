@@ -7,6 +7,7 @@ import shutil
 
 import pytest
 
+from dobby_subagent_mcp.catalog import load_codex_catalog
 from dobby_subagent_mcp.models import (
     InvocationRequest,
     Provider,
@@ -34,7 +35,7 @@ async def test_authenticated_codex_cli_multi_agent_v2_smoke() -> None:
     assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
     runner = create_runner()
     runner.codex_binary = codex_binary
-    request = InvocationRequest(provider="codex", model="gpt-6.1-sol",
+    request = InvocationRequest(provider="codex", model=load_codex_catalog(codex_binary).suggested_model,
         prompt=(
             "Perform a narrow read-only smoke review of the MCP version helper. "
             "Return no finding unless there is a concrete defect."
@@ -82,7 +83,7 @@ async def test_authenticated_codex_no_repo_run_and_its_follow_up(
     from mcp.server.mcpserver import Context
 
     from dobby_subagent_mcp import server as server_module
-    from dobby_subagent_mcp.catalog import CatalogService, load_codex_catalog
+    from dobby_subagent_mcp.catalog import CatalogService
 
     codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
     assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
@@ -129,7 +130,8 @@ async def test_authenticated_codex_no_repo_multi_agent_review(tmp_path: Path) ->
     runner = create_runner()
     runner.codex_binary = codex_binary
     request = InvocationRequest(
-        provider="codex", model="gpt-6.1-sol", prompt="Give a skeptical review of these planning notes.",
+        provider="codex", model=load_codex_catalog(codex_binary).suggested_model,
+        prompt="Give a skeptical review of these planning notes.",
         repo_root="no-repo", extra_roots=[str(_notes(tmp_path))], timeout_seconds=600,
         agents=[ReviewAgent.CORRECTNESS, ReviewAgent.ARCHITECTURE],
     )

@@ -38,8 +38,9 @@ _GEMINI_EFFORT_SUFFIX_RE = re.compile(r"^(?P<family>.+)-(?P<effort>minimal|low|m
 _GEMINI_LABEL_EFFORT_RE = re.compile(r"^(?P<name>.*?)\s*\([^()]*\)$")
 _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # A model slug that names its version, such as gpt-6.2-sol or gemini-4-neon:
-# a maker prefix, a dotted version, then the model line.
-_VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)-(?P<line>[a-z][a-z0-9-]*)$")
+# a maker prefix, a dotted version, then the model line, which a slug such as
+# gpt-5.5 leaves out.
+_VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)(?:-(?P<line>[a-z][a-z0-9-]*))?$")
 # The Codex levels Dobby offers: the ones that only set how deeply one worker
 # reasons. Codex also lists modes as efforts, so a level not named here stays
 # out until someone has checked what it does. `ultra` is "Maximum reasoning
@@ -51,30 +52,38 @@ _VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)
 _OFFERED_CODEX_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 # What each Gemini model is for, from Google's "Choosing a model" guide
 # (aistudio.google.com/docs/choosing-a-model, December 2026). `agy models`
-# gives only display names. A note never decides what is offered: a model
-# without one is listed as usual, and a note for a model agy no longer lists
-# is never shown.
-_GEMINI_MODEL_PURPOSES = {
-    "gemini-4-hydrogen": "Fastest and cheapest, Google's choice for everyday coding and routine edits.",
-    "gemini-4-neon": (
+# gives only display names. Named by line, so a new version keeps its note. A
+# note never decides what is offered: a model without one is listed as usual,
+# and a note for a line agy no longer lists is never shown.
+_GEMINI_LINE_PURPOSES = {
+    "hydrogen": "Fastest and cheapest, Google's choice for everyday coding and routine edits.",
+    "neon": (
         "Deeper reasoning than Hydrogen and faster than Carbon, for complex work such as multi-file "
         "refactoring and repository-wide debugging."
     ),
-    "gemini-4-carbon": (
+    "carbon": (
         "Slowest and most thorough, for long, deep work such as security audits and "
         "deep research, or when Neon gets stuck."
     ),
 }
 # Each provider's premium model line: its most capable model, which spends the
 # usage limits fastest. Named by line, so a new version (gpt-6.4-astra) is
-# covered; a line renamed in a new generation is not premium until named here.
+# covered. A line renamed in a new generation is covered for Codex by its
+# description; a renamed Gemini line is not premium until named here, since
+# `agy models` describes nothing.
 _PREMIUM_LINES = {Provider.CODEX: frozenset({"astra"}), Provider.GEMINI: frozenset({"carbon"})}
+# How Codex has described every premium model at its launch, and no other one
+# (its stable releases from 0.132 to 0.177.3). It adds to the lines above: the
+# wording was dropped from gpt-6-astra while that was still the top model.
+_CODEX_PREMIUM_DESCRIPTION = "our most capable"
 
 
-def is_premium(provider: Provider, model: str) -> bool:
-    """Whether ``model`` is ``provider``'s premium model, which low usage refuses."""
-    match = _VERSIONED_SLUG_RE.match(model)
-    return match is not None and match["line"] in _PREMIUM_LINES.get(provider, frozenset())
+def is_premium(provider: Provider, option: ModelOption) -> bool:
+    """Whether ``option`` is ``provider``'s premium model, which low usage refuses."""
+    match = _VERSIONED_SLUG_RE.match(option.model)
+    if match is not None and match["line"] in _PREMIUM_LINES.get(provider, frozenset()):
+        return True
+    return provider is Provider.CODEX and option.description.lower().startswith(_CODEX_PREMIUM_DESCRIPTION)
 
 
 def _suggested(provider: Provider, options: tuple[ModelOption, ...], configured: str | None) -> str:
@@ -84,7 +93,7 @@ def _suggested(provider: Provider, options: tuple[ModelOption, ...], configured:
     the premium model would spend usage fastest on routine runs.
     """
     names = [option.model for option in options]
-    candidates = [name for name in names if not is_premium(provider, name)] or names
+    candidates = [option.model for option in options if not is_premium(provider, option)] or names
     return configured if configured in candidates else candidates[0]
 
 
@@ -109,20 +118,22 @@ class Catalog:
     suggested_model: str
     # Models the CLI still lists that a newer one in the same catalog replaces.
     older_models: frozenset[str] = frozenset()
+    # Why a newer model may be missing from this catalog, when something in it says so.
+    update_hint: str | None = None
 
     def find(self, model: str) -> ModelOption | None:
         return next((option for option in self.models if option.model == model), None)
 
     def non_premium_models(self) -> list[str]:
         """The models low usage never refuses, the suggested one first."""
-        names = [option.model for option in self.models if not is_premium(self.provider, option.model)]
+        names = [option.model for option in self.models if not is_premium(self.provider, option)]
         return sorted(names, key=lambda name: name != self.suggested_model)
 
     def describe(self) -> str:
         parts = []
         for option in self.models:
             marker = " (suggested)" if option.model == self.suggested_model else ""
-            if is_premium(self.provider, option.model):
+            if is_premium(self.provider, option):
                 marker += " (premium)"
             purpose = f": {option.purpose.rstrip('.')}" if option.purpose else ""
             parts.append(f"{option.model}{marker} [{', '.join(option.efforts)}]{purpose}")
@@ -133,43 +144,79 @@ def _version(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split("."))
 
 
-def _replaced_by_newer(models: Iterable[str]) -> set[str]:
+def _replaced_by_newer(provider: Provider, options: Iterable[ModelOption]) -> set[str]:
     """The models a newer one in the same catalog replaces.
 
     A slug such as ``gpt-6.1-sol`` or ``gemini-4-neon`` names a version and a
     model line. It is replaced when the catalog lists a newer version of the
     same line (``gpt-6.2-sol``), or a newer major version under the same
-    prefix (any ``gpt-6.x`` replaces every ``gpt-5.x``), since lines are
-    renamed between generations. A slug without a version is never replaced.
+    prefix (``gpt-6-sol`` replaces every everyday ``gpt-5.x``), since lines are
+    renamed between generations. A new major version replaces premium models
+    only with a premium one and the rest only with another that is not: a
+    generation can start with either (gpt-6-astra came 19 days before
+    gpt-6-sol), and the other kind must stay on offer until its own successor
+    ships. A slug without a version is never replaced.
     """
-    parsed: dict[str, tuple[str, tuple[int, ...], str]] = {}
-    for model in models:
-        match = _VERSIONED_SLUG_RE.match(model)
+    parsed: dict[str, tuple[str, tuple[int, ...], str, bool]] = {}
+    for option in options:
+        match = _VERSIONED_SLUG_RE.match(option.model)
         if match is not None:
-            parsed[model] = (match["prefix"], _version(match["version"]), match["line"])
+            premium = is_premium(provider, option)
+            parsed[option.model] = (match["prefix"], _version(match["version"]), match["line"] or "", premium)
     newest_line: dict[tuple[str, str], tuple[int, ...]] = {}
-    newest_major: dict[str, int] = {}
-    for prefix, version, line in parsed.values():
+    newest_major: dict[tuple[str, bool], int] = {}
+    for prefix, version, line, premium in parsed.values():
         newest_line[(prefix, line)] = max(newest_line.get((prefix, line), version), version)
-        newest_major[prefix] = max(newest_major.get(prefix, version[0]), version[0])
+        newest_major[(prefix, premium)] = max(newest_major.get((prefix, premium), version[0]), version[0])
     return {
         model
-        for model, (prefix, version, line) in parsed.items()
-        if version < newest_line[(prefix, line)] or version[0] < newest_major[prefix]
+        for model, (prefix, version, line, premium) in parsed.items()
+        if version < newest_line[(prefix, line)] or version[0] < newest_major[(prefix, premium)]
     }
+
+
+def _newer_than_listed(model: str, catalog: Catalog) -> bool:
+    """Whether ``model`` names a newer version of its line than ``catalog`` lists, or of its maker's models."""
+    wanted = _VERSIONED_SLUG_RE.match(model)
+    if wanted is None:
+        return False
+    listed = [match for option in catalog.models if (match := _VERSIONED_SLUG_RE.match(option.model)) is not None]
+    same_maker = [match for match in listed if match["prefix"] == wanted["prefix"]]
+    same_line = [match for match in same_maker if match["line"] == wanted["line"]]
+    versions = [_version(match["version"]) for match in same_line or same_maker]
+    return bool(versions) and _version(wanted["version"]) > max(versions)
 
 
 def _described_as_older(option: ModelOption) -> bool:
     """Whether Codex's own description retires ``option``.
 
-    "Legacy" always does. "Previous generation" does only for a slug
+    "Legacy" always does. "Previous generation" does so only for a slug
     ``_replaced_by_newer`` cannot compare: OpenAI relabels a model the day its
     successor ships, but lists the successor only to a CLI new enough to run
     it, so on an older CLI the relabelled model is still the newest there is.
     """
-    description = option.description.lower()
-    return description.startswith("legacy") or (
-        description.startswith("previous generation") and _VERSIONED_SLUG_RE.match(option.model) is None
+    return option.description.lower().startswith("legacy") or (
+        _described_as_previous(option) and _VERSIONED_SLUG_RE.match(option.model) is None
+    )
+
+
+def _described_as_previous(option: ModelOption) -> bool:
+    return option.description.lower().startswith("previous generation")
+
+
+def _codex_update_hint(options: Iterable[ModelOption]) -> str | None:
+    """Say that a newer model may exist when Codex calls one still on offer previous-generation.
+
+    Its successor is missing from the same catalog, so the CLI is too old to
+    be told of it, or the account may not use it: the newest Sol and Astra
+    open to a free plan are previous-generation ones.
+    """
+    relabelled = [f"`{option.model}`" for option in options if _described_as_previous(option)]
+    if not relabelled:
+        return None
+    return (
+        f"Codex describes {', '.join(relabelled)} as previous-generation but lists no successor: the installed "
+        "codex CLI may be too old for it, or the plan may not include it. Updating the codex CLI may add it."
     )
 
 
@@ -223,11 +270,22 @@ def parse_codex_catalog(payload: str, configured_model: str | None = None) -> Ca
         raise CatalogError(f"Unrecognised `codex debug models` output: {type(exc).__name__}: {exc}") from exc
     if not options:
         raise CatalogError("`codex debug models` listed no visible models")
-    older = _replaced_by_newer(option.model for option in options) | {
+    older = _replaced_by_newer(Provider.CODEX, options) | {
         option.model for option in options if _described_as_older(option)
     }
     options, older_models = _newest(options, older)
-    return Catalog(Provider.CODEX, options, _suggested(Provider.CODEX, options, configured_model), older_models)
+    return Catalog(
+        Provider.CODEX,
+        options,
+        _suggested(Provider.CODEX, options, configured_model),
+        older_models,
+        _codex_update_hint(options),
+    )
+
+
+def _gemini_purpose(family: str) -> str:
+    match = _VERSIONED_SLUG_RE.match(family)
+    return _GEMINI_LINE_PURPOSES.get(match["line"] or "", "") if match is not None else ""
 
 
 def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> Catalog:
@@ -259,18 +317,16 @@ def parse_gemini_catalog(payload: str, configured_label: str | None = None) -> C
         label_families[label] = family
     if not efforts:
         raise CatalogError("`agy models` listed no Gemini models with effort levels")
-    options, older_models = _newest(
-        tuple(
-            ModelOption(
-                model=family,
-                efforts=_ordered_efforts(levels),
-                description=labels[family],
-                purpose=_GEMINI_MODEL_PURPOSES.get(family, ""),
-            )
-            for family, levels in efforts.items()
-        ),
-        _replaced_by_newer(efforts),
+    listed = tuple(
+        ModelOption(
+            model=family,
+            efforts=_ordered_efforts(levels),
+            description=labels[family],
+            purpose=_gemini_purpose(family),
+        )
+        for family, levels in efforts.items()
     )
+    options, older_models = _newest(listed, _replaced_by_newer(Provider.GEMINI, listed))
     configured = label_families.get(configured_label or "")
     return Catalog(Provider.GEMINI, options, _suggested(Provider.GEMINI, options, configured), older_models)
 
@@ -394,6 +450,14 @@ class CatalogService:
                 self._cache[provider] = (self._clock(), catalog)
             return catalog
 
+    def is_premium(self, provider: Provider, model: str) -> bool:
+        """Whether ``model`` is the provider's premium model; by its name alone when the catalog cannot be read."""
+        try:
+            option = self.get(provider).find(model)
+        except CatalogError:
+            option = None
+        return is_premium(provider, option or ModelOption(model, (), ""))
+
     def _describe_one(self, provider: Provider) -> str:
         try:
             return self.get(provider).describe()
@@ -485,8 +549,15 @@ class CatalogService:
                 f"Options:\n{catalog.describe()}"
             )
         if option is None:
+            cli = "codex" if chosen is Provider.CODEX else "agy"
+            too_old = (
+                f" It is newer than any the catalog lists: the installed {cli} CLI may be too old for it, or the "
+                f"plan may not include it. Updating the {cli} CLI may add it."
+                if _newer_than_listed(model, catalog)
+                else ""
+            )
             raise InvocationValidationError(
-                f"Unknown {chosen.value} model `{model}`. Options:\n{catalog.describe()}"
+                f"Unknown {chosen.value} model `{model}`.{too_old} Options:\n{catalog.describe()}"
             )
         effort = reasoning_effort or default_effort
         if effort not in option.efforts:

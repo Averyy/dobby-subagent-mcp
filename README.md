@@ -108,12 +108,12 @@ Unknown argument names are rejected.
 
 `provider` and `model` are required and have no default. `reasoning_effort` is optional and defaults to `high` for `review`, as OpenAI recommends for reviewer agents, and `medium` for every other tool.
 
-`list_models` reads the catalogs live from each CLI and offers only the newest models. As of December 2026:
+`list_models` reads the catalogs live from each CLI and offers only the newest models, so most new models need no Dobby update:
 
-- **Codex:** `gpt-6.2-sol` for everyday work, `gpt-6.3-astra` for the hardest. Codex lists a new model only to a CLI new enough to run it: `gpt-6.3-astra` needs `codex-cli` 0.177.0 or newer.
-- **Gemini:** `gemini-4-hydrogen` (fastest, cheapest) for routine work, `gemini-4-neon` for complex multi-file work, `gemini-4-carbon` (slowest) for audits and deep research.
+- **Codex:** Sol for everyday work, Luna (cheapest) for routine edits, Astra for the hardest. Codex lists a new model only to a CLI new enough to run it, so keep `codex-cli` up to date; `update_hint` says when yours looks too old.
+- **Gemini:** Hydrogen (fastest, cheapest) for routine work, Neon for complex multi-file work, Carbon (slowest) for audits and deep research.
 
-`gpt-6.3-astra` and `gemini-4-carbon` are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
+Astra and Carbon are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
 
 ### Usage limits
 

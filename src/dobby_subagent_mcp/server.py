@@ -651,10 +651,11 @@ def _list_models(
                         model=o.model,
                         reasoning_efforts=list(o.efforts),
                         description=o.purpose or o.description,
-                        premium=is_premium(provider, o.model),
+                        premium=is_premium(provider, o),
                     )
                     for o in catalog.models
                 ],
+                update_hint=catalog.update_hint,
                 usage=remaining,
             )
         )
@@ -765,7 +766,7 @@ def _build_server(
 
         def check() -> list[str]:
             provider, model = request.provider, request.model
-            if follow_up or provider is None or model is None or not is_premium(provider, model):
+            if follow_up or provider is None or model is None or not catalogs.is_premium(provider, model):
                 return usage.check(request.provider)
             return usage.check(
                 provider,
@@ -1197,7 +1198,8 @@ def _build_server(
         description=(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
             "`codex debug models` and `agy models` and cached for 10 minutes. Only the newest models are offered; "
-            "each model's description says what it is for. usage gives each provider's remaining 5-hour and "
+            "each model's description says what it is for, and update_hint says when the installed CLI may be too old "
+            "for a newer one. usage gives each provider's remaining 5-hour and "
             "weekly limits, read within the last minute and again right after each run; Dobby refuses a run on a "
             "provider whose limit is used "
             "up, so choose one with room. Each model's premium flag marks the provider's most capable model, "

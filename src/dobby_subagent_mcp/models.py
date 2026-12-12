@@ -744,6 +744,13 @@ class ProviderModels(BaseModel):
     )
     models: list[ModelInfo] = Field(default_factory=list)
     error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")
+    update_hint: str | None = Field(
+        default=None,
+        description=(
+            "Why a newer model may be missing from models, such as an installed CLI too old for it; tell the "
+            "user. Null when nothing suggests one is."
+        ),
+    )
     usage: ProviderUsage | None = Field(
         default=None,
         description=(

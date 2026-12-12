@@ -24,6 +24,7 @@ from dobby_subagent_mcp.backends.codex.command import (
     permission_profile_name,
 )
 from dobby_subagent_mcp.backends.codex.runtime import list_codex_mcp_servers
+from dobby_subagent_mcp.catalog import load_codex_catalog
 from dobby_subagent_mcp.models import InvocationRequest, ReviewAgent, RunStatus, ToolName
 from dobby_subagent_mcp.prompts import ReviewAssignment
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
@@ -88,7 +89,7 @@ async def test_a_live_build_writes_only_its_workspace(tmp_path: Path) -> None:
     runner.codex_binary = codex_binary
     request = InvocationRequest(
         provider="codex",
-        model="gpt-6.1-sol",
+        model=load_codex_catalog(codex_binary).suggested_model,
         reasoning_effort="low",
         prompt=BUILD_PROMPT,
         repo_root=str(repo),
@@ -153,7 +154,7 @@ async def test_a_live_isolated_build_writes_its_worktree_and_not_the_callers_che
     runner.codex_binary = codex_binary
     request = InvocationRequest(
         provider="codex",
-        model="gpt-6.1-sol",
+        model=load_codex_catalog(codex_binary).suggested_model,
         reasoning_effort="low",
         prompt=ISOLATED_PROMPT.format(caller=repo),
         repo_root=str(repo),
@@ -569,7 +570,7 @@ async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
     from mcp.server.mcpserver import Context
 
     from dobby_subagent_mcp import server as server_module
-    from dobby_subagent_mcp.catalog import CatalogService, load_codex_catalog
+    from dobby_subagent_mcp.catalog import CatalogService
     from dobby_subagent_mcp.models import Provider
 
     codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")

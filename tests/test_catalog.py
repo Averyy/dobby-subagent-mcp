@@ -110,6 +110,41 @@ def test_a_codex_cli_too_old_for_the_newest_model_still_offers_the_one_before_it
     assert "gpt-6.3-astra" in [m.model for m in after_upgrade.models]
     assert "gpt-6.2-astra" in after_upgrade.older_models
 
+    # Asked for by name, or only listing models, the caller learns the CLI may be the reason.
+    service = CatalogService({Provider.CODEX: lambda: before_upgrade})
+    with pytest.raises(InvocationValidationError, match="newer than any .* codex CLI may be too old"):
+        service.choose("codex", "gpt-6.3-astra", None, default_effort="medium")
+    listed = server_module._list_models(service, static_usage(), (Provider.CODEX,)).providers[0]
+    assert "gpt-6.2-astra" in listed.update_hint
+    assert after_upgrade.update_hint is None
+
+
+@pytest.mark.parametrize(
+    "top_model, description",
+    [
+        ("gpt-7-astra", "Frontier intelligence for the most demanding work."),
+        ("gpt-7-nova", "Our most capable model."),
+        ("gpt-7", "Our most capable model."),
+    ],
+)
+def test_a_new_generation_that_starts_with_its_top_model_keeps_the_everyday_models(top_model: str, description: str) -> None:
+    """gpt-6-astra shipped 19 days before gpt-6-sol. The top model is premium whatever its line
+    is called, and only an everyday model of the new generation retires the older ones."""
+    payload = json.loads(_versioned_codex_payload())
+    new = {**payload["models"][0], "slug": top_model, "priority": 0, "description": description}
+    payload["models"].append(new)
+    service = CatalogService({Provider.CODEX: lambda: parse_codex_catalog(json.dumps(payload))})
+    first = server_module._list_models(service, static_usage(), (Provider.CODEX,)).providers[0]
+
+    assert first.suggested_model == "gpt-6.2-sol"
+    assert {m.model: m.premium for m in first.models if m.premium} == {top_model: True}
+    assert {"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} <= {m.model for m in first.models}
+    assert service.is_premium(Provider.CODEX, top_model)
+
+    payload["models"].append({**new, "slug": "gpt-7-sol", "description": "Fast, go-to model for everyday work."})
+    complete = parse_codex_catalog(json.dumps(payload))
+    assert (complete.suggested_model, [m.model for m in complete.models]) == ("gpt-7-sol", [top_model, "gpt-7-sol"])
+
 
 def test_only_codex_efforts_that_set_reasoning_depth_are_offered() -> None:
     """GPT-6.3 Astra lists `persistent`, which works for hours on one request, beside `ultra`,
@@ -162,8 +197,8 @@ def test_list_models_describes_a_model_by_its_purpose_else_its_name() -> None:
     listed = server_module._list_models(service, static_usage(), (Provider.GEMINI,))
 
     assert [(m.model, m.description) for m in listed.providers[0].models] == [
-        ("gemini-4-neon", catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-neon"]),
-        ("gemini-4-carbon", catalog_module._GEMINI_MODEL_PURPOSES["gemini-4-carbon"]),
+        ("gemini-4-neon", catalog_module._GEMINI_LINE_PURPOSES["neon"]),
+        ("gemini-4-carbon", catalog_module._GEMINI_LINE_PURPOSES["carbon"]),
         ("gemini-4-boron", "Gemini 4 Boron"),
     ]
 
