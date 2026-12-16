@@ -167,7 +167,7 @@ DOBBY_GITIGNORE_ENTRY = ".dobby/"
 RECURSION_GUARD_ENV = "DOBBY_ACTIVE"
 # A usage window with less than this much left refuses the provider's premium
 # model unless the caller sets allow_premium.
-PREMIUM_USAGE_PERCENT = 25
+PREMIUM_USAGE_PERCENT = 10
 # Set in every worker's environment to the run's task id.
 RUN_ID_ENV = "DOBBY_RUN_ID"
 READ_ONLY_TOOLS = frozenset({ToolName.PLAN, ToolName.RESEARCH, ToolName.BRAINSTORM, ToolName.REVIEW})

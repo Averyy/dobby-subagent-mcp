@@ -185,7 +185,7 @@ async def test_omitting_danger_keeps_every_mutating_tool_sandboxed(wired) -> Non
 
 @pytest.mark.asyncio
 async def test_low_usage_refuses_the_premium_model_unless_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Under 25% left, a premium request is refused naming the cheaper model; allow_premium runs it anyway."""
+    """Under 10% left, a premium request is refused naming the cheaper model; allow_premium runs it anyway."""
     from mcp.server.mcpserver import Context
 
     options = tuple(ModelOption(m, ("medium",), m) for m in ("gpt-6.2-sol", "gpt-6.2-astra"))
@@ -194,7 +194,7 @@ async def test_low_usage_refuses_the_premium_model_unless_allowed(tmp_path: Path
         "create_catalogs",
         lambda: CatalogService({Provider.CODEX: lambda: Catalog(Provider.CODEX, options, "gpt-6.2-sol")}),
     )
-    low = ProviderUsage(windows=[UsageWindow(window="5h", remaining_percent=20), UsageWindow(window="weekly", remaining_percent=60)])
+    low = ProviderUsage(windows=[UsageWindow(window="5h", remaining_percent=8), UsageWindow(window="weekly", remaining_percent=60)])
     monkeypatch.setattr(server_module, "create_usage", lambda: UsageService({Provider.CODEX: lambda: low}))
     _server, tools, runner, _bg, repo = _wire(tmp_path, monkeypatch)
     call = {"provider": "codex", "prompt": "p", "repo_root": str(repo)}
@@ -208,7 +208,7 @@ async def test_low_usage_refuses_the_premium_model_unless_allowed(tmp_path: Path
     await tools["build"].run({**call, "model": "gpt-6.2-sol"}, Context())
     assert [c["request"].model for c in runner.calls] == ["gpt-6.2-astra", "gpt-6.2-sol"]
     assert any("allow_premium" in w for w in runner.calls[0]["warnings"])
-    assert runner.calls[1]["warnings"] == []
+    assert not any("allow_premium" in w for w in runner.calls[1]["warnings"])
 
     # start_run is checked the same way, and hands off through prepare_async (the fake runner has no blocking prepare).
     with pytest.raises(Exception, match="premium model"):
