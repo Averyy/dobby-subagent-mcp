@@ -73,7 +73,7 @@ def test_built_distributions_include_runtime_assets_and_metadata(tmp_path: Path)
         metadata = archive.read(f"{DIST_BASENAME}-{VERSION}.dist-info/METADATA").decode("utf-8")
         entry_points = archive.read(f"{DIST_BASENAME}-{VERSION}.dist-info/entry_points.txt").decode("utf-8")
 
-    assert "Project-URL: Homepage, https://github.com/Averyy/dobby-subagent-mcp" in metadata
+    assert "Project-URL: Homepage, https://www.dobbys.dev" in metadata
     assert "Project-URL: Repository, https://github.com/Averyy/dobby-subagent-mcp" in metadata
     assert "Project-URL: Issues, https://github.com/Averyy/dobby-subagent-mcp/issues" in metadata
     assert "Classifier: Development Status :: 3 - Alpha" in metadata

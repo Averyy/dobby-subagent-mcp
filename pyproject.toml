@@ -1,6 +1,6 @@
 [project]
 name = "dobby-subagent-mcp"
-version = "0.2.11"
+version = "0.2.12"
 description = "Local stdio MCP server that delegates scoped tasks to Codex or Gemini (Antigravity) worker subagents"
 readme = "README.md"
 license = "MIT"
@@ -31,7 +31,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Averyy/dobby-subagent-mcp"
+Homepage = "https://www.dobbys.dev"
+Changelog = "https://github.com/Averyy/dobby-subagent-mcp/blob/main/CHANGELOG.md"
 Repository = "https://github.com/Averyy/dobby-subagent-mcp"
 Issues = "https://github.com/Averyy/dobby-subagent-mcp/issues"
 

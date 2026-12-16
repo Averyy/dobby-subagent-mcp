@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.12 - 2026-12-16
+
+- Dobby has a website, [www.dobbys.dev](https://www.dobbys.dev), linked from the README and the PyPI page. Nothing in the server changed.
+
 ## 0.2.11 - 2026-12-12
 
 - Fixed a process leak: a process the worker left in the background, such as an emulator or a development server, kept running after its run ended, for weeks in one case. Codex starts every command in a process group of its own, which killing the worker's group missed. Dobby now finds what a run left by the environment it inherited, stops it when the run ends, however it ends, and names it in `warnings`. On macOS a leftover made only of Apple's own programs (a shell loop around `sleep`, say) is still missed, since macOS hides their environment.

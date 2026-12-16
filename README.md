@@ -1,5 +1,7 @@
 # Dobby Subagent MCP
 
+**[www.dobbys.dev](https://www.dobbys.dev)**: meet Dobby, your agent's agent.
+
 A local stdio MCP server that hands one task to a worker CLI and returns a structured result. Detailed behaviour is in [docs/reference.md](https://github.com/Averyy/dobby-subagent-mcp/blob/main/docs/reference.md).
 
 | Provider | Worker | Platforms |
