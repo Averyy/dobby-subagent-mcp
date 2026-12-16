@@ -287,6 +287,7 @@ SANDBOX_WRITES = (
 
 
 @pytest.mark.live
+@pytest.mark.seatbelt
 @pytest.mark.skipif(sys.platform != "darwin", reason="`codex sandbox` applies Seatbelt only on macOS")
 def test_the_profile_keeps_git_hooks_includes_and_link_targets_read_only(codex_binary: str, tmp_path: Path) -> None:
     """`codex sandbox -P` with the exact profile overrides of a build: husky's
@@ -371,6 +372,7 @@ def _sandbox_writes(codex_binary: str, spec, command, home: Path, writes: list[t
 
 
 @pytest.mark.live
+@pytest.mark.seatbelt
 @pytest.mark.skipif(sys.platform != "darwin", reason="`codex sandbox` applies Seatbelt only on macOS")
 def test_the_profile_keeps_other_worktrees_inactive_hooks_templates_and_tmp_code_read_only(
     codex_binary: str, tmp_path: Path

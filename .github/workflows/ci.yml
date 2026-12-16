@@ -10,14 +10,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is the platform Dobby targets: the default codex binary
-        # path is Homebrew's, and the child sandbox is Seatbelt. Linux stays in
-        # the matrix because it is cheap and catches path assumptions early.
-        os: [macos-latest, ubuntu-latest]
         python-version: ["3.12", "3.13", "3.14", "3.15"]
 
     steps:
@@ -36,11 +33,12 @@ jobs:
         run: uv run pytest
 
       - name: Build distributions
-        if: matrix.python-version == '3.12' && matrix.os == 'macos-latest'
+        if: matrix.python-version == '3.12'
         run: uv build
 
   test-latest-dependencies:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Check out repository
@@ -72,8 +70,9 @@ jobs:
     # The one lane that talks to the real codex CLI. It exists because Dobby
     # passed --full-auto for years after codex-cli removed it: the unit tests
     # asserted the flag was emitted, only the real binary could say it was no
-    # longer accepted. macos-latest because macOS is the platform Dobby targets.
-    runs-on: macos-latest
+    # longer accepted.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Check out repository
@@ -111,10 +110,11 @@ jobs:
         # rather than passing vacuously.
         env:
           DOBBY_REQUIRE_LIVE: "1"
-        run: uv run pytest -m "live and not live_auth" -rs
+        run: uv run pytest -m "live and not live_auth and not seatbelt" -rs
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Check out repository

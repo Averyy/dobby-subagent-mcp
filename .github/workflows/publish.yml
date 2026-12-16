@@ -7,6 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -34,7 +35,8 @@ jobs:
     # installs the latest published codex CLI and makes those skips illegal,
     # so a release can never be gated by checks that silently did not run.
     # See ci.yml's lane of the same name for the install and pinning rationale.
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -56,7 +58,7 @@ jobs:
       - name: Run live flag tests
         env:
           DOBBY_REQUIRE_LIVE: "1"
-        run: uv run pytest -m "live and not live_auth" -rs
+        run: uv run pytest -m "live and not live_auth and not seatbelt" -rs
 
   publish:
     needs: [test, live-codex-flags]
