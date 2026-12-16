@@ -87,3 +87,29 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           packages-dir: dist/
+
+  website:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Rebuild dobbys.dev with the new version
+        env:
+          DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::warning::VERCEL_DEPLOY_HOOK is not set, so dobbys.dev was not rebuilt"
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          for _ in $(seq 40); do
+            found="$(curl -fsS --max-time 10 https://pypi.org/pypi/dobby-subagent-mcp/json | jq -r .info.version || true)"
+            if [ "$found" = "$version" ]; then
+              curl -fsS --max-time 30 --retry 3 -o /dev/null -X POST "$DEPLOY_HOOK"
+              echo "Asked Vercel to rebuild dobbys.dev with $version"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::PyPI does not show $version yet, so dobbys.dev was not rebuilt"
+          exit 1
