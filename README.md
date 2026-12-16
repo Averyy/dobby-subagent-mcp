@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://www.dobbys.dev">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/Averyy/dobby-subagent-mcp/main/docs/images/dobby.jpg">
+      <img src="https://raw.githubusercontent.com/Averyy/dobby-subagent-mcp/main/docs/images/dobby.webp" width="100%" alt="Dobby, an elderly house-elf in patched rags, waves from behind a red steel window. Beside him a note says: Your agent's agent.">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/dobby-subagent-mcp/"><img src="https://img.shields.io/pypi/v/dobby-subagent-mcp?color=c80a00&label=PyPI" alt="Latest version on PyPI"></a>
+  <a href="https://github.com/Averyy/dobby-subagent-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Averyy/dobby-subagent-mcp/ci.yml?branch=main&label=tests" alt="Test status"></a>
+  <a href="https://github.com/Averyy/dobby-subagent-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f4d45" alt="MIT license"></a>
+</p>
+
 # Dobby Subagent MCP
 
 **[www.dobbys.dev](https://www.dobbys.dev)**: meet Dobby, your agent's agent.
@@ -10,6 +25,10 @@ A local stdio MCP server that hands one task to a worker CLI and returns a struc
 | `gemini` | Google models through the Antigravity CLI (`agy`) | macOS |
 
 ## Tools
+
+<p align="center">
+  <a href="https://www.dobbys.dev/#tools"><img src="https://raw.githubusercontent.com/Averyy/dobby-subagent-mcp/main/docs/images/tools.webp" width="100%" alt="Seven small scenes of Dobby at work: plan, research, brainstorm, build, validate, review and reverse engineer"></a>
+</p>
 
 | Tool | What it does |
 | --- | --- |
