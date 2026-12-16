@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.13 - 2026-12-16
+
+- The README badges, also shown on the PyPI page, share one colour, and the tests badge turns red when tests fail. Nothing in the server changed.
+
 ## 0.2.12 - 2026-12-16
 
 - The premium model is refused under low usage only when a usage window has under 10% left, not 25%. `allow_premium` still runs it below that.
