@@ -4,7 +4,7 @@ All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
 ## 0.2.12 - 2026-12-16
 
-- Dobby has a website, [www.dobbys.dev](https://www.dobbys.dev), linked from the README and the PyPI page. Nothing in the server changed.
+- Dobby has a website, [www.dobbys.dev](https://www.dobbys.dev), linked from the README and the PyPI page, and the README now shows pictures of Dobby. Nothing in the server changed.
 
 ## 0.2.11 - 2026-12-12
 
