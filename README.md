@@ -27,7 +27,7 @@ A local stdio MCP server that hands one task to a worker CLI and returns a struc
 ## Tools
 
 <p align="center">
-  <a href="https://www.dobbys.dev/#tools"><img src="https://raw.githubusercontent.com/Averyy/dobby-subagent-mcp/main/docs/images/tools.webp" width="100%" alt="Seven small scenes of Dobby at work: plan, research, brainstorm, build, validate, review and reverse engineer"></a>
+  <a href="https://www.dobbys.dev"><img src="https://raw.githubusercontent.com/Averyy/dobby-subagent-mcp/main/docs/images/tools.webp" width="100%" alt="Seven small scenes of Dobby at work: plan, research, brainstorm, build, validate, review and reverse engineer"></a>
 </p>
 
 | Tool | What it does |
