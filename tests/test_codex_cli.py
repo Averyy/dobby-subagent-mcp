@@ -177,6 +177,21 @@ def test_codex_write_roots_are_the_profile_s_roots_and_tmp(
     assert roots.temp_roots == (slash_tmp if expected_temp else ())
 
 
+@pytest.mark.parametrize(("tool", "danger"), [(ToolName.PLAN, False), (ToolName.BUILD, False), (ToolName.BUILD, True)])
+def test_secret_named_variables_are_kept_out_of_the_worker_s_shell(tmp_path: Path, tool: ToolName, danger: bool) -> None:
+    """Codex leaves its KEY, SECRET and TOKEN filter off unless told otherwise, so every run turns it on."""
+    spec = make_spec(tmp_path, tool, danger=danger)
+
+    command = build_codex_command(
+        spec,
+        "/opt/homebrew/bin/codex",
+        spec.artifacts.output_schema_json,
+        REVIEW_AGENTS_ROOT,
+    )
+
+    assert codex_overrides(command)["shell_environment_policy"] == {"ignore_default_excludes": False}
+
+
 def test_read_only_tool_never_passes_advisory_roots_as_writable_roots(tmp_path: Path) -> None:
     spec = make_spec(tmp_path, ToolName.RESEARCH)
     advisory_root = tmp_path / "shared"

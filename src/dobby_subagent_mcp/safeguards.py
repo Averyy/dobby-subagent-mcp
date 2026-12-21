@@ -72,8 +72,8 @@ def without_secret_variables(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` minus every variable :func:`is_secret_variable` names.
 
     For the Gemini worker, whose shell sees its whole environment. The Codex
-    worker keeps its environment: Codex needs its own credentials, and its
-    ``shell_environment_policy`` already filters them from shell commands.
+    worker keeps its environment, since Codex needs its own credentials;
+    ``command.SECRET_FILTER_OVERRIDE`` keeps them out of its shell commands.
     """
     return {name: value for name, value in env.items() if not is_secret_variable(name)}
 

@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.14 - 2026-12-21
+
+- Security: a Codex worker's shell commands could read credentials in the server's environment, such as an `OPENAI_API_KEY` or `GITHUB_TOKEN` exported where Claude Code starts, and print them into the model's context and the run's logs. The docs said Codex filtered them, but its filter is off by default. Dobby now turns it on for every run, so variables whose name contains `KEY`, `SECRET` or `TOKEN` no longer reach the shell. If a build needs one, pass it with `set` under `[shell_environment_policy]` in your Codex config. Gemini workers were not affected.
+
 ## 0.2.13 - 2026-12-16
 
 - The README badges, also shown on the PyPI page, share one colour, and the tests badge turns red when tests fail. Nothing in the server changed.

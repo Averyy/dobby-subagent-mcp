@@ -43,6 +43,7 @@ class CodexCommand:
 # of which an mcp_servers override reaches.
 CONNECTORS_OFF_OVERRIDES = ("features.apps=false", "features.plugins=false")
 HOOKS_OFF_OVERRIDE = "features.hooks=false"
+SECRET_FILTER_OVERRIDE = "shell_environment_policy.ignore_default_excludes=false"
 
 
 def build_codex_command(
@@ -104,6 +105,8 @@ def build_codex_command(
         # project's `.codex/hooks.json`. Codex turns them on by default.
         "-c",
         HOOKS_OFF_OVERRIDE,
+        "-c",
+        SECRET_FILTER_OVERRIDE,
     ]
     for override in _mcp_disable_overrides(
         repository_roots(spec),
