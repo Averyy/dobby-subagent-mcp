@@ -17,6 +17,7 @@ from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES, FileRead, read_regular_file
 from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv
 from dobby_subagent_mcp.models import (
+    DEEPSEEK_SESSIONS_DIRNAME,
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     NO_REPO,
@@ -646,6 +647,7 @@ def private_runtime_root(task_id: str, *, user_home: Path | None = None, run_dir
     if run_id in (
         RETAINED_SESSIONS_DIRNAME,
         GEMINI_SESSIONS_DIRNAME,
+        DEEPSEEK_SESSIONS_DIRNAME,
         NO_REPO_SESSIONS_DIRNAME,
         NO_REPO_RUNS_DIRNAME,
     ):

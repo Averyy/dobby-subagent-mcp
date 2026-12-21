@@ -16,7 +16,7 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
 def worker_binary(provider: Provider) -> str:
-    """The provider's CLI: its override variable, then ``PATH``, then where it is usually installed."""
+    """The CLI that runs the provider: its override variable, then ``PATH``, then where it is usually installed."""
     if provider == Provider.GEMINI:
         variable, name, fallback = "AGY_BINARY", "agy", Path.home() / ".local" / "bin" / "agy"
     else:

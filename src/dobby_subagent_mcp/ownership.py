@@ -51,6 +51,7 @@ from dobby_subagent_mcp.fsutil import open_tree_directory, read_regular_file
 from dobby_subagent_mcp.leftovers import stop_leftovers
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
+    DEEPSEEK_SESSIONS_DIRNAME,
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     NO_REPO_RUNS_DIRNAME,
@@ -493,7 +494,13 @@ def sweep_private_runtimes(
             # The kept sessions have their own locks and expiry, and their own
             # sweep (``retained_sessions.sweep``); no-repo runs' records have
             # theirs (``no_repo_runs.sweep``). None of these is a runtime.
-            kept = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME, NO_REPO_SESSIONS_DIRNAME, NO_REPO_RUNS_DIRNAME)
+            kept = (
+                RETAINED_SESSIONS_DIRNAME,
+                GEMINI_SESSIONS_DIRNAME,
+                DEEPSEEK_SESSIONS_DIRNAME,
+                NO_REPO_SESSIONS_DIRNAME,
+                NO_REPO_RUNS_DIRNAME,
+            )
             names = sorted(entry.name for entry in entries if entry.name not in kept)
     except OSError:
         return report

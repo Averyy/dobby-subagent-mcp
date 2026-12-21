@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import no_repo_runs, ownership, paths, retained_sessions, run_records
+from dobby_subagent_mcp import deepseek, no_repo_runs, ownership, paths, retained_sessions, run_records
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -25,6 +25,7 @@ from dobby_subagent_mcp.backends.base import (
     WriteRoots,
 )
 from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
+from dobby_subagent_mcp.backends.codex.deepseek_worker import DeepSeekWorker
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
 from dobby_subagent_mcp.backends.gemini.command import expressible, mcp_servers_for_tool
 from dobby_subagent_mcp.backends.gemini.runtime import user_mcp_servers
@@ -109,7 +110,7 @@ from dobby_subagent_mcp.review_scope import (
 )
 from dobby_subagent_mcp.run_usage import window_usage
 from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
-from dobby_subagent_mcp.usage import _PROVIDER_NAMES, USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
+from dobby_subagent_mcp.usage import USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
 from dobby_subagent_mcp.worktrees import (
     WorktreeRemoval,
     branch_name,
@@ -413,7 +414,8 @@ class DobbyRunner:
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
             return GeminiWorker(self.agy_binary, self.worker_schema_path, self.review_agents_root)
-        return CodexWorker(self.codex_binary, self.review_agents_root, self.worker_schema_path)
+        worker = DeepSeekWorker if provider == Provider.DEEPSEEK else CodexWorker
+        return worker(self.codex_binary, self.review_agents_root, self.worker_schema_path)
 
     async def _run_registered(
         self,
@@ -778,7 +780,7 @@ class DobbyRunner:
                 # could not reach the bridge socket anyway.
                 ghidra_helper_root=(
                     ghidra_helper_root(spec.sandbox_roots)
-                    if spec.provider == Provider.CODEX and spec.ghidra_available
+                    if spec.provider.runs_codex and spec.ghidra_available
                     else None
                 ),
                 review_scope=review_scope,
@@ -828,7 +830,9 @@ class DobbyRunner:
         Measured only against a good reading from just before the run, the
         one its check used.
         """
-        name = _PROVIDER_NAMES[spec.provider]
+        name = spec.provider.label
+        if spec.provider == Provider.DEEPSEEK:
+            return None, f"{name} is prepaid and has no usage windows; cost_usd estimates what the run cost."
         before = active_run.usage_before
         if self._usage is None or before is None:
             return None, f"Dobby had no reading of {name}'s usage from just before the run."
@@ -851,7 +855,7 @@ class DobbyRunner:
         A reading still going when the wait ends finishes on its own and
         refreshes the cache; a cancel never waits for it.
         """
-        name = _PROVIDER_NAMES[active_run.spec.provider]
+        name = active_run.spec.provider.label
         windows = None
         if usage_after is not None:
             done, _pending = await asyncio.wait({usage_after}, timeout=USAGE_AFTER_RUN_WAIT_SECONDS)
@@ -873,8 +877,14 @@ class DobbyRunner:
             # is not counted as overlapping this measurement.
             concurrent = active_run.concurrent
             active_run.settled = True
+        cost = (
+            deepseek.estimated_cost_usd(outcome.tokens, datetime.now(timezone.utc))
+            if active_run.spec.provider == Provider.DEEPSEEK and outcome.tokens is not None
+            else None
+        )
         return RunUsage(
             tokens=outcome.tokens,
+            cost_usd=cost,
             # A worker Dobby stopped never reports its last request.
             tokens_complete=outcome.tokens_complete and not run_exit.interrupted,
             windows=windows,
@@ -1074,6 +1084,11 @@ class DobbyRunner:
             )
         if request.provider == Provider.GEMINI and request.danger:
             raise InvocationValidationError("danger is not supported with provider=gemini")
+        if request.provider == Provider.DEEPSEEK and review_uses_orchestrator(request.agents):
+            raise InvocationValidationError(
+                "provider=deepseek reviews with one lens at most. Pass one entry in agents, run one review per "
+                "lens, or use provider codex or gemini for a multi-lens review."
+            )
         if request.isolation == Isolation.WORKTREE and tool not in ISOLATION_TOOLS:
             raise InvocationValidationError(f"isolation is only supported for build, not {tool.value}")
         if request.start_point is not None and request.isolation == Isolation.NONE:
@@ -1173,7 +1188,7 @@ class DobbyRunner:
             fetchaller_available = "fetchaller" in allowed and mcp_server_is_enabled("fetchaller", repo_root=repo_root)
             ghidra_available = "ghidra" in allowed and mcp_server_is_enabled("ghidra", repo_root=repo_root)
 
-        if tool == ToolName.REVERSE_ENGINEER and request.provider == Provider.CODEX:
+        if tool == ToolName.REVERSE_ENGINEER and request.provider.runs_codex:
             # From the user's own Codex config only: the repository's can be
             # written by a worker, and must never widen a sandbox.
             for root in reverse_engineer_default_writable_roots():
@@ -1205,7 +1220,7 @@ class DobbyRunner:
             # reasoning is configured independently in _review_agent_overrides.
             reasoning_effort = "low"
         else:
-            reasoning_effort = request.reasoning_effort or default_reasoning_effort(tool)
+            reasoning_effort = request.reasoning_effort or default_reasoning_effort(tool, request.provider)
 
         return ResolvedInvocation(
             tool=tool,

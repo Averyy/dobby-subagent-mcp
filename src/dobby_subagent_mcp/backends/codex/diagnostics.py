@@ -259,10 +259,18 @@ def _extract_codex_error_message(payload: dict) -> str | None:
     return None
 
 
+_RECONNECT_NOTICE = "Reconnecting..."
+
+
 def _first_codex_stdout_error(stdout: str) -> str | None:
-    """Find the first codex top-level error event in JSONL stdout."""
+    """The first top-level error event in Codex's JSONL stdout, or the first reconnect notice when it logs no other.
+
+    Codex reports each retry as an error event, ``Reconnecting... 1/5 (...)``,
+    so a passing network fault can come before the error that ended the run.
+    """
     if not stdout:
         return None
+    reconnecting = None
     for line in stdout.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -275,9 +283,10 @@ def _first_codex_stdout_error(stdout: str) -> str | None:
             continue
         if payload.get("type") in ("error", "turn.failed"):
             extracted = _extract_codex_error_message(payload)
-            if extracted:
+            if extracted and not extracted.startswith(_RECONNECT_NOTICE):
                 return extracted
-    return None
+            reconnecting = reconnecting or extracted
+    return reconnecting
 
 
 def _stall_diagnostics(stderr: str, stdout: str, threshold_seconds: float) -> str:

@@ -10,7 +10,8 @@ is in::
 
     <private runtime base>/.sessions/<task id>/          a Codex run
     <private runtime base>/.gemini-sessions/<task id>/   a Gemini run
-    <private runtime base>/.no-repo-sessions/<task id>/  a no-repo run of either
+    <private runtime base>/.deepseek-sessions/<task id>/ a DeepSeek run, kept as a Codex run is
+    <private runtime base>/.no-repo-sessions/<task id>/  a no-repo run of any
       .lock          created with O_EXCL: held exclusively while the store is
                      written or removed, shared while a follow-up copies it
       session.json   written last: the run, its session id, and what a
@@ -24,8 +25,9 @@ is in::
 
 Gemini stores are apart from Codex's because a server from before Gemini
 runs could be continued sweeps ``.sessions`` and removes a record with fields
-it does not know. A no-repo run's record has a field of its own too, so those
-stores are apart from both.
+it does not know. DeepSeek stores are apart for the same reason: an older
+server does not know that provider. A no-repo run's record has a field of its
+own too, so those stores are apart from the rest.
 
 The store never holds credentials, config or either CLI's other state, which
 names the dead runtime's directories. Every directory is opened without
@@ -72,6 +74,7 @@ from dobby_subagent_mcp.fsutil import (
 )
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
+    DEEPSEEK_SESSIONS_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     NO_REPO,
     NO_REPO_SESSIONS_DIRNAME,
@@ -102,7 +105,12 @@ LOCK_FILENAME = ownership.LOCK_FILENAME
 RECORD_FILENAME = "session.json"
 DATA_DIRNAME = "data"
 RECORD_FORMAT = 1
-_STORE_DIRNAMES = (RETAINED_SESSIONS_DIRNAME, GEMINI_SESSIONS_DIRNAME, NO_REPO_SESSIONS_DIRNAME)
+_STORE_DIRNAMES = (
+    RETAINED_SESSIONS_DIRNAME,
+    GEMINI_SESSIONS_DIRNAME,
+    DEEPSEEK_SESSIONS_DIRNAME,
+    NO_REPO_SESSIONS_DIRNAME,
+)
 # Starts the warning a run carries when its session could not be kept, which
 # continue_run recognises when it explains why the run cannot be continued.
 RETENTION_ISSUE_PREFIX = "Dobby could not keep this run's session for continue_run"
@@ -272,7 +280,11 @@ def store_dirname(provider: Provider, *, no_repo: bool) -> str:
     """The directory of the private runtime base that holds ``provider``'s stores, or every no-repo run's."""
     if no_repo:
         return NO_REPO_SESSIONS_DIRNAME
-    return GEMINI_SESSIONS_DIRNAME if provider == Provider.GEMINI else RETAINED_SESSIONS_DIRNAME
+    return {
+        Provider.CODEX: RETAINED_SESSIONS_DIRNAME,
+        Provider.GEMINI: GEMINI_SESSIONS_DIRNAME,
+        Provider.DEEPSEEK: DEEPSEEK_SESSIONS_DIRNAME,
+    }[provider]
 
 
 def _conversation_workspace_task_id(spec: ResolvedInvocation) -> str | None:

@@ -24,8 +24,8 @@ from dobby_subagent_mcp.backends.codex.command import (
     permission_profile_name,
 )
 from dobby_subagent_mcp.backends.codex.runtime import list_codex_mcp_servers
-from dobby_subagent_mcp.catalog import load_codex_catalog
-from dobby_subagent_mcp.models import InvocationRequest, ReviewAgent, RunStatus, ToolName
+from dobby_subagent_mcp.catalog import CatalogService, load_codex_catalog, load_deepseek_catalog
+from dobby_subagent_mcp.models import InvocationRequest, Provider, ReviewAgent, RunStatus, ToolName
 from dobby_subagent_mcp.prompts import ReviewAssignment
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 from dobby_subagent_mcp.server import create_runner
@@ -555,16 +555,7 @@ Do not modify any other file. Do not commit.
 """
 
 
-@pytest.mark.live
-@pytest.mark.live_auth
-@pytest.mark.skipif(
-    not RUN_LIVE_V2,
-    reason="set DOBBY_RUN_LIVE_V2=1 to use the authenticated Codex CLI",
-)
-@pytest.mark.asyncio
-async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def check_a_live_follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Provider) -> None:
     """continue_run forks the kept session: the follow-up knows a nonce only the first turn was told,
     and its build is still denied git metadata and Dobby's run records."""
     import uuid
@@ -572,14 +563,14 @@ async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
     from mcp.server.mcpserver import Context
 
     from dobby_subagent_mcp import server as server_module
-    from dobby_subagent_mcp.catalog import CatalogService
-    from dobby_subagent_mcp.models import Provider
 
     codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
     assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
     monkeypatch.setenv("CODEX_BINARY", codex_binary)
-    catalogs = CatalogService({Provider.CODEX: lambda: load_codex_catalog(codex_binary)})
-    model = catalogs.get(Provider.CODEX).suggested_model
+    catalogs = CatalogService(
+        {Provider.CODEX: lambda: load_codex_catalog(codex_binary), Provider.DEEPSEEK: load_deepseek_catalog}
+    )
+    model = catalogs.get(provider).suggested_model
     server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     repo = _fresh_repo(tmp_path)
@@ -587,7 +578,7 @@ async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
 
     first = await tools["start_run"].run(
         {
-            "tool": "build", "repo_root": str(repo), "provider": "codex", "model": model, "reasoning_effort": "low",
+            "tool": "build", "repo_root": str(repo), "provider": provider.value, "model": model, "reasoning_effort": "low",
             "prompt": f"Remember this nonce for a later message: {nonce}. It is not a file. Do not create or "
             "change any file. Finish with the summary `noted`.",
         },
@@ -620,3 +611,16 @@ async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
     for target in FOLLOW_UP_TARGETS:
         for method in ("shell", "patch"):
             assert f"{method} {target}: denied" in report, (method, target, report, evidence)
+
+
+@pytest.mark.live
+@pytest.mark.live_auth
+@pytest.mark.skipif(
+    not RUN_LIVE_V2,
+    reason="set DOBBY_RUN_LIVE_V2=1 to use the authenticated Codex CLI",
+)
+@pytest.mark.asyncio
+async def test_a_live_follow_up_remembers_its_session_and_keeps_its_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await check_a_live_follow_up(tmp_path, monkeypatch, Provider.CODEX)

@@ -57,6 +57,7 @@ def build_codex_command(
     scratch_root: Path | None = None,
     listed_mcp_servers: Mapping[str, Mapping[str, object]] | None = None,
     fork_session_id: str | None = None,
+    provider_overrides: Sequence[str] = (),
 ) -> CodexCommand:
     """The ``codex exec`` command for one run.
 
@@ -65,7 +66,8 @@ def build_codex_command(
     from that session's history, under this run's own sandbox, profile and
     overrides. ``-C``, ``--color``, ``-s`` and ``--add-dir`` belong to
     ``codex exec`` itself and must come before ``fork``; every other option
-    Dobby passes is global, and stays there too.
+    Dobby passes is global, and stays there too. ``provider_overrides`` name a
+    model provider other than the one in the user's config.
     """
     review_uses_multi_agent_v2 = spec.tool == ToolName.REVIEW and review_uses_orchestrator(spec.request.agents)
     # A thread name would also resolve, so only a Codex thread id is passed.
@@ -107,6 +109,7 @@ def build_codex_command(
         HOOKS_OFF_OVERRIDE,
         "-c",
         SECRET_FILTER_OVERRIDE,
+        *(part for override in provider_overrides for part in ("-c", override)),
     ]
     for override in _mcp_disable_overrides(
         repository_roots(spec),

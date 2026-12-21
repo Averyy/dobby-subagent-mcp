@@ -290,7 +290,7 @@ def test_check_refuses_a_used_up_limit_naming_when_each_spent_window_resets() ->
 
     assert str(refused.value) == (
         "Codex's usage limit is used up, so Dobby did not start the run. The 5h limit resets at "
-        "2026-12-05T23:58:41Z. Use the other provider or wait; list_models shows each provider's remaining usage."
+        "2026-12-05T23:58:41Z. Use another provider or wait; list_models shows each provider's remaining usage."
     )
 
 

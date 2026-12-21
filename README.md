@@ -23,6 +23,7 @@ A local stdio MCP server that hands one task to a worker CLI and returns a struc
 | --- | --- | --- |
 | `codex` | OpenAI models through `codex exec` | macOS, Linux |
 | `gemini` | Google models through the Antigravity CLI (`agy`) | macOS |
+| `deepseek` | DeepSeek's Flash model through `codex exec`, paid per token from a prepaid balance | macOS, Linux |
 
 ## Tools
 
@@ -39,23 +40,32 @@ A local stdio MCP server that hands one task to a worker CLI and returns a struc
 | `validate` | Run the repository's build, test or lint commands. |
 | `review` | Review with one lens, or one subagent per lens. |
 | `reverse_engineer` | Investigate binaries, with Ghidra if configured. |
-| `list_models` | List each provider's models, reasoning efforts and remaining usage. |
+| `list_models` | List each provider's models, reasoning efforts and remaining usage or balance. |
 | `start_run` | Start any worker tool in the background and return a `task_id`. |
 | `wait_run` | Block until a background run, or the first of several, finishes. |
 | `get_run` | Return a run's status or final result without blocking. |
 | `list_runs` | List recent runs, to recover task ids. |
 | `cancel_run` | Stop a background run this server started. |
-| `continue_run` | Continue a finished Codex or Gemini run with a follow-up prompt in its own worker session, in the background. |
+| `continue_run` | Continue a finished run with a follow-up prompt in its own worker session, in the background. |
 
 ## Requirements
 
 - Python 3.12+ and `uv`.
 - A git worktree as the target. The read-only tools can also work [without a repository](#without-a-repository).
-- The CLI of each provider you use, signed in:
-  - **Codex:** `codex-cli` 0.170.0 or newer, with file-based credentials (the default) or `CODEX_API_KEY`. Keyring and in-memory credentials are refused.
-  - **Gemini:** macOS and `agy` 1.5.24 or newer; [follow-ups](#follow-ups) need 1.5.25.
+- For each provider you use:
+  - **Codex:** `codex-cli` 0.170.0 or newer, signed in with file-based credentials (the default) or `CODEX_API_KEY`. Keyring and in-memory credentials are refused.
+  - **Gemini:** macOS and `agy` 1.5.24 or newer, signed in; [follow-ups](#follow-ups) need 1.5.25.
+  - **DeepSeek:** `codex-cli` 0.179.0 or newer, and `DEEPSEEK_API_KEY` set in the environment Dobby starts in (see [DeepSeek setup](#deepseek-setup)). No ChatGPT sign-in is needed.
 
 Codex loads a project's own `.codex` config only for trusted projects. To enable it, run `codex exec --trust` in the repository once. Dobby warns when project config was skipped and never grants trust.
+
+### DeepSeek setup
+
+1. Create a key at [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) and add credit at [platform.deepseek.com/top_up](https://platform.deepseek.com/top_up). DeepSeek is prepaid.
+2. Export `DEEPSEEK_API_KEY` where your MCP client starts Dobby, then restart the client. On zsh put it in `~/.zshrc`, not `~/.zshenv`: zsh reads `~/.zshenv` in every shell, so a worker's shell commands would see it. A desktop app that does not read your shell startup files needs the variable in the MCP server's own `env` setting. Codex passes an MCP server only the variables it is told to: when Codex is your MCP client, add `env_vars = ["DEEPSEEK_API_KEY"]` under `[mcp_servers.dobby]` in its `config.toml`.
+3. Call `list_models`. `deepseek` shows its balance, or an error if the key is missing or rejected.
+
+Dobby points `codex exec` at DeepSeek for each run and changes nothing in your Codex config.
 
 Optional: [fetchaller-mcp](https://github.com/Averyy/fetchaller-mcp) gives workers web access, and [ghidra-mcp](https://github.com/bethington/ghidra-mcp) gives `reverse_engineer` Ghidra. Dobby reads them from each provider's own MCP config.
 
@@ -87,17 +97,18 @@ The server's instructions already explain how to call it. This only tells Claude
 - Offload build/test, review, research, planning and implementation to the `dobby` tools, one concrete task per call, called directly (not from inside a subagent).
 - Keep the default timeouts; use `timeout_seconds=1200` for multi-agent review.
 - For long work use `start_run`, then `wait_run`. Follow up on a finished run with `continue_run` within 24 hours, then `wait_run`.
-- For a second opinion, `start_run` the same `plan`, `research`, `brainstorm` or `review` task on `codex` and on `gemini`, each with its own model, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty, and compare. It spends both providers' usage; Gemini needs macOS.
+- For a second opinion, `start_run` the same `plan`, `research`, `brainstorm` or `review` task on each provider you want (`codex`, `gemini`, `deepseek`), each with its own model, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty, and compare. It spends each provider's usage; Gemini needs macOS.
 ```
 
 ### Environment variables
 
 | Variable | Effect |
 | --- | --- |
-| `CODEX_BINARY`, `AGY_BINARY` | Worker CLI to run. Otherwise the one on `PATH`, then `/opt/homebrew/bin/codex` or `~/.local/bin/agy`. |
+| `CODEX_BINARY`, `AGY_BINARY` | Worker CLI to run (`codex` runs DeepSeek too). Otherwise the one on `PATH`, then `/opt/homebrew/bin/codex` or `~/.local/bin/agy`. |
 | `CODEX_HOME` | The Codex home runs are seeded from (default `~/.codex`). |
 | `CLAUDE_CONFIG_DIR` | Where helper files a Codex config references are copied from (default `~/.claude`). |
 | `CODEX_API_KEY` | Codex credentials without an `auth.json`. |
+| `DEEPSEEK_API_KEY` | Your DeepSeek key. Required for `deepseek`. |
 | `XDG_CACHE_HOME` | Linux: private data is under `$XDG_CACHE_HOME/dobby` (default `~/.cache/dobby`). |
 | `RUST_LOG` | Codex log filter. Dobby sets one when it is unset. |
 | `DOBBY_ACTIVE`, `DOBBY_RUN_ID` | Set in every worker. Dobby refuses to run where `DOBBY_ACTIVE` is set. |
@@ -120,27 +131,34 @@ Worker tools and `start_run` take:
 | `agents` | `review` only: the lenses. |
 | `base` | `review` only: review what changed since this git revision. |
 | `isolation`, `start_point` | `build` only: work in a separate git worktree. |
-| `danger` | `build` and `reverse_engineer` on `codex` only: no sandbox. |
+| `danger` | `build` and `reverse_engineer` on `codex` and `deepseek` only: no sandbox. |
 | `allow_premium` | Run the premium model even when usage is under 10%. |
 
 Unknown argument names are rejected.
 
 ### Models and effort
 
-`provider` and `model` are required and have no default. `reasoning_effort` is optional and defaults to `high` for `review`, as OpenAI recommends for reviewer agents, and `medium` for every other tool.
+`provider` and `model` are required and have no default. `reasoning_effort` is optional and defaults to `high` for `review`, as OpenAI recommends for reviewer agents, and `medium` for every other tool. For `deepseek` it defaults to `high` for every tool, since DeepSeek has no `medium`.
 
-`list_models` reads the catalogs live from each CLI and offers only the newest models, so most new models need no Dobby update:
+`list_models` reads the catalogs live from each CLI, and DeepSeek's from its API, and offers only the newest models, so most new models need no Dobby update:
 
 - **Codex:** Sol for everyday work, Luna (cheapest) for routine edits, Astra for the hardest. Codex lists a new model only to a CLI new enough to run it, so keep `codex-cli` up to date; `update_hint` says when yours looks too old.
 - **Gemini:** Hydrogen (fastest, cheapest) for routine work, Neon for complex multi-file work, Carbon (slowest) for audits and deep research.
+- **DeepSeek:** `deepseek-flash` only, a low-cost model for everyday coding and research. DeepSeek points that name at its newest Flash release by itself, so Dobby follows it without an update. Other DeepSeek models, such as `deepseek-v4-pro`, are refused before a run starts. Flash has no built-in web search; use the fetchaller MCP server for web research. It can miss things and still report a full answer, so check its findings on anything important.
 
 Astra and Carbon are each provider's premium model, marked `premium` in `list_models`: they spend usage fastest, and neither is suggested while another model is offered. Higher effort is slower and uses more quota.
 
 ### Usage limits
 
-`list_models` reports what is left of each provider's 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. While any window has under 10% left, the premium model is refused unless the call sets `allow_premium`, and the error names the cheaper models; any other model runs with a warning. A `continue_run` follow-up keeps its run's model and is never refused for it. A Codex API-key sign-in reports no limits.
+DeepSeek has no usage windows; see [DeepSeek balance and cost](#deepseek-balance-and-cost) below. For Codex and Gemini, `list_models` reports what is left of the 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. While any window has under 10% left, the premium model is refused unless the call sets `allow_premium`, and the error names the cheaper models; any other model runs with a warning. A `continue_run` follow-up keeps its run's model and is never refused for it. A Codex API-key sign-in reports no limits.
 
-Each result's `run_usage` gives the percentage points of each window the run took and its token counts. It is usage, not money. Providers report whole percents, so short runs often show 0. The reading after a run is waited for at most 10 seconds, and other use of the account in that time counts too.
+Each result's `run_usage` gives the percentage points of each window the run took and its token counts. It is usage, not money, except for DeepSeek. Codex and Gemini report whole percents, so short runs often show 0. The reading after a run is waited for at most 10 seconds, and other use of the account in that time counts too.
+
+### DeepSeek balance and cost
+
+`list_models` shows the prepaid balance in `usage.balance`, such as `20.00 USD`, read within the last minute. Dobby refuses a `deepseek` run only when DeepSeek says the balance is not available; top up at [platform.deepseek.com/top_up](https://platform.deepseek.com/top_up).
+
+A `deepseek` result has `run_usage.windows` null, a `note` saying why, and `run_usage.cost_usd`: an estimate from the run's tokens at DeepSeek's list prices when the run ended. Per 1M tokens off-peak: cached input $0.003, other input $0.15, output $0.60. Prices double at peak, 01:00-04:00 and 06:00-10:00 UTC Monday to Friday. Chinese public holidays are billed off-peak, which Dobby does not know, so it can overestimate then. The balance updates late, so it is not used to price a run. Nine small runs measured on 2026-12-21 took 18 to 75 seconds and about half a cent each.
 
 ### Defaults
 
@@ -161,7 +179,7 @@ An explicit `timeout_seconds` must be at least 300s.
 `repo_root="no-repo"` runs `plan`, `research`, `brainstorm` or `review` on files that are in no git repository, such as a folder of notes.
 
 - Name inputs by absolute path in `files` and `extra_roots`.
-- Gemini reads only the named paths, and refuses ones in system temp or containing parentheses. Codex can read whatever its read-only sandbox can.
+- Gemini reads only the named paths, and refuses ones in system temp or containing parentheses. Codex and DeepSeek can read whatever the read-only sandbox can.
 - Nothing is written to the named folders.
 - Records are kept privately for 7 days. Pass `"no-repo"` to look a run up or continue it. All your no-repo runs share one list.
 
@@ -177,7 +195,7 @@ Any other folder that is not a git repository is refused. To change files there,
 
 ### Review
 
-Lenses: `generalist` (default), `security`, `performance`, `architecture`, `correctness`, `ux`, `regression`. Zero or one runs directly. Two or more run one subagent each, normally with `timeout_seconds=1200`; Dobby builds the findings from each subagent's own session records.
+Lenses: `generalist` (default), `security`, `performance`, `architecture`, `correctness`, `ux`, `regression`. Zero or one runs directly. Two or more run one subagent each, normally with `timeout_seconds=1200`; Dobby builds the findings from each subagent's own session records. `deepseek` takes one lens at most: for more, run one review per lens, or use `codex` or `gemini`.
 
 With `base` (`origin/main`, a branch, a commit, or `HEAD` for uncommitted changes) the review covers what changed since it, including untracked files. Dobby never fetches. The limit is 1000 files and 128 KiB of diff (32 KiB per file); the reviewer reads anything left out directly.
 
@@ -189,18 +207,18 @@ With `base` (`origin/main`, a branch, a commit, or `HEAD` for uncommitted change
 - `get_run` and `list_runs` check without blocking. `cancel_run` stops a run.
 - A wait that times out or is cancelled does not stop the run. A server restart loses running work, not finished results.
 
-### Second opinion from the other provider
+### Second opinion from another provider
 
 1. Call `list_models` and pick a model from each provider's catalog.
-2. `start_run` the same `plan`, `research`, `brainstorm` or `review` task once with `codex` and once with `gemini`.
-3. `wait_run(task_ids=[both])` until `pending_task_ids` is empty.
+2. `start_run` the same `plan`, `research`, `brainstorm` or `review` task once per provider you want, such as `codex` and `gemini`.
+3. `wait_run(task_ids=[...])` with all their task ids until `pending_task_ids` is empty.
 4. Check each `status` and `completeness` (for multi-agent review, `manifest_validated` and `coverage_complete`), then compare. A point only one raised needs verifying.
 
-It spends both providers' usage, and Gemini needs macOS. Do not do this with `build`, `validate` or `reverse_engineer`: two runs in one worktree report each other's edits.
+It spends each provider's usage, and Gemini needs macOS. Do not do this with `build`, `validate` or `reverse_engineer`: two runs in one worktree report each other's edits.
 
 ### Follow-ups
 
-`continue_run(repo_root, task_id, prompt)` starts a background follow-up in a finished run's worker session (`codex exec fork`, or `agy --conversation`). It keeps the run's tool, provider, model, extra roots and lens, applies the sandbox afresh, and reports only its own changes and tokens.
+`continue_run(repo_root, task_id, prompt)` starts a background follow-up in a finished run's worker session (`codex exec fork` for Codex and DeepSeek, or `agy --conversation`). It keeps the run's tool, provider, model, extra roots and lens, applies the sandbox afresh, and reports only its own changes and tokens.
 
 A run can be continued for 24 hours after the run ends (`continuable_until`), any number of times. It cannot be continued if it is still running, was cancelled, was a multi-agent review, `danger` or isolated build, ended in `sandbox_violation`, or was a Gemini run that timed out. Gemini follow-ups need `agy` 1.5.25 or newer.
 
@@ -208,7 +226,7 @@ A run can be continued for 24 hours after the run ends (`continuable_until`), an
 
 Worker tools return: `task_id`, `tool`, `status` (`success` or `error`), `summary`, `completeness` (`full`, `partial` or `blocked`), `important_facts`, `next_steps`, `files_changed`, `file_diffs`, `artifact_paths`, `sandbox_violations`, `repo_root`, `exit_code`, `duration_ms`, `warnings`, `raw_output_available`, `provider`, `model`, `reasoning_effort`, `result_state`, `stop_reason`, `run_usage`, `review_details`, `reverse_engineer_details`, `isolation` and `parent_task_id`.
 
-`stop_reason` is `end_turn`, `refusal`, `cancelled`, `timeout`, `stall` (Codex went silent), `sandbox_violation` or `error`.
+`stop_reason` is `end_turn`, `refusal`, `cancelled`, `timeout`, `stall` (a Codex or DeepSeek worker went silent), `sandbox_violation` or `error`.
 
 Run files are in `<repo_root>/.dobby/runs/<task-id>/`, including `result.json` and the worker's logs. They are unredacted, and removed 30 days after the run by a later run in the same repository. A process the worker leaves in the background, such as a development server, is stopped when its run ends and named in `warnings`. Progress is also sent as MCP `notifications/progress` when the call carries a `progressToken`.
 
@@ -218,7 +236,7 @@ Run files are in `<repo_root>/.dobby/runs/<task-id>/`, including `result.json` a
 - No tool commits. A run that moves `HEAD` fails.
 - A change to git config, git hooks or agent config during a mutating run fails it, including your own edits made meanwhile.
 - Workers get only these MCP servers: fetchaller for `plan`, `research`, `brainstorm` and `build`; fetchaller and ghidra for `reverse_engineer`; none for `validate` and `review`.
-- Each run uses a private copy of the CLI's home, removed afterwards. Sessions kept for follow-ups hold no credentials.
+- Each run uses a private copy of the CLI's home, removed afterwards. Sessions kept for follow-ups hold no credentials. A DeepSeek run never receives your ChatGPT sign-in, and its shell commands do not see `DEEPSEEK_API_KEY`.
 - A hook that runs repository code (for example `lint-staged`) will run a worker's edits at your next commit.
 - Gemini workers have no shell network and no stall detection, and `agy`'s web search needs no permission.
 

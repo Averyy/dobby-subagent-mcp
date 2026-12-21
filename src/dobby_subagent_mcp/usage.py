@@ -2,7 +2,8 @@
 
 Codex reports them through ``codex app-server`` (``account/read``, then
 ``account/rateLimits/read``) for a ChatGPT sign-in; ``agy usage --json``
-reports Gemini's. Both have a 5-hour and a weekly window. Readings are
+reports Gemini's. Both have a 5-hour and a weekly window. DeepSeek is
+prepaid: its API reports the balance left instead. Readings are
 cached for ``USAGE_TTL_SECONDS``. A run's ``run_usage`` compares the reading its
 check used with a fresh one taken right after its worker exits.
 
@@ -30,6 +31,7 @@ import tempfile
 from threading import Lock
 import time
 
+from dobby_subagent_mcp import deepseek
 from dobby_subagent_mcp._version import __version__
 from dobby_subagent_mcp.catalog import CatalogError, run_catalog_command, tracked_probe
 from dobby_subagent_mcp.errors import InvocationValidationError
@@ -43,7 +45,6 @@ USAGE_AFTER_RUN_WAIT_SECONDS = 10.0
 # A window with less than this much left draws a warning on every run.
 LOW_USAGE_PERCENT = 10
 _WINDOW_NAMES = {300: "5h", 1440: "daily", 10080: "weekly"}
-_PROVIDER_NAMES = {Provider.CODEX: "Codex", Provider.GEMINI: "Gemini"}
 _ACCOUNT_ID = 1
 _LIMITS_ID = 2
 # The app server answers a request only while its stdin stays open: send
@@ -268,6 +269,27 @@ def load_gemini_usage(binary: str) -> ProviderUsage | None:
     return parse_agy_usage(run_catalog_command([binary, "usage", "--json"]))
 
 
+def parse_deepseek_balance(payload: dict) -> ProviderUsage:
+    """What is left of the prepaid balance, from ``GET /user/balance``."""
+    available, balances = payload.get("is_available"), payload.get("balance_infos")
+    try:
+        amounts = [f"{info['total_balance']} {info['currency']}" for info in balances]
+    except (TypeError, KeyError) as exc:
+        raise UsageError("DeepSeek returned an unreadable balance") from exc
+    if type(available) is not bool:
+        raise UsageError("DeepSeek did not say whether the balance is available")
+    return ProviderUsage(balance=", ".join(amounts) or None, limit_reached=not available)
+
+
+def load_deepseek_usage() -> ProviderUsage | None:
+    if not deepseek.has_key():
+        return None
+    try:
+        return parse_deepseek_balance(deepseek.get_json("/user/balance"))
+    except deepseek.DeepSeekError as exc:
+        raise UsageError(str(exc)) from exc
+
+
 def _resets(window: UsageWindow) -> str:
     return f" (resets {window.resets_at})" if window.resets_at else ""
 
@@ -357,9 +379,17 @@ class UsageService:
         usage = self.get(provider)
         if usage is None:
             return []
-        name = _PROVIDER_NAMES[provider]
+        name = provider.label
+        prepaid = provider is Provider.DEEPSEEK
         if usage.error is not None:
-            return [f"Dobby could not read {name}'s usage limits ({usage.error}), so it started the run unchecked."]
+            what = "balance" if prepaid else "usage limits"
+            return [f"Dobby could not read {name}'s {what} ({usage.error}), so it started the run unchecked."]
+        if usage.limit_reached and prepaid:
+            left = f" ({usage.balance} left)" if usage.balance else ""
+            raise InvocationValidationError(
+                f"{name}'s prepaid balance is used up{left}, so Dobby did not start the run. Top up at "
+                f"{deepseek.TOP_UP_URL} or use another provider."
+            )
         if usage.limit_reached:
             resets = "".join(
                 f" The {window.window} limit resets at {window.resets_at}."
@@ -367,7 +397,7 @@ class UsageService:
                 if window.remaining_percent == 0 and window.resets_at
             )
             raise InvocationValidationError(
-                f"{name}'s usage limit is used up, so Dobby did not start the run.{resets} Use the other "
+                f"{name}'s usage limit is used up, so Dobby did not start the run.{resets} Use another "
                 "provider or wait; list_models shows each provider's remaining usage."
             )
         warnings = [
@@ -390,7 +420,7 @@ class UsageService:
         instead = (
             f"Use {options} instead"
             if options
-            else "Use a model list_models does not mark premium, the other provider, or wait for the limit to reset"
+            else "Use a model list_models does not mark premium, another provider, or wait for the limit to reset"
         )
         raise InvocationValidationError(
             f"{name} has {left} usage limit left, so Dobby did not start `{premium_model}`, its premium model, "

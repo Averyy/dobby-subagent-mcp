@@ -1,7 +1,8 @@
-"""Live model catalogs, read from each worker CLI.
+"""Live model catalogs, read from each worker CLI, or from DeepSeek's API.
 
-Dobby carries no model list. Every model and effort level comes from the CLI
-that will run it, so a new release needs no Dobby change. Only the newest
+Dobby carries no model list but DeepSeek's one model. Every other model and
+effort level comes from the CLI that will run it, so a new release needs no
+Dobby change. Only the newest
 models are offered: one the same catalog lists in a newer version, or that the
 CLI itself calls legacy, is not. The "suggested" model
 comes from the user's own CLI settings, falling back to the catalog's ordering,
@@ -22,8 +23,9 @@ import tempfile
 from threading import Lock, Thread
 import time
 
+from dobby_subagent_mcp import deepseek
 from dobby_subagent_mcp.errors import InvocationValidationError
-from dobby_subagent_mcp.models import Provider
+from dobby_subagent_mcp.models import PROVIDER_REASONING_EFFORTS, Provider
 from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_codex_config_path
 
 
@@ -76,6 +78,10 @@ _PREMIUM_LINES = {Provider.CODEX: frozenset({"astra"}), Provider.GEMINI: frozens
 # (its stable releases from 0.132 to 0.177.3). It adds to the lines above: the
 # wording was dropped from gpt-6-astra while that was still the top model.
 _CODEX_PREMIUM_DESCRIPTION = "our most capable"
+
+_DEEPSEEK_PURPOSE = (
+    "Low-cost model for everyday coding, research and reverse engineering, paid per token from a prepaid balance."
+)
 
 
 def is_premium(provider: Provider, option: ModelOption) -> bool:
@@ -418,6 +424,58 @@ def load_gemini_catalog(binary: str) -> Catalog:
     return parse_gemini_catalog(run_catalog_command([binary, "models"]), _configured_gemini_label())
 
 
+def parse_deepseek_catalog(listing: dict | None) -> Catalog:
+    """The one DeepSeek model Dobby offers, as ``GET /models`` describes it.
+
+    Without a listing, or for what it leaves out, Codex's settings for the
+    model that ship with Dobby stand in.
+    """
+    settings = json.loads(deepseek.codex_models_text())["models"][0]
+    entries = listing.get("data") if listing is not None else []
+    if not isinstance(entries, list):
+        raise CatalogError("DeepSeek's model list has no `data` list")
+    listed = next(
+        (entry for entry in entries if isinstance(entry, dict) and entry.get("id") == deepseek.MODEL), None
+    )
+    entry = listed or {}
+    effort = entry.get("effort")
+    levels = effort.get("supported_levels") if isinstance(effort, dict) else None
+    if not isinstance(levels, list) or not levels:
+        levels = [level["effort"] for level in settings["supported_reasoning_levels"]]
+    offered = _ordered_efforts([level for level in map(str, levels) if level in _OFFERED_CODEX_EFFORTS])
+    if not offered:
+        raise CatalogError(f"DeepSeek lists no effort level Dobby knows for `{deepseek.MODEL}`")
+    name = " ".join(filter(None, (str(entry.get("name") or settings["display_name"]), _deepseek_release(entry))))
+    return Catalog(
+        Provider.DEEPSEEK,
+        (ModelOption(deepseek.MODEL, offered, name, f"{name}. {_DEEPSEEK_PURPOSE}"),),
+        deepseek.MODEL,
+        update_hint=(
+            f"DeepSeek's own model list no longer names `{deepseek.MODEL}`; Dobby may need an update."
+            if listing is not None and listed is None
+            else None
+        ),
+    )
+
+
+def _deepseek_release(entry: dict) -> str | None:
+    """The dated release DeepSeek's own CLI shows beside the model's name, such as ``1214``."""
+    value: object = entry
+    for key in ("client_metadata", "deepseek-harness", "badge", "text"):
+        value = value.get(key) if isinstance(value, dict) else None
+    return f"({value})" if isinstance(value, str) and value.strip() else None
+
+
+def load_deepseek_catalog() -> Catalog:
+    try:
+        listing = deepseek.get_json("/models")
+    except deepseek.DeepSeekUnreachable:
+        listing = None
+    except deepseek.DeepSeekError as exc:
+        raise CatalogError(str(exc)) from exc
+    return parse_deepseek_catalog(listing)
+
+
 class CatalogService:
     """Cache each provider's catalog and validate callers' choices against it."""
 
@@ -528,7 +586,8 @@ class CatalogService:
         """Validate one caller's choice. Nothing is inferred or substituted.
 
         ``default_effort`` is the calling tool's default, checked against the
-        model's levels when the caller passed no effort.
+        model's levels when the caller passed no effort; a provider with a
+        default of its own uses that instead.
         """
         known = ", ".join(f"`{p.value}`" for p in self.providers)
         if not provider:
@@ -549,17 +608,20 @@ class CatalogService:
                 f"Options:\n{catalog.describe()}"
             )
         if option is None:
-            cli = "codex" if chosen is Provider.CODEX else "agy"
+            cli = "codex" if chosen.runs_codex else "agy"
             too_old = (
                 f" It is newer than any the catalog lists: the installed {cli} CLI may be too old for it, or the "
                 f"plan may not include it. Updating the {cli} CLI may add it."
                 if _newer_than_listed(model, catalog)
                 else ""
             )
-            raise InvocationValidationError(
-                f"Unknown {chosen.value} model `{model}`.{too_old} Options:\n{catalog.describe()}"
+            problem = (
+                f"Dobby offers only `{deepseek.MODEL}` of DeepSeek's models, not `{model}`."
+                if chosen is Provider.DEEPSEEK
+                else f"Unknown {chosen.value} model `{model}`."
             )
-        effort = reasoning_effort or default_effort
+            raise InvocationValidationError(f"{problem}{too_old} Options:\n{catalog.describe()}")
+        effort = reasoning_effort or PROVIDER_REASONING_EFFORTS.get(chosen, default_effort)
         if effort not in option.efforts:
             levels = ", ".join(f"`{e}`" for e in option.efforts)
             source = "" if reasoning_effort else " (the default)"

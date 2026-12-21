@@ -19,10 +19,20 @@ class ToolName(str, Enum):
 
 
 class Provider(str, Enum):
-    """Which worker CLI runs a task. Callers must choose; there is no default."""
+    """What runs a task. Callers must choose; there is no default."""
 
     CODEX = "codex"
     GEMINI = "gemini"
+    DEEPSEEK = "deepseek"
+
+    @property
+    def label(self) -> str:
+        return {"codex": "Codex", "gemini": "Gemini", "deepseek": "DeepSeek"}[self.value]
+
+    @property
+    def runs_codex(self) -> bool:
+        """Whether the Codex CLI runs this provider's workers."""
+        return self is not Provider.GEMINI
 
 
 class RunStatus(str, Enum):
@@ -149,8 +159,16 @@ DEFAULT_REASONING_EFFORT = "medium"
 REVIEW_REASONING_EFFORT = "high"
 
 
-def default_reasoning_effort(tool: ToolName) -> str:
+PROVIDER_REASONING_EFFORTS = {Provider.DEEPSEEK: "high"}
+
+
+def default_reasoning_effort(tool: ToolName, provider: Provider | None = None) -> str:
+    """The effort of a call that omits it: the provider's own default when it has one, else the tool's."""
+    if provider in PROVIDER_REASONING_EFFORTS:
+        return PROVIDER_REASONING_EFFORTS[provider]
     return REVIEW_REASONING_EFFORT if tool == ToolName.REVIEW else DEFAULT_REASONING_EFFORT
+
+
 DEFAULT_TIMEOUT_SECONDS = 600
 # Floor for any explicit timeout. The prompt-side exploration tiers assume
 # budgets below this are unreachable, and the README restates the bound, so
@@ -237,7 +255,8 @@ RETAINED_SESSIONS_DIRNAME = ".sessions"
 # continued sweeps ``.sessions`` and removes a store whose record it cannot
 # read. Its runtime sweep leaves a directory without a lock file alone.
 GEMINI_SESSIONS_DIRNAME = ".gemini-sessions"
-# And for a no-repo run of either provider, apart: its record has a field of its
+DEEPSEEK_SESSIONS_DIRNAME = ".deepseek-sessions"
+# And for a no-repo run of any provider, apart: its record has a field of its
 # own, which a server from before no-repo runs cannot read, and such a server
 # must never meet it among the stores it sweeps.
 NO_REPO_SESSIONS_DIRNAME = ".no-repo-sessions"
@@ -505,7 +524,7 @@ class RunUsageWindow(BaseModel):
         default=None,
         description=(
             "Percentage points of this window the run used: what was left before it minus what was left after. "
-            "Both providers report whole percents, so a short run often shows 0. Null when the window reset during "
+            "Codex and Gemini report whole percents, so a short run often shows 0. Null when the window reset during "
             "the run, or when the earlier reading did not include this window."
         ),
     )
@@ -516,7 +535,7 @@ class RunUsageWindow(BaseModel):
 
 
 class RunUsage(BaseModel):
-    """What a run used of the provider's subscription limits. Usage, never money: only an API key has a price."""
+    """What a run used: its share of a subscription's limits, its tokens, and for DeepSeek what they cost."""
 
     windows: list[RunUsageWindow] | None = Field(
         default=None,
@@ -530,8 +549,8 @@ class RunUsage(BaseModel):
     note: str | None = Field(
         default=None,
         description=(
-            "Why windows is null: the provider reports no limits for this sign-in (a Codex API key), a reading "
-            "failed or took too long, or Dobby had no reading from just before the run."
+            "Why windows is null: the provider is prepaid (DeepSeek), it reports no limits for this sign-in (a "
+            "Codex API key), a reading failed or took too long, or Dobby had no reading from just before the run."
         ),
     )
     concurrent_runs: bool = Field(
@@ -549,6 +568,13 @@ class RunUsage(BaseModel):
             "Tokens the run used, to size it rather than to bill it: a multi-agent review's reviewers included and a "
             "continue_run follow-up's own use only, never the continued run's; null when the provider reported none, "
             "or when a follow-up's inherited total could not be taken off."
+        ),
+    )
+    cost_usd: float | None = Field(
+        default=None,
+        description=(
+            "DeepSeek only: what tokens cost in US dollars, estimated from DeepSeek's list prices at the time "
+            "the run ended; a lower bound while tokens_complete is false. Null for Codex and Gemini."
         ),
     )
     tokens_complete: bool = Field(
@@ -617,7 +643,7 @@ class ToolResponse(BaseModel):
     stop_reason: StopReason | None = Field(
         default=None,
         description=(
-            "Why the run ended: end_turn, refusal, cancelled, timeout, stall (Codex only), "
+            "Why the run ended: end_turn, refusal, cancelled, timeout, stall (Codex and DeepSeek only), "
             "sandbox_violation or error."
         ),
     )
@@ -630,8 +656,8 @@ class ToolResponse(BaseModel):
     run_usage: RunUsage | None = Field(
         default=None,
         description=(
-            "What the run used of the provider's subscription limits: how much of each usage window it took, and "
-            "the tokens behind that. Usage, not money: only an API key has a price, and Dobby computes none. Null "
+            "What the run used: how much of each of a subscription's usage windows it took and the tokens behind "
+            "that, or for DeepSeek, which is prepaid, the tokens and their estimated price in cost_usd. Null "
             "when Dobby did not finish reading a launched worker: the run failed before launch, was cancelled, or "
             "failed inside Dobby."
         ),
@@ -727,8 +753,15 @@ class UsageWindow(BaseModel):
 
 class ProviderUsage(BaseModel):
     windows: list[UsageWindow] = Field(default_factory=list)
+    balance: str | None = Field(
+        default=None, description="DeepSeek only: the prepaid balance left, such as `20.00 USD`."
+    )
     limit_reached: bool = Field(
-        default=False, description="A limit is used up: Dobby refuses this provider's runs until it resets."
+        default=False,
+        description=(
+            "A limit, or DeepSeek's balance, is used up: Dobby refuses this provider's runs until it resets or "
+            "is topped up."
+        ),
     )
     error: str | None = Field(
         default=None, description="Why the usage could not be read; runs then go ahead unchecked."
@@ -745,6 +778,13 @@ class ProviderModels(BaseModel):
         ),
     )
     models: list[ModelInfo] = Field(default_factory=list)
+    default_reasoning_effort: str | None = Field(
+        default=None,
+        description=(
+            "What every tool uses for this provider when a call omits reasoning_effort; null when the "
+            "response's top-level defaults apply."
+        ),
+    )
     error: str | None = Field(default=None, description="Why this provider's catalog could not be read.")
     update_hint: str | None = Field(
         default=None,
@@ -757,7 +797,7 @@ class ProviderModels(BaseModel):
         default=None,
         description=(
             "The provider's remaining usage limits, read within the last minute; null when it reports none, "
-            "as for Codex signed in with an API key."
+            "as for Codex signed in with an API key. DeepSeek has a balance instead of windows."
         ),
     )
 

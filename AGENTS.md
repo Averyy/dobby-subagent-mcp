@@ -1,6 +1,6 @@
 # Dobby repository guidance
 
-Dobby (`dobby-subagent-mcp`) is a stdio MCP server that hands scoped tasks to the Codex CLI or the Antigravity CLI (`agy`, the `gemini` provider). Source is in `src/dobby_subagent_mcp/` (`server.py` tools, `runner.py` run lifecycle, `backends/codex/`, `backends/gemini/`), tests in `tests/`.
+Dobby (`dobby-subagent-mcp`) is a stdio MCP server that hands scoped tasks to the Codex CLI, the Antigravity CLI (`agy`, the `gemini` provider) or DeepSeek's API (the `deepseek` provider, run through the Codex CLI). Source is in `src/dobby_subagent_mcp/` (`server.py` tools, `runner.py` run lifecycle, `backends/codex/`, `backends/gemini/`, `deepseek.py`), tests in `tests/`.
 
 ## Working on this repository
 
@@ -22,6 +22,7 @@ Most of these rules come from a real failure or a security review. Read the file
 | Multi-lens review evidence | `docs/internals/review-evidence.md` |
 | `backends/codex/` | `docs/internals/codex.md` |
 | `backends/gemini/` | `docs/internals/gemini.md` |
+| `deepseek.py`, `backends/codex/deepseek_worker.py`, DeepSeek's catalog, balance, cost or Codex settings | `docs/internals/deepseek.md` |
 | Tests and fixtures | `docs/internals/testing.md` |
 | Dependencies, MCP SDK use, releasing | `docs/internals/release.md` |
 
@@ -49,8 +50,8 @@ The server's own instructions and tool descriptions are the reference. The point
 - Every worker call names `provider` and `model` (`list_models` has the options), and `repo_root` is the top level of the git worktree. Only for read-only work on files outside any repository, pass `repo_root="no-repo"`.
 - Long work: `start_run`, wait for its `task_id`, then `wait_run` or `get_run`; stop it with `cancel_run`.
 - Pass `isolation="worktree"` to `build` to work on a branch in `.dobby/worktrees/<task id>`.
-- For a second opinion, `start_run` the same plan, research, brainstorm or review task once per provider, each with a model from its own catalog, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty and compare. It spends both providers' usage, Gemini needs macOS, and two mutating runs must never share a worktree.
-- Follow up on a finished run with `continue_run` within 24 hours (`continuable_until`): it uses `codex exec fork`, or `agy --conversation` (needs `agy` 1.5.25 or newer).
+- For a second opinion, `start_run` the same plan, research, brainstorm or review task once per provider, each with a model from its own catalog, then `wait_run(task_ids=[...])` until `pending_task_ids` is empty and compare. It spends each provider's usage, Gemini needs macOS, and two mutating runs must never share a worktree.
+- Follow up on a finished run with `continue_run` within 24 hours (`continuable_until`): it uses `codex exec fork` (Codex and DeepSeek), or `agy --conversation` (needs `agy` 1.5.25 or newer).
 
 ## Release verification
 

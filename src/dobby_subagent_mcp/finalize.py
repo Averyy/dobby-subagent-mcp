@@ -19,7 +19,6 @@ from dobby_subagent_mcp.models import (
     MUTATING_TOOLS,
     READ_ONLY_TOOLS,
     Completeness,
-    Provider,
     RepoSnapshot,
     ResolvedInvocation,
     ResultArtifactState,
@@ -88,7 +87,7 @@ def protected_paths_incomplete_warning(paths: list[str]) -> str:
 
 
 def provider_label(spec: ResolvedInvocation) -> str:
-    return "Gemini" if spec.provider == Provider.GEMINI else "Codex"
+    return spec.provider.label
 
 
 def timeout_warning(spec: ResolvedInvocation) -> str:

@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.2.15 - 2026-12-21
+
+- New provider `deepseek`, a third beside `codex` and `gemini`: DeepSeek's `deepseek-flash` model, run through `codex exec` and paid per token from a prepaid balance. It needs `DEEPSEEK_API_KEY` in the environment Dobby starts in (keys at https://platform.deepseek.com/api_keys, top up at https://platform.deepseek.com/top_up) and `codex-cli` 0.179.0 or newer. No ChatGPT sign-in is needed or used, and your `auth.json` is not copied into a DeepSeek run. Your Codex config is never changed. On zsh put the key in `~/.zshrc`, not `~/.zshenv`, so a worker's shell commands do not see it. If Codex is your MCP client, add `env_vars = ["DEEPSEEK_API_KEY"]` under `[mcp_servers.dobby]` in its `config.toml`, since it passes on only the variables it is told to.
+- `deepseek-flash` is the only DeepSeek model offered; others, such as `deepseek-v4-pro`, are refused before a run starts. DeepSeek points that name at its newest Flash release, so Dobby follows it without an update. `reasoning_effort` is `low`, `high` or `max`, and defaults to `high` for every tool, since DeepSeek has no `medium`; `list_models` shows it as the provider's `default_reasoning_effort`.
+- `list_models` shows a DeepSeek balance such as `20.00 USD` in place of usage windows, and a run is refused only when DeepSeek says the balance is not available. A DeepSeek result's `run_usage.cost_usd` estimates the run's price from its tokens at DeepSeek's list prices, doubled at peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday to Friday); it can overestimate on Chinese public holidays, which are billed off-peak.
+- DeepSeek workers work like Codex ones (sandbox, `danger`, isolated builds, runs without a repository and `continue_run`), with three differences: `review` takes one lens at most, there is no built-in web search (use the fetchaller MCP server), and there are no usage windows. In nine small test runs each took 18 to 75 seconds and cost about half a cent, but one research answer missed the main bug while reporting full completeness, so check Flash's answers on anything important.
+- Fixed: when a Codex run failed after a brief connection problem, its summary named the reconnect notice instead of the error that ended the run.
+
 ## 0.2.14 - 2026-12-21
 
 - Security: a Codex worker's shell commands could read credentials in the server's environment, such as an `OPENAI_API_KEY` or `GITHUB_TOKEN` exported where Claude Code starts, and print them into the model's context and the run's logs. The docs said Codex filtered them, but its filter is off by default. Dobby now turns it on for every run, so variables whose name contains `KEY`, `SECRET` or `TOKEN` no longer reach the shell. If a build needs one, pass it with `set` under `[shell_environment_policy]` in your Codex config. Gemini workers were not affected.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Sequence
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,7 @@ from dobby_subagent_mcp.backends.codex.rollouts import (
     _verified_review_worker_result_from_rollouts,
 )
 from dobby_subagent_mcp.backends.codex.runtime import (
+    MINIMUM_CODEX_VERSION,
     ChildRuntimeContext,
     _prepare_child_runtime,
     ensure_codex_ready,
@@ -121,7 +123,9 @@ def load_worker_result(artifacts: RunArtifacts, *, allow_missing: bool) -> Worke
     return worker_result
 
 
-def summary_hints(stdout: str, stderr: str, run: RunExit) -> tuple[str | None, str]:
+def summary_hints(
+    stdout: str, stderr: str, run: RunExit, explain: Callable[[str], str] = _augment_codex_error
+) -> tuple[str | None, str]:
     """(lead summary, fallback summary) for a Codex run.
 
     A genuine top-level Codex failure (a ``{"type":"error"}`` or
@@ -131,10 +135,10 @@ def summary_hints(stdout: str, stderr: str, run: RunExit) -> tuple[str | None, s
     chasing the wrong problem. Stalls and timeouts carry their own, more
     specific reasons. The fallback, used when there is neither an error
     reason nor a worker summary, prefers that same event over the often
-    noisy stderr trace.
+    noisy stderr trace. ``explain`` adds what to do about an error it knows.
     """
     codex_error = _first_codex_stdout_error(stdout)
-    augmented = _augment_codex_error(codex_error) if codex_error else None
+    augmented = explain(codex_error) if codex_error else None
     lead = augmented if not run.interrupted and run.exit_code not in (0, None) else None
     if augmented:
         return lead, augmented
@@ -153,6 +157,9 @@ class CodexWorker:
     prompt_name = "Codex"
     io_label = "Codex"
     write_guard = "not attributable to codex; codex's read-only sandbox blocks writes"
+    uses_codex_sign_in = True
+    minimum_version = MINIMUM_CODEX_VERSION
+    version_needed_for: str | None = None
 
     def __init__(self, binary: str, review_agents_root: Path, worker_schema_path: Path = _PACKAGED_WORKER_SCHEMA) -> None:
         self.binary = binary
@@ -168,7 +175,14 @@ class CodexWorker:
 
     def prepare_runtime(self, spec: ResolvedInvocation) -> ChildRuntimeContext:
         # A no-repo run works in an empty directory of its own runtime.
-        return _prepare_child_runtime(spec.artifacts, workspace=spec.no_repo)
+        return _prepare_child_runtime(spec.artifacts, workspace=spec.no_repo, copy_sign_in=self.uses_codex_sign_in)
+
+    def provider_overrides(self, runtime: ChildRuntimeContext) -> Sequence[str]:
+        """The ``-c`` values that choose the run's model provider; none leaves it to the user's config."""
+        return ()
+
+    def explain_error(self, message: str) -> str:
+        return _augment_codex_error(message)
 
     async def check_cli(self, spec: ResolvedInvocation, runtime: ChildRuntimeContext, deadline: float) -> None:
         # A config Dobby cannot read or parse fails the run here, before the
@@ -187,6 +201,9 @@ class CodexWorker:
             env,
             deadline,
             home_config_path=runtime.home_config_path,
+            needs_sign_in=self.uses_codex_sign_in,
+            minimum_version=self.minimum_version,
+            needed_for=self.version_needed_for,
         )
         # The servers of every config layer, for launch to turn off. Listed
         # with the run's own overrides, so the servers Dobby already turns
@@ -246,6 +263,7 @@ class CodexWorker:
             # A continue_run follow-up forks the continued run's session,
             # which the runner restored into this run's private home.
             fork_session_id=spec.follow_up.session_id if spec.follow_up is not None else None,
+            provider_overrides=self.provider_overrides(runtime),
         )
         # Sessions this worker did not start, such as ones copied in for it to
         # continue, never count toward its tokens. The fork's own totals start
@@ -297,14 +315,14 @@ class CodexWorker:
             salvaged = _salvaged_review_worker_result_from_rollouts(evidence)
         recovered = salvaged is not None
         if worker is None and evidence is None and run.interrupted:
-            salvaged = salvage_worker_result(events, "Codex")
+            salvaged = salvage_worker_result(events, self.prompt_name)
         if salvaged is not None:
             worker, error = salvaged, None
             write_salvage_last_message(spec.artifacts, salvaged)
         review = None
         if evidence is not None:
             worker, review = self._review_verdict(spec, worker, evidence, recovered=recovered)
-        lead, fallback = summary_hints(stdout, stderr, run)
+        lead, fallback = summary_hints(stdout, stderr, run, self.explain_error)
         trust_warning = _codex_project_trust_warning(stderr)
         tokens, tokens_complete = await asyncio.to_thread(
             run_tokens,

@@ -75,26 +75,32 @@ async def ensure_codex_ready(
     deadline: float,
     *,
     home_config_path: Path | None = None,
+    needs_sign_in: bool = True,
+    minimum_version: tuple[int, int, int] = MINIMUM_CODEX_VERSION,
+    needed_for: str | None = None,
 ) -> None:
-    """Refuse a Codex CLI older than ``MINIMUM_CODEX_VERSION``, or one that cannot sign in.
+    """Refuse a Codex CLI older than ``minimum_version``, or one that cannot sign in.
 
     The gate is the CLI version, not ``codex features list``: every supported
     release has ``multi_agent_v2``, which Dobby enables explicitly for a
     multi-agent review. Then ``codex login status`` runs the same way, so the
     run fails before launch with an explanation rather than at its first model
     request. ``home_config_path`` is the private copy of the user's config,
-    which says whether the run's model provider needs Codex's own sign-in.
+    which says whether the run's model provider needs Codex's own sign-in;
+    ``needs_sign_in`` is False when Dobby chose a provider that does not.
     """
     await ensure_minimum_version(
         codex_binary,
-        minimum=MINIMUM_CODEX_VERSION,
+        minimum=minimum_version,
+        needed_for=needed_for,
         product="codex-cli",
         missing_message=f"Codex executable not found: {codex_binary}",
         cwd=cwd,
         env=env,
         deadline=deadline,
     )
-    await ensure_codex_signed_in(codex_binary, cwd, env, deadline, home_config_path=home_config_path)
+    if needs_sign_in:
+        await ensure_codex_signed_in(codex_binary, cwd, env, deadline, home_config_path=home_config_path)
 
 
 async def ensure_codex_signed_in(
@@ -254,8 +260,13 @@ def _prepare_child_runtime(
     env: Mapping[str, str] | None = None,
     *,
     workspace: bool = False,
+    copy_sign_in: bool = True,
 ) -> ChildRuntimeContext:
-    """The run's private runtime; with ``workspace``, an empty working directory in it for a no-repo run."""
+    """The run's private runtime; with ``workspace``, an empty working directory in it for a no-repo run.
+
+    ``copy_sign_in`` is False for a run that does not use Codex's own sign-in,
+    which then never reaches it.
+    """
     current_env = env or os.environ
     source_codex_home = Path(current_env.get("CODEX_HOME", "~/.codex")).expanduser()
     source_claude_config = Path(current_env.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser()
@@ -279,11 +290,12 @@ def _prepare_child_runtime(
         _ensure_artifact_subdirectory(codex_home / "sessions", "child Codex sessions directory")
         claude_config_dir = _ensure_artifact_subdirectory(private_root / "claude-config", "child Claude config directory")
         home_config_path = codex_home / "config.toml"
-        _copy_codex_home_seed_file(
-            source_codex_home / "auth.json",
-            codex_home / "auth.json",
-            subject="the parent Codex auth file",
-        )
+        if copy_sign_in:
+            _copy_codex_home_seed_file(
+                source_codex_home / "auth.json",
+                codex_home / "auth.json",
+                subject="the parent Codex auth file",
+            )
         _seed_child_codex_config(
             source_codex_home / "config.toml",
             home_config_path,
