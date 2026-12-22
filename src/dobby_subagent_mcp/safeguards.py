@@ -25,6 +25,11 @@ TOOL_MCP_SERVERS: dict[ToolName, tuple[str, ...]] = {
 }
 
 
+def mcp_servers_for_tool(tool: ToolName, configured: dict[str, dict]) -> dict[str, dict]:
+    """Only the integrations this role uses. MCP servers run outside the sandbox."""
+    return {name: configured[name] for name in TOOL_MCP_SERVERS[tool] if name in configured}
+
+
 # A variable whose name, upper-cased, contains one of these is treated as a
 # credential and never reaches a Gemini worker's shell.
 _SECRET_NAME_FRAGMENTS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "COOKIE")

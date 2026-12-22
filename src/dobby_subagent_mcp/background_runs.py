@@ -45,7 +45,7 @@ from dobby_subagent_mcp.runner import ActiveRun, DobbyRunner, _persist
 WaitRunSink = Callable[[dict, int, str], Awaitable[None]]
 CANCEL_RUN_REASON = "Cancelled by cancel_run."
 # How long cancel_run lets the run's own cancel path finish (its worker is
-# already SIGKILLed) before it writes the result and removes the runtime itself.
+# already killed or asked to exit) before it writes the result and removes the runtime itself.
 _CANCEL_RUN_WAIT_SECONDS = 5.0
 
 
@@ -361,10 +361,11 @@ class BackgroundRunManager:
     async def cancel(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         """Stop a background run this server started, and return it as get_run would.
 
-        The worker group is SIGKILLed at once, the run's task is cancelled
-        and given a bounded, uncancellable wait to write its final cancelled
-        result and remove its private runtime; whatever it did not finish is
-        then done here. Unknown and finished runs are a no-op with a warning.
+        The worker group is SIGKILLed at once, or asked to exit first when
+        the worker has a stop grace. The run's task is cancelled and given a
+        bounded, uncancellable wait to write its final cancelled result and
+        remove its private runtime; whatever it did not finish is then done
+        here. Unknown and finished runs are a no-op with a warning.
         """
         entry = self._entries.get(self._key(repo_root, task_id))
         if entry is None or entry.task.done():

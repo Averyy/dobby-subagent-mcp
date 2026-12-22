@@ -2,6 +2,15 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.3.0 - 2026-12-22
+
+- New provider `claude`: Claude models through headless Claude Code (`claude -p`), so Codex or any other MCP client can start Claude workers. All seven worker tools, background runs, isolated builds, runs without a repository and `continue_run` work. It needs Claude Code 2.1.341 or newer, signed in, or `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` where Dobby starts. It runs on macOS and Linux, where its sandbox needs `bubblewrap` and `socat`; on Linux it was tested without a real sign-in.
+- `list_models` shows Claude's models and usage windows. Opus is suggested unless your Claude Code settings name another model, and Fable is the premium one. A weekly limit that covers Fable alone stops only Fable runs, and appears as a window with the new field `model_line`.
+- A `claude` run uses your Claude Code sign-in, but none of your settings, hooks, plugins, skills or `CLAUDE.md` files, and removes its session files from your Claude folder when it ends. `danger` is refused, and `review` takes one lens at most.
+- The README explains how to set Dobby up in Codex, and when a worker of your own client's brand is worth it.
+- Fixed: empty files, and an empty `.claude` folder, that Claude Code makes while it works no longer count as a protected-file change. A Claude Code session of your own in the same repository could fail another worker's run that way.
+- Security: Codex and DeepSeek workers started the MCP servers their role keeps in the repository, outside the sandbox. A server registered as `python -m fetchaller.main`, say, then ran a `fetchaller` package the repository held, as you. These servers now start in an empty private folder, unless your config gives one an absolute `cwd`. Gemini workers were not affected.
+
 ## 0.2.15 - 2026-12-21
 
 - New provider `deepseek`, a third beside `codex` and `gemini`: DeepSeek's `deepseek-flash` model, run through `codex exec` and paid per token from a prepaid balance. It needs `DEEPSEEK_API_KEY` in the environment Dobby starts in (keys at https://platform.deepseek.com/api_keys, top up at https://platform.deepseek.com/top_up) and `codex-cli` 0.179.0 or newer. No ChatGPT sign-in is needed or used, and your `auth.json` is not copied into a DeepSeek run. Your Codex config is never changed. On zsh put the key in `~/.zshrc`, not `~/.zshenv`, so a worker's shell commands do not see it. If Codex is your MCP client, add `env_vars = ["DEEPSEEK_API_KEY"]` under `[mcp_servers.dobby]` in its `config.toml`, since it passes on only the variables it is told to.

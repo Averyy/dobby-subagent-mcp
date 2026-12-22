@@ -67,6 +67,11 @@ class ChildRuntimeContext:
     # launch; the launch turns off each one the role does not use.
     listed_mcp_servers: dict[str, dict[str, object]] = field(default_factory=dict)
 
+    @property
+    def workspace(self) -> Path:
+        """An empty directory no worker writes: where MCP servers start, and where a no-repo run works."""
+        return self.private_root / WORKSPACE_DIRNAME
+
 
 async def ensure_codex_ready(
     codex_binary: str,
@@ -259,10 +264,9 @@ def _prepare_child_runtime(
     artifacts: RunArtifacts,
     env: Mapping[str, str] | None = None,
     *,
-    workspace: bool = False,
     copy_sign_in: bool = True,
 ) -> ChildRuntimeContext:
-    """The run's private runtime; with ``workspace``, an empty working directory in it for a no-repo run.
+    """The run's private runtime.
 
     ``copy_sign_in`` is False for a run that does not use Codex's own sign-in,
     which then never reaches it.
@@ -283,8 +287,7 @@ def _prepare_child_runtime(
     private_root: Path | None = None
     try:
         private_root = private_runtime_root(artifacts.run_dir.name, run_dir=artifacts.run_dir)
-        if workspace:
-            _ensure_artifact_subdirectory(private_root / WORKSPACE_DIRNAME, "child workspace directory")
+        _ensure_artifact_subdirectory(private_root / WORKSPACE_DIRNAME, "child workspace directory")
         scratch_root = _child_scratch_root(private_root)
         codex_home = _ensure_artifact_subdirectory(private_root / "codex-home", "child Codex home directory")
         _ensure_artifact_subdirectory(codex_home / "sessions", "child Codex sessions directory")

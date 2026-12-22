@@ -7,8 +7,8 @@ repository can lie in one too (``.worktrees/feat``), with its own ``.git``
 file and its own copy of a relative hooks path. A protected path that is a
 symlink, or lies below one, reaches a file elsewhere: agy matches its rules
 after resolving links, and detection compares what it finds at the path. The
-Codex profile, the Gemini rules and detection all add what this finds, when
-the run starts or the snapshot is taken: a worker that re-points a link
+Codex profile, the Gemini and Claude rules and detection all add what this
+finds, when the run starts or the snapshot is taken: a worker that re-points a link
 afterwards is left to detection, which compares the path as configured.
 """
 
@@ -22,8 +22,16 @@ import unicodedata
 
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.git_commands import git_code_paths as _git_code_paths
-from dobby_subagent_mcp.git_commands import git_worktrees
-from dobby_subagent_mcp.models import DOBBY_DIRNAME
+from dobby_subagent_mcp.git_commands import git_metadata_paths, git_worktrees
+from dobby_subagent_mcp.models import DOBBY_DIRNAME, ResolvedInvocation
+
+# Repository paths agents load configuration from and act on outside any
+# sandbox: Codex starts the MCP servers of .codex/config.toml and reads
+# .agents/; Claude Code runs the hooks of .claude/settings.json and starts the
+# project MCP servers of .mcp.json; Gemini CLI does both from
+# .gemini/settings.json once the folder is trusted. Mutating runs may not
+# write them; see _agent_config_paths.
+AGENT_CONFIG_NAMES = (".codex", ".agents", ".claude", ".gemini", ".mcp.json")
 
 
 def folded_parts(path: Path) -> tuple[str, ...]:
@@ -85,8 +93,8 @@ def git_paths(git_roots: Iterable[Path], write_roots: Sequence[Path]) -> GitPath
     configured or as it resolves, is left out: its ``.git`` entry and code
     paths alike. Those are Dobby's isolated builds (``.dobby/worktrees/<task
     id>``), which Dobby creates and removes while other runs in the
-    repository are going on, so comparing them would fail those runs. Both
-    providers keep ``.dobby`` read-only for every worker without ``danger``,
+    repository are going on, so comparing them would fail those runs. Every
+    provider keeps ``.dobby`` read-only for every worker without ``danger``,
     so no such worker can reach them. Each of ``git_roots`` is looked up
     whatever it is, so an isolated run keeps its own worktree protected.
     """
@@ -136,3 +144,67 @@ def refuse_paths_holding_a_root(paths: Iterable[Path], write_roots: Sequence[Pat
                     "any sandbox, so Dobby did not start the run. Move core.hooksPath, init.templateDir or the "
                     "include out of the root, or drop the root."
                 )
+
+
+def _git_metadata_paths(spec: ResolvedInvocation) -> list[Path]:
+    """The git metadata of every writable root: ``<root>/.git``, and a worktree's git directories.
+
+    Dobby runs git in the repository after the worker, outside any sandbox,
+    so a worker that could edit ``.git/config`` or a hook could run code
+    there. Linked worktrees keep their git directories outside the worktree,
+    so the paths come from git, not from ``<root>/.git`` alone. A root that
+    is no git worktree keeps ``<root>/.git`` denied too: a ``.git/config``
+    planted there would run in the user's next git command in it.
+    """
+    denied: list[Path] = []
+    for root in spec.writable_roots:
+        metadata = git_metadata_paths(root)
+        if metadata is None and root == spec.repo_root:
+            raise RunnerError(f"Could not locate the git metadata of the repository {root}; refusing to grant writes")
+        denied.extend(metadata or (root / ".git",))
+    return denied
+
+
+def _run_artifact_paths(spec: ResolvedInvocation) -> list[Path]:
+    """``.dobby`` in the repository and every writable root.
+
+    Run directories live there, and Dobby reads them back after a run:
+    ``get_run`` returns another run's ``result.json`` as written, so a worker
+    that could edit it could forge that run's verified result.
+    """
+    roots = dict.fromkeys([spec.repo_root, *spec.writable_roots])
+    return [root / DOBBY_DIRNAME for root in roots]
+
+
+def _agent_config_paths(spec: ResolvedInvocation) -> list[Path]:
+    """Each of AGENT_CONFIG_NAMES in the repository and every writable root.
+
+    Codex keeps ``.codex`` and ``.agents`` read-only for its own workers, but
+    a later Codex run in the same repository would trust what another worker
+    planted there, such as an allowlisted server name redefined to run a
+    shell; Claude Code and Gemini CLI would run a planted hook or MCP server
+    the same way. Denied whether or not the path exists yet, as ``.dobby`` is.
+    """
+    roots = dict.fromkeys([spec.repo_root, *spec.writable_roots])
+    return [root / name for root in roots for name in AGENT_CONFIG_NAMES]
+
+
+def worker_protected_paths(spec: ResolvedInvocation, write_roots: list[Path]) -> list[Path]:
+    """Every path a mutating Gemini or Claude worker must not write, for its backend's own deny rules.
+
+    The fixed ones (git metadata, ``.dobby``, agent configuration), then
+    other worktrees' ``.git`` entries and git's hooks directories, config
+    files and template directories where a writable root reaches them
+    (``git_paths``), then where any of these leads through
+    a symlink inside a writable root: links are resolved before a rule is
+    matched, so a rule for ``<repo>/.claude`` alone does not stop a write to
+    the ``cfg/claude`` it links to.
+    """
+    fixed = [*_git_metadata_paths(spec), *_run_artifact_paths(spec), *_agent_config_paths(spec)]
+    found = git_paths(spec.writable_roots, write_roots)
+    code = [path for path in found.code if not within_any(path, fixed)]
+    refuse_paths_holding_a_root(code, write_roots)
+    entries = [path for path in found.worktree_entries if not within_any(path, fixed)]
+    protected = [*fixed, *entries, *code]
+    targets = [resolved_target(path, write_roots) for path in protected]
+    return list(dict.fromkeys([*protected, *(target for target in targets if target is not None)]))

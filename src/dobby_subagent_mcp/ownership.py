@@ -10,8 +10,9 @@ lock can be taken has no live owner.
 A server sweeps the base on startup, in a thread. An orphan's worker group is
 killed only when a live member's command line names the run's own runtime or
 run directory, which a reused pid cannot; what left that group is found by its
-environment (see ``leftovers``). The keychain link is unlinked first,
-the tree is removed without following links, and a placeholder
+environment (see ``leftovers``). What a Claude run left in the user's Claude
+config is removed by its session id, which is the task id's UUID. The
+keychain link is unlinked first, the tree is removed without following links, and a placeholder
 ``result.json`` becomes a final cancelled result, but only in a directory
 shaped like the run's own run directory. A runtime without a lock file is
 never deleted: it is skipped while young and only reported when old. One with
@@ -46,11 +47,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from dobby_subagent_mcp import claude_cli
 from dobby_subagent_mcp.errors import RunnerError
 from dobby_subagent_mcp.fsutil import open_tree_directory, read_regular_file
 from dobby_subagent_mcp.leftovers import stop_leftovers
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
+    CLAUDE_SESSIONS_DIRNAME,
     DEEPSEEK_SESSIONS_DIRNAME,
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
@@ -498,6 +501,7 @@ def sweep_private_runtimes(
                 RETAINED_SESSIONS_DIRNAME,
                 GEMINI_SESSIONS_DIRNAME,
                 DEEPSEEK_SESSIONS_DIRNAME,
+                CLAUDE_SESSIONS_DIRNAME,
                 NO_REPO_SESSIONS_DIRNAME,
                 NO_REPO_RUNS_DIRNAME,
             )
@@ -567,6 +571,8 @@ def _clean_orphan(root: Path, report: SweepReport, logger: logging.Logger) -> No
             logger.warning("%s: %s", root, leftovers)
     # Before the removal: until the tree (its lock last) is gone, a sweeper
     # that dies here leaves an orphan the next sweep finishes.
+    with suppress(ValueError, OSError):
+        claude_cli.remove_run_traces(claude_cli.run_session_id(root.name))
     if run_dir is not None and _mark_interrupted(run_dir):
         report.marked.append(run_dir / "result.json")
     failure = _remove_tree(root)

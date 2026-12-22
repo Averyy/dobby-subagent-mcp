@@ -26,8 +26,18 @@ Open:
 - The `init` event names the run's `permission_mode`, `model` and `tools`, and `result.usage` its token counts. Dobby reads none of them: it could refuse a run whose mode is not the one it set or whose tools include an MCP server it turned off, and report token use.
 - The protected-path spellings cover letter case and every single code point APFS treats as ASCII text (`ſ`, the Kelvin sign, `ß`, `ẞ`, the Latin ligatures, U+037E and U+1FEF; probed on macOS 26 over every assigned code point, and no code point APFS ignores). HFS+ volumes also ignore some code points in names, such as U+200C, so a name holding one can reach a protected path past every rule there. A future APFS with newer Unicode tables could fold more.
 
-Related, not Gemini-specific:
+## Claude backend: open items
 
+- Multi-lens review. It needs one subagent per lens and evidence that each ran as assigned, like Codex's rollouts or `agy`'s transcripts. Until then a caller runs one review per lens.
+- Linux was checked by hand, once (see `docs/internals/claude-code.md`). A real sign-in, x86-64 and a distribution that restricts user namespaces are untested. That check needs no credentials, so it could become a CI lane like `live-codex-flags`.
+- On Linux a `.claude.json` that is replaced while a command runs becomes readable to that command. Only denying the whole folder would hold, and that is the user's home.
+- `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` were tried only with dummies against a stand-in for the API, never with a real one.
+- `reverse_engineer` with a program open in Ghidra is untested.
+- A repository inside Claude Code's temp folder (`/tmp/claude-<uid>`): the worker's shell can create new files beside it, because Claude Code always leaves that folder writable and a denied path cannot have a writable one inside it.
+
+## Other open items
+
+- Dobby answers `initialize` only once its model lists are in, or after 10 seconds. Codex does not wait for an optional server, so its first turn can miss Dobby's tools. Answering at once would fix that, but the instructions could then no longer list the model options.
 - A process a worker leaves outside its process group is found by the environment it inherited (`leftovers.py`), which macOS hides for Apple's own programs. One made of nothing else (a `zsh` loop around `sleep`) still outlives its run there. Recording the worker's descendants while it runs would catch it.
 - `.dobby/runs/` is swept only when a run ends in that repository, so one Dobby is no longer used in keeps its last logs.
 - Codex: the Ghidra socket directories `reverse_engineer` mounts are writable roots; read access may be enough.

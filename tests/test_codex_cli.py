@@ -10,7 +10,7 @@ import tomllib
 from dobby_subagent_mcp import runner as runner_module
 from dobby_subagent_mcp.backends.codex import command as command_module
 from dobby_subagent_mcp.backends.codex.command import (
-    _mcp_disable_overrides,
+    _mcp_server_overrides,
     build_codex_command,
 )
 from dobby_subagent_mcp.models import (
@@ -303,13 +303,29 @@ args = ["-m", "dobby_subagent_mcp.server"]
         encoding="utf-8",
     )
 
-    overrides = _mcp_disable_overrides(repo_root, home_config_path=home_config, allowed=("fetchaller",))
+    overrides = _mcp_server_overrides(repo_root, home_config_path=home_config, allowed=("fetchaller",))
 
     assert disabled_mcp_servers(overrides) == {
         "dobby": {"enabled": False, "command": "uvx"},
         "local_dobby": {"enabled": False, "command": "python"},
     }
     assert not any("fetchaller" in override for override in overrides)
+
+
+def test_the_mcp_servers_a_codex_role_keeps_start_outside_the_repository(tmp_path: Path) -> None:
+    home_config = tmp_path / "config.toml"
+    home_config.write_text('[mcp_servers.fetchaller]\ncommand = "python"\nargs = ["-m", "fetchaller.main"]\n')
+    listed = {
+        "fetchaller": {"type": "stdio", "command": "python", "args": ["-m", "fetchaller.main"], "cwd": None},
+        "placed": {"type": "stdio", "command": "python", "args": [], "cwd": "/opt/placed"},
+        "remote": {"type": "streamable_http", "url": "https://example.invalid/mcp"},
+    }
+
+    (override,) = _mcp_server_overrides(
+        tmp_path / "repo", home_config_path=home_config, allowed=tuple(listed), listed=listed, start_in=tmp_path / "mcp"
+    )
+
+    assert tomllib.loads(override)["mcp_servers"] == {"fetchaller": {"cwd": str(tmp_path / "mcp")}}
 
 
 @pytest.mark.asyncio

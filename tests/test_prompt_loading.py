@@ -125,5 +125,5 @@ def test_a_read_only_follow_up_may_change_nothing_and_has_no_writable_roots() ->
     assert "  - fetchaller: no\n  - ghidra: no" in text
     assert "- Code changes allowed: no" in text
     assert "- Writable roots:\n(none)" in text
-    assert "Relevant files from Claude for this turn:\n(none)" in text
-    assert "Extra context from Claude:\n(none)" in text
+    assert "Relevant files from the caller for this turn:\n(none)" in text
+    assert "Extra context from the caller:\n(none)" in text

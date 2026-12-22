@@ -11,19 +11,23 @@ and is never the premium model while another is offered.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
 from threading import Lock, Thread
 import time
+from typing import NamedTuple
 
-from dobby_subagent_mcp import deepseek
+from dobby_subagent_mcp import claude_cli, deepseek
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.models import PROVIDER_REASONING_EFFORTS, Provider
 from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_codex_config_path
@@ -31,6 +35,7 @@ from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_c
 
 CATALOG_TTL_SECONDS = 600.0
 CATALOG_COMMAND_TIMEOUT_SECONDS = 30.0
+EXCHANGE_EXIT_SECONDS = 2.0
 # How long server startup waits for the catalogs it advertises in its
 # instructions. A provider still loading is named as such; its load finishes
 # in the background and fills the cache list_models reads.
@@ -43,6 +48,9 @@ _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # a maker prefix, a dotted version, then the model line, which a slug such as
 # gpt-5.5 leaves out.
 _VERSIONED_SLUG_RE = re.compile(r"^(?P<prefix>[a-z]+)-(?P<version>\d+(?:\.\d+)*)(?:-(?P<line>[a-z][a-z0-9-]*))?$")
+_CLAUDE_SLUG_RE = re.compile(
+    r"^(?P<prefix>claude)-(?P<line>[a-z]+)-(?P<version>\d{1,2}(?:-\d{1,2})*)(?:-\d{8})?$"
+)
 # The Codex levels Dobby offers: the ones that only set how deeply one worker
 # reasons. Codex also lists modes as efforts, so a level not named here stays
 # out until someone has checked what it does. `ultra` is "Maximum reasoning
@@ -73,7 +81,11 @@ _GEMINI_LINE_PURPOSES = {
 # covered. A line renamed in a new generation is covered for Codex by its
 # description; a renamed Gemini line is not premium until named here, since
 # `agy models` describes nothing.
-_PREMIUM_LINES = {Provider.CODEX: frozenset({"astra"}), Provider.GEMINI: frozenset({"carbon"})}
+_PREMIUM_LINES = {
+    Provider.CODEX: frozenset({"astra"}),
+    Provider.GEMINI: frozenset({"carbon"}),
+    Provider.CLAUDE: frozenset({"fable"}),
+}
 # How Codex has described every premium model at its launch, and no other one
 # (its stable releases from 0.132 to 0.177.3). It adds to the lines above: the
 # wording was dropped from gpt-6-astra while that was still the top model.
@@ -84,10 +96,28 @@ _DEEPSEEK_PURPOSE = (
 )
 
 
+class _Slug(NamedTuple):
+    prefix: str
+    version: tuple[int, ...]
+    line: str
+
+
+def _versioned(model: str) -> _Slug | None:
+    """The maker, version and line a model's slug names; None for a slug without a version.
+
+    Claude puts the line first, then a dashed version and sometimes a date: ``claude-haiku-4-5-20251001``.
+    """
+    match = _CLAUDE_SLUG_RE.match(model) or _VERSIONED_SLUG_RE.match(model)
+    if match is None:
+        return None
+    version = tuple(int(part) for part in re.split(r"[.-]", match["version"]))
+    return _Slug(match["prefix"], version, match["line"] or "")
+
+
 def is_premium(provider: Provider, option: ModelOption) -> bool:
     """Whether ``option`` is ``provider``'s premium model, which low usage refuses."""
-    match = _VERSIONED_SLUG_RE.match(option.model)
-    if match is not None and match["line"] in _PREMIUM_LINES.get(provider, frozenset()):
+    slug = _versioned(option.model)
+    if slug is not None and slug.line in _PREMIUM_LINES.get(provider, frozenset()):
         return True
     return provider is Provider.CODEX and option.description.lower().startswith(_CODEX_PREMIUM_DESCRIPTION)
 
@@ -146,10 +176,6 @@ class Catalog:
         return f"{self.provider.value}: " + "; ".join(parts)
 
 
-def _version(text: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in text.split("."))
-
-
 def _replaced_by_newer(provider: Provider, options: Iterable[ModelOption]) -> set[str]:
     """The models a newer one in the same catalog replaces.
 
@@ -161,14 +187,15 @@ def _replaced_by_newer(provider: Provider, options: Iterable[ModelOption]) -> se
     only with a premium one and the rest only with another that is not: a
     generation can start with either (gpt-6-astra came 19 days before
     gpt-6-sol), and the other kind must stay on offer until its own successor
-    ships. A slug without a version is never replaced.
+    ships. A slug without a version is never replaced. Claude's lines (Opus,
+    Sonnet, Haiku) keep their names and reach a new major version apart, so
+    there only a newer version of the same line counts.
     """
     parsed: dict[str, tuple[str, tuple[int, ...], str, bool]] = {}
     for option in options:
-        match = _VERSIONED_SLUG_RE.match(option.model)
-        if match is not None:
-            premium = is_premium(provider, option)
-            parsed[option.model] = (match["prefix"], _version(match["version"]), match["line"] or "", premium)
+        slug = _versioned(option.model)
+        if slug is not None:
+            parsed[option.model] = (*slug, is_premium(provider, option))
     newest_line: dict[tuple[str, str], tuple[int, ...]] = {}
     newest_major: dict[tuple[str, bool], int] = {}
     for prefix, version, line, premium in parsed.values():
@@ -177,20 +204,21 @@ def _replaced_by_newer(provider: Provider, options: Iterable[ModelOption]) -> se
     return {
         model
         for model, (prefix, version, line, premium) in parsed.items()
-        if version < newest_line[(prefix, line)] or version[0] < newest_major[(prefix, premium)]
+        if version < newest_line[(prefix, line)]
+        or (provider is not Provider.CLAUDE and version[0] < newest_major[(prefix, premium)])
     }
 
 
 def _newer_than_listed(model: str, catalog: Catalog) -> bool:
     """Whether ``model`` names a newer version of its line than ``catalog`` lists, or of its maker's models."""
-    wanted = _VERSIONED_SLUG_RE.match(model)
+    wanted = _versioned(model)
     if wanted is None:
         return False
-    listed = [match for option in catalog.models if (match := _VERSIONED_SLUG_RE.match(option.model)) is not None]
-    same_maker = [match for match in listed if match["prefix"] == wanted["prefix"]]
-    same_line = [match for match in same_maker if match["line"] == wanted["line"]]
-    versions = [_version(match["version"]) for match in same_line or same_maker]
-    return bool(versions) and _version(wanted["version"]) > max(versions)
+    listed = [slug for option in catalog.models if (slug := _versioned(option.model)) is not None]
+    same_maker = [slug for slug in listed if slug.prefix == wanted.prefix]
+    same_line = [slug for slug in same_maker if slug.line == wanted.line]
+    versions = [slug.version for slug in same_line or same_maker]
+    return bool(versions) and wanted.version > max(versions)
 
 
 def _described_as_older(option: ModelOption) -> bool:
@@ -476,6 +504,154 @@ def load_deepseek_catalog() -> Catalog:
     return parse_deepseek_catalog(listing)
 
 
+def exchange(
+    argv: list[str],
+    requests: bytes,
+    wanted: Collection[object],
+    reply_id: Callable[[dict], object],
+    *,
+    name: str,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[object, dict]:
+    """The replies ``argv`` prints to ``requests``, by ``reply_id``, once every ``wanted`` one is in.
+
+    Run from a fresh empty directory, never the server's cwd, like the
+    catalog commands. stdin closes once the replies are in, or the time is
+    up; the process then has ``EXCHANGE_EXIT_SECONDS`` to exit before it is
+    killed with its process group.
+    """
+    replies: dict[object, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="dobby-usage-", ignore_cleanup_errors=True) as neutral:
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=neutral,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise CatalogError(f"Could not run `{name}`: {exc}") from exc
+        assert process.stdin is not None
+        assert process.stdout is not None
+        with tracked_probe(process):
+            try:
+                process.stdin.write(requests)
+                process.stdin.flush()
+                deadline = clock() + timeout
+                pending = b""
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while any(wanted_id not in replies for wanted_id in wanted):
+                        remaining = deadline - clock()
+                        if remaining <= 0:
+                            raise CatalogError(f"`{name}` did not answer within {timeout:g} seconds")
+                        if not selector.select(remaining):
+                            continue
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            raise CatalogError(f"`{name}` exited before answering")
+                        *lines, pending = (pending + chunk).split(b"\n")
+                        for message in filter(None, map(_json_object, lines)):
+                            found = reply_id(message)
+                            if found in wanted:
+                                replies[found] = message
+            except OSError as exc:
+                raise CatalogError(f"`{name}` failed: {exc}") from exc
+            finally:
+                _stop_exchange(process)
+    return replies
+
+
+def _json_object(line: bytes) -> dict | None:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return None
+    return message if isinstance(message, dict) else None
+
+
+def _stop_exchange(process: subprocess.Popen) -> None:
+    with suppress(OSError):
+        process.stdin.close()  # type: ignore[union-attr]
+    try:
+        process.wait(timeout=EXCHANGE_EXIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    with suppress(OSError):
+        process.stdout.close()  # type: ignore[union-attr]
+
+
+def claude_reply(binary: str, subtype: str, *, timeout: float) -> dict:
+    """Claude Code's answer to one SDK control request, which spends nothing."""
+    name = f"claude {subtype}"
+    replies = exchange(
+        [binary, *claude_cli.PROBE_ARGUMENTS],
+        claude_cli.control_requests(*dict.fromkeys(("initialize", subtype))),
+        (subtype,),
+        claude_cli.control_reply_id,
+        name=name,
+        timeout=timeout,
+        env=claude_cli.environment(),
+    )
+    response = replies[subtype]["response"]
+    answer = response.get("response")
+    if response.get("subtype") != "success" or not isinstance(answer, dict):
+        raise CatalogError(f"`{name}` failed: {response.get('error') or 'no answer'}")
+    return answer
+
+
+def parse_claude_catalog(reply: dict, configured_model: str | None = None) -> Catalog:
+    """The models Claude Code offers this sign-in, from its ``initialize`` reply.
+
+    Each is listed under an alias (``opus``) and the id it stands for, and Dobby offers the id: an alias moves
+    to the next release. A ``[1m]`` variant of a model and one without effort levels are left out. Now and then
+    the reply is a short list, with the release in the description instead of the name; both read the same here.
+    """
+    aliases: dict[str, str] = {}
+    listed: dict[str, ModelOption] = {}
+    try:
+        for entry in reply["models"]:
+            alias = str(entry["value"])
+            model = aliases[alias] = str(entry.get("resolvedModel") or alias)
+            efforts = _ordered_efforts([str(level) for level in entry.get("supportedEffortLevels") or ()])
+            if alias == "default" or model.endswith("]") or not efforts:
+                continue
+            name, about = str(entry["displayName"]), str(entry.get("description") or "").split(" \u00b7 ")
+            told = about if about[0].startswith(name) else [name, *about]
+            listed.setdefault(model, ModelOption(model, efforts, told[0], ". ".join(filter(None, told))))
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise CatalogError(f"Unrecognised model list from Claude Code: {type(exc).__name__}: {exc}") from exc
+    if not listed:
+        raise CatalogError("Claude Code listed no models with effort levels")
+    offered = tuple(listed.values())
+    options, older_models = _newest(offered, _replaced_by_newer(Provider.CLAUDE, offered))
+    configured = aliases.get(configured_model or "default", configured_model)
+    return Catalog(Provider.CLAUDE, options, _suggested(Provider.CLAUDE, options, configured), older_models)
+
+
+def _configured_claude_model() -> str | None:
+    read = read_user_config(claude_cli.config_dir() / "settings.json")
+    if read.data is None:
+        return None
+    try:
+        value = json.loads(read.data).get("model")
+    except (ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def load_claude_catalog(binary: str) -> Catalog:
+    reply = claude_reply(binary, "initialize", timeout=CATALOG_COMMAND_TIMEOUT_SECONDS)
+    return parse_claude_catalog(reply, _configured_claude_model())
+
+
 class CatalogService:
     """Cache each provider's catalog and validate callers' choices against it."""
 
@@ -608,7 +784,7 @@ class CatalogService:
                 f"Options:\n{catalog.describe()}"
             )
         if option is None:
-            cli = "codex" if chosen.runs_codex else "agy"
+            cli = chosen.cli
             too_old = (
                 f" It is newer than any the catalog lists: the installed {cli} CLI may be too old for it, or the "
                 f"plan may not include it. Updating the {cli} CLI may add it."

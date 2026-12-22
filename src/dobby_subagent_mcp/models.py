@@ -24,15 +24,21 @@ class Provider(str, Enum):
     CODEX = "codex"
     GEMINI = "gemini"
     DEEPSEEK = "deepseek"
+    CLAUDE = "claude"
 
     @property
     def label(self) -> str:
-        return {"codex": "Codex", "gemini": "Gemini", "deepseek": "DeepSeek"}[self.value]
+        return {"codex": "Codex", "gemini": "Gemini", "deepseek": "DeepSeek", "claude": "Claude"}[self.value]
 
     @property
     def runs_codex(self) -> bool:
         """Whether the Codex CLI runs this provider's workers."""
-        return self is not Provider.GEMINI
+        return self.cli == "codex"
+
+    @property
+    def cli(self) -> str:
+        """The command that runs this provider's workers."""
+        return {"gemini": "agy", "claude": "claude"}.get(self.value, "codex")
 
 
 class RunStatus(str, Enum):
@@ -160,6 +166,7 @@ REVIEW_REASONING_EFFORT = "high"
 
 
 PROVIDER_REASONING_EFFORTS = {Provider.DEEPSEEK: "high"}
+ONE_LENS_PROVIDERS = frozenset({Provider.DEEPSEEK, Provider.CLAUDE})
 
 
 def default_reasoning_effort(tool: ToolName, provider: Provider | None = None) -> str:
@@ -256,6 +263,7 @@ RETAINED_SESSIONS_DIRNAME = ".sessions"
 # read. Its runtime sweep leaves a directory without a lock file alone.
 GEMINI_SESSIONS_DIRNAME = ".gemini-sessions"
 DEEPSEEK_SESSIONS_DIRNAME = ".deepseek-sessions"
+CLAUDE_SESSIONS_DIRNAME = ".claude-sessions"
 # And for a no-repo run of any provider, apart: its record has a field of its
 # own, which a server from before no-repo runs cannot read, and such a server
 # must never meet it among the stores it sweeps.
@@ -524,7 +532,7 @@ class RunUsageWindow(BaseModel):
         default=None,
         description=(
             "Percentage points of this window the run used: what was left before it minus what was left after. "
-            "Codex and Gemini report whole percents, so a short run often shows 0. Null when the window reset during "
+            "Subscriptions report whole percents, so a short run often shows 0. Null when the window reset during "
             "the run, or when the earlier reading did not include this window."
         ),
     )
@@ -549,8 +557,8 @@ class RunUsage(BaseModel):
     note: str | None = Field(
         default=None,
         description=(
-            "Why windows is null: the provider is prepaid (DeepSeek), it reports no limits for this sign-in (a "
-            "Codex API key), a reading failed or took too long, or Dobby had no reading from just before the run."
+            "Why windows is null: the provider is prepaid (DeepSeek), it reports no limits for this sign-in (an "
+            "API key), a reading failed or took too long, or Dobby had no reading from just before the run."
         ),
     )
     concurrent_runs: bool = Field(
@@ -574,7 +582,7 @@ class RunUsage(BaseModel):
         default=None,
         description=(
             "DeepSeek only: what tokens cost in US dollars, estimated from DeepSeek's list prices at the time "
-            "the run ended; a lower bound while tokens_complete is false. Null for Codex and Gemini."
+            "the run ended; a lower bound while tokens_complete is false. Null for every other provider."
         ),
     )
     tokens_complete: bool = Field(
@@ -582,7 +590,7 @@ class RunUsage(BaseModel):
         description=(
             "False when part of the run could not be counted, so tokens is a lower bound: a run stopped on timeout "
             "or stall, whose last request is never reported; a session or reviewer whose usage could not be read; "
-            "or a Gemini run stopped before agy's final result."
+            "or a Gemini or Claude run stopped before its CLI's final result."
         ),
     )
 
@@ -749,6 +757,13 @@ class UsageWindow(BaseModel):
     resets_at: str | None = Field(
         default=None, description="When the window resets, ISO 8601 UTC; null when the provider gives no time."
     )
+    model_line: str | None = Field(
+        default=None,
+        description=(
+            "Claude only: the one line of models this window limits, such as `fable`, on top of the others; null "
+            "when it limits every model."
+        ),
+    )
 
 
 class ProviderUsage(BaseModel):
@@ -797,7 +812,7 @@ class ProviderModels(BaseModel):
         default=None,
         description=(
             "The provider's remaining usage limits, read within the last minute; null when it reports none, "
-            "as for Codex signed in with an API key. DeepSeek has a balance instead of windows."
+            "as for a CLI signed in with an API key. DeepSeek has a balance instead of windows."
         ),
     )
 
@@ -858,7 +873,7 @@ class FollowUp(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     parent_task_id: str = Field(..., min_length=1)
-    # A Codex thread id or an agy conversation id.
+    # A Codex thread id, an agy conversation id or a Claude session id.
     session_id: str
     # Gemini only: the conversation's token total when the continued run ended.
     # agy reports a resumed conversation's usage for the whole conversation, so
@@ -878,7 +893,7 @@ class FollowUp(BaseModel):
         # `codex exec fork` also resolves a thread name, so anything but a
         # Codex thread id could pick another session.
         if not SESSION_ID_PATTERN.fullmatch(value):
-            raise ValueError("session_id must be a lowercase Codex thread id or agy conversation id")
+            raise ValueError("session_id must be a lowercase Codex thread id, agy conversation id or Claude session id")
         return value
 
 

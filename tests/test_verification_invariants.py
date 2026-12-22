@@ -73,7 +73,7 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
     already seen is emitted again rather than skipped, so the dedupe that keeps
     the override list bounded stops working.
     """
-    from dobby_subagent_mcp.backends.codex.command import _mcp_disable_overrides
+    from dobby_subagent_mcp.backends.codex.command import _mcp_server_overrides
 
     home = tmp_path / "config.toml"
     home.write_text(
@@ -90,7 +90,7 @@ def test_every_configured_mcp_server_is_disabled_for_review(tmp_path: Path) -> N
         "[mcp_servers.fetchaller]\ncommand = 'z'\n", encoding="utf-8"
     )
 
-    overrides = _mcp_disable_overrides(repo, home_config_path=home, allowed=())
+    overrides = _mcp_server_overrides(repo, home_config_path=home, allowed=())
 
     # Exactly one entry per server, the first config's: no duplicates.
     assert overrides == [

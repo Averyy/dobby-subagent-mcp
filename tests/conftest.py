@@ -287,6 +287,18 @@ def _isolated_codex_home(
 
 
 @pytest.fixture(autouse=True)
+def _isolated_claude(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+):
+    """Keep tests off the user's Claude Code: its config is an empty directory and its binary a missing one."""
+    if request.node.get_closest_marker("live") is not None:
+        return
+    home = tmp_path_factory.mktemp("claude-config")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    monkeypatch.setenv("CLAUDE_BINARY", str(home / "no-claude"))
+
+
+@pytest.fixture(autouse=True)
 def _contained_slash_tmp(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ):

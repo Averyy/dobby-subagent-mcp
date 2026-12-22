@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from dobby_subagent_mcp import deepseek, no_repo_runs, ownership, paths, retained_sessions, run_records
+from dobby_subagent_mcp import claude_cli, deepseek, no_repo_runs, ownership, paths, retained_sessions, run_records
 from dobby_subagent_mcp.backends.base import (
     LaunchPlan,
     PrivateRuntime,
@@ -24,10 +24,11 @@ from dobby_subagent_mcp.backends.base import (
     WorkerOutcome,
     WriteRoots,
 )
+from dobby_subagent_mcp.backends.claude.worker import ClaudeWorker
 from dobby_subagent_mcp.backends.codex.events import map_codex_chunk
 from dobby_subagent_mcp.backends.codex.deepseek_worker import DeepSeekWorker
 from dobby_subagent_mcp.backends.codex.worker import CodexWorker
-from dobby_subagent_mcp.backends.gemini.command import expressible, mcp_servers_for_tool
+from dobby_subagent_mcp.backends.gemini.command import expressible
 from dobby_subagent_mcp.backends.gemini.runtime import user_mcp_servers
 from dobby_subagent_mcp.backends.gemini.worker import GeminiWorker
 from dobby_subagent_mcp.binaries import worker_binary
@@ -49,6 +50,7 @@ from dobby_subagent_mcp.models import (
     ISOLATION_TOOLS,
     MUTATING_TOOLS,
     NO_REPO,
+    ONE_LENS_PROVIDERS,
     READ_ONLY_TOOLS,
     RUN_ID_ENV,
     FollowUp,
@@ -87,6 +89,7 @@ from dobby_subagent_mcp.paths import (
 )
 from dobby_subagent_mcp.process import (
     _POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
+    _ask_process_group_to_stop,
     _backstop_kill_process_group,
     _backstop_terminate_process,
     _create_process_with_deadline,
@@ -109,7 +112,7 @@ from dobby_subagent_mcp.review_scope import (
     write_review_scope,
 )
 from dobby_subagent_mcp.run_usage import window_usage
-from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive
+from dobby_subagent_mcp.safeguards import TOOL_MCP_SERVERS, ensure_not_recursive, mcp_servers_for_tool
 from dobby_subagent_mcp.usage import USAGE_AFTER_RUN_WAIT_SECONDS, UsageReading, UsageService
 from dobby_subagent_mcp.worktrees import (
     WorktreeRemoval,
@@ -171,8 +174,10 @@ class ActiveRun:
     task: asyncio.Task | None
     started: float = field(default_factory=time.monotonic)
     private_root: Path | None = None
+    backend: WorkerBackend | None = None
     # The worker's asyncio process, started in its own session.
     process: object | None = None
+    stop_grace_seconds: float = 0.0
     # Why Dobby is stopping the run; the first reason given wins.
     stop_reason: str | None = None
     # The provider's usage as the run's check read it, which its usage measurement compares
@@ -211,6 +216,7 @@ class DobbyRunner:
         review_agents_root: Path,
         codex_binary: str | None = None,
         agy_binary: str | None = None,
+        claude_binary: str | None = None,
         usage: UsageService | None = None,
     ):
         self.prompts = PromptLoader(prompts_root)
@@ -218,6 +224,7 @@ class DobbyRunner:
         self.review_agents_root = review_agents_root.resolve()
         self.codex_binary = codex_binary or worker_binary(Provider.CODEX)
         self.agy_binary = agy_binary or worker_binary(Provider.GEMINI)
+        self.claude_binary = claude_binary or worker_binary(Provider.CLAUDE)
         self.logger = get_logger("runner")
         # Every run in progress, direct or background, by task id. Read by a
         # shutdown watchdog thread, so guarded by a lock. Taken before the
@@ -239,17 +246,23 @@ class DobbyRunner:
             return self._active.get(task_id)
 
     def stop_run(self, task_id: str, reason: str) -> ActiveRun | None:
-        """Record why a run is being stopped and SIGKILL its worker group now; None when not running."""
+        """Record why a run is being stopped and stop its worker group now; None when not running."""
         run = self.active_run(task_id)
         if run is not None:
             self.stop_runs([run], reason)
         return run
 
     def stop_runs(self, runs: list[ActiveRun], reason: str) -> None:
+        """Record why, and SIGKILL each run's worker group, or SIGTERM it when its worker has a stop grace.
+
+        The run's own cancel path then kills what outlives the grace, or ``finalize_stopped_run`` if that is sooner.
+        """
         for run in runs:
             if run.stop_reason is None:
                 run.stop_reason = reason
-        self.kill_worker_groups(runs)
+            if run.process is not None and run.stop_grace_seconds:
+                _ask_process_group_to_stop(run.process)
+        self.kill_worker_groups([run for run in runs if not run.stop_grace_seconds])
 
     def kill_worker_groups(self, runs: list[ActiveRun]) -> None:
         """SIGKILL each run's worker group, synchronously; never a reaped or already killed one."""
@@ -271,7 +284,11 @@ class DobbyRunner:
             cleanup_issue = None
             # Before the runtime they may be writing in goes, and while a
             # client that stops waiting for the server can still kill it.
+            self.kill_worker_groups([run])
             leftover_issue = self._stop_leftovers_now(run)
+            if run.backend is not None:
+                with suppress(OSError):
+                    run.backend.release_session_workspace()
             if run.private_root is not None:
                 cleanup_issue = cleanup_private_runtime(run.private_root, self.logger)
             if _result_is_final(run.spec.artifacts):
@@ -317,11 +334,12 @@ class DobbyRunner:
             if self._active.get(run.task_id) is run:
                 del self._active[run.task_id]
 
-    def _record_worker(self, spec: ResolvedInvocation, process) -> None:  # type: ignore[no-untyped-def]
+    def _record_worker(self, spec: ResolvedInvocation, process, stop_grace_seconds: float) -> None:  # type: ignore[no-untyped-def]
         run = self.active_run(spec.artifacts.run_dir.name)
         if run is None:
             return
         with self._active_lock:
+            run.stop_grace_seconds = stop_grace_seconds
             run.process = process
             for other in self._active.values():
                 if other is run or other.spec.provider != spec.provider or other.settled:
@@ -414,6 +432,8 @@ class DobbyRunner:
     def _backend(self, provider: Provider) -> WorkerBackend:
         if provider == Provider.GEMINI:
             return GeminiWorker(self.agy_binary, self.worker_schema_path, self.review_agents_root)
+        if provider == Provider.CLAUDE:
+            return ClaudeWorker(self.claude_binary, self.worker_schema_path)
         worker = DeepSeekWorker if provider == Provider.DEEPSEEK else CodexWorker
         return worker(self.codex_binary, self.review_agents_root, self.worker_schema_path)
 
@@ -436,7 +456,7 @@ class DobbyRunner:
         # killed before that happens, this stub remains as the record of
         # what the caller can still see.
         self._write_aborted_stub(spec)
-        backend = self._backend(spec.provider)
+        backend = run.backend = self._backend(spec.provider)
         try:
             backend.check_platform()
         except RunnerError as exc:
@@ -909,6 +929,7 @@ class DobbyRunner:
         exit_code: int | None = None
         stall_hit = False
         io_report = _ProcessIoReport()
+        stop_grace = max(_POST_TIMEOUT_TERMINATE_GRACE_SECONDS, plan.stop_grace_seconds)
         process = None
         # Created before the worker starts, through the run directory, so a
         # worker that replaces that directory cannot redirect them.
@@ -919,7 +940,7 @@ class DobbyRunner:
             # command) cannot hold the run open after it exits: the
             # returncode poll, grace period, and group kill apply.
             process = await _create_process_with_deadline(plan.argv, plan.cwd, env, deadline, start_new_session=True)
-            self._record_worker(spec, process)
+            self._record_worker(spec, process, plan.stop_grace_seconds)
             exit_code, timeout_hit, stall_hit = await _execute_process_with_streaming_logs(
                 process,
                 plan.stdin,
@@ -932,6 +953,7 @@ class DobbyRunner:
                 event_sink=event_sink,
                 chunk_mapper=plan.chunk_mapper,
                 kill_process_group=True,
+                stop_grace_seconds=stop_grace,
                 io_report=io_report,
             )
         except FileNotFoundError as exc:
@@ -941,12 +963,12 @@ class DobbyRunner:
             # this covers a cancel that lands before it starts. Shielded so
             # the escalation is not itself cancelled.
             if process is not None:
-                await _backstop_terminate_process(process)
+                await _backstop_terminate_process(process, stop_grace)
             raise
         except asyncio.TimeoutError:
             timeout_hit = True
             if process is not None:
-                await _backstop_terminate_process(process)
+                await _backstop_terminate_process(process, stop_grace)
         finally:
             # Kills the session's group only if nothing above stopped it and
             # the worker was never reaped: a reaped worker's pid may by now
@@ -1082,12 +1104,12 @@ class DobbyRunner:
             raise InvocationValidationError(
                 f"danger is only supported for build and reverse_engineer, not {tool.value}"
             )
-        if request.provider == Provider.GEMINI and request.danger:
-            raise InvocationValidationError("danger is not supported with provider=gemini")
-        if request.provider == Provider.DEEPSEEK and review_uses_orchestrator(request.agents):
+        if request.danger and not request.provider.runs_codex:
+            raise InvocationValidationError(f"danger is not supported with provider={request.provider.value}")
+        if request.provider in ONE_LENS_PROVIDERS and review_uses_orchestrator(request.agents):
             raise InvocationValidationError(
-                "provider=deepseek reviews with one lens at most. Pass one entry in agents, run one review per "
-                "lens, or use provider codex or gemini for a multi-lens review."
+                f"provider={request.provider.value} reviews with one lens at most. Pass one entry in agents, run one "
+                "review per lens, or use provider codex or gemini for a multi-lens review."
             )
         if request.isolation == Isolation.WORKTREE and tool not in ISOLATION_TOOLS:
             raise InvocationValidationError(f"isolation is only supported for build, not {tool.value}")
@@ -1179,8 +1201,9 @@ class DobbyRunner:
         # backends turn every other configured server off. Review's list is
         # empty, which also makes recursive Dobby prevention independent of
         # server names, wrapper commands, or inherited env.
-        if request.provider == Provider.GEMINI:
-            integrations = mcp_servers_for_tool(tool, user_mcp_servers())
+        if not request.provider.runs_codex:
+            configured = user_mcp_servers() if request.provider == Provider.GEMINI else claude_cli.user_mcp_servers()
+            integrations = mcp_servers_for_tool(tool, configured)
             fetchaller_available = "fetchaller" in integrations
             ghidra_available = "ghidra" in integrations
         else:
@@ -1662,6 +1685,7 @@ async def _execute_process_with_streaming_logs(
     event_sink: EventSink | None = None,
     chunk_mapper=None,
     kill_process_group: bool,
+    stop_grace_seconds: float = _POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
     io_report: _ProcessIoReport | None = None,
 ) -> tuple[int | None, bool, bool]:
     """Stream a started worker's output into its logs; ``(exit_code, timeout_hit, stall_hit)``.
@@ -1744,7 +1768,7 @@ async def _execute_process_with_streaming_logs(
                     stall_task.cancel()
                     await _terminate_process(
                         process,
-                        timeout=_POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
+                        timeout=stop_grace_seconds,
                         kill_process_group=kill_process_group,
                     )
             except asyncio.CancelledError:
@@ -1761,7 +1785,7 @@ async def _execute_process_with_streaming_logs(
                     try:
                         await _shielded_terminate_process(
                             process,
-                            timeout=_POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
+                            timeout=stop_grace_seconds,
                             kill_process_group=kill_process_group,
                         )
                     except asyncio.CancelledError as exc:

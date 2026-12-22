@@ -75,6 +75,7 @@ class LaunchPlan:
     stall_threshold_seconds: float | None
     # Raised as a RunnerError when argv[0] does not exist.
     missing_binary_message: str
+    stop_grace_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -199,5 +200,9 @@ class WorkerBackend(Protocol):
         ...
 
     def release_session_workspace(self) -> None:
-        """Give up what ``hold_session_workspace`` holds; nothing when it holds nothing."""
+        """Give up what ``hold_session_workspace`` holds and what the run left outside its runtime.
+
+        Nothing when there is nothing, so a second call is harmless: a run stopped by force may get one from
+        another thread.
+        """
         ...

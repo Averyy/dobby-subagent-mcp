@@ -19,6 +19,7 @@ from dobby_subagent_mcp.catalog import (
     CatalogError,
     CatalogService,
     is_premium,
+    load_claude_catalog,
     load_codex_catalog,
     load_deepseek_catalog,
     load_gemini_catalog,
@@ -64,6 +65,7 @@ from dobby_subagent_mcp.usage import (
     LOW_USAGE_PERCENT,
     PREMIUM_USAGE_PERCENT,
     UsageService,
+    load_claude_usage,
     load_codex_usage,
     load_deepseek_usage,
     load_gemini_usage,
@@ -167,8 +169,9 @@ FilesParam = Annotated[
             "Files to start from, absolute or relative to repo_root. The worker widens scope only when they are "
             f"not enough; omit for a repository-wide task. With repo_root `{NO_REPO}`, absolute paths of existing "
             "regular files (put folders in extra_roots): Gemini can read only these and extra_roots, none of "
-            "which may be in a system temp directory, while Codex's read-only sandbox, which DeepSeek uses too, "
-            "reads whatever it reads in a repository run, so there they focus the work and do not confine it."
+            "which may be in a system temp directory, while Codex's read-only sandbox (DeepSeek's too) and "
+            "Claude's shell read whatever they read in a repository run, so there they focus the work and do not "
+            "confine it."
         )
     ),
 ]
@@ -208,7 +211,7 @@ DangerParam = Annotated[
         description=(
             "Codex and DeepSeek only, for build and reverse_engineer only: run without a sandbox "
             "(danger-full-access). "
-            "Rejected for every other tool and with provider gemini."
+            "Rejected for every other tool and with provider gemini or claude."
         )
     ),
 ]
@@ -327,7 +330,8 @@ ProviderParam = Annotated[
         description=(
             "REQUIRED. What runs the task: "
             + ", ".join(f"`{p.value}`" for p in Provider)
-            + " (DeepSeek's model in the Codex CLI). There is no default. Call list_models to see current options."
+            + " (`deepseek` is DeepSeek's model in the Codex CLI, `claude` is Claude Code). Any of them works from "
+            "any client. There is no default. Call list_models to see current options."
         ),
         examples=[p.value for p in Provider],
     ),
@@ -371,11 +375,11 @@ ReasoningEffortParam = Annotated[
             f"`{DEFAULT_REASONING_EFFORT}` for every other tool, and to "
             f"`{PROVIDER_REASONING_EFFORTS[Provider.DEEPSEEK]}` for every tool with deepseek. Each model lists the levels "
             "it accepts (see list_models). Higher levels reason longer, so they are slower and use more quota. "
-            "Following OpenAI's and Google's guidance: `low` for quick, well-scoped tasks; `medium` for "
+            "Following the model makers' guidance: `low` for quick, well-scoped tasks; `medium` for "
             "everyday work, balancing speed and depth; `high` for multi-step work, tracing logic across files, "
             "and reviews or security checks (Google's own default for Gemini Neon and Hydrogen); `xhigh` for "
-            "hard problems where `high` falls short; `max` (Codex, DeepSeek) for the single hardest task, which most "
-            "tasks do not need."
+            "hard problems where `high` falls short; `max` (Codex, DeepSeek, Claude) for the single hardest task, "
+            "which most tasks do not need."
         )
     ),
 ]
@@ -436,7 +440,8 @@ def _effective_start_run_timeout(
 
 
 # What a mutating tool may not write without danger=true, for every provider:
-# Codex's per-run permission profile and agy's deny rules keep these read-only.
+# Codex's per-run permission profile, agy's deny rules and Claude's sandbox and
+# deny rules keep these read-only.
 _PROTECTED_PATHS_PHRASE = (
     "git metadata (with git's hooks and template directories, included config files and other worktrees' .git, "
     "wherever they are), .dobby and agent configuration (.codex, .agents, .claude, .gemini, .mcp.json) stay read-only"
@@ -481,6 +486,7 @@ def create_catalogs() -> CatalogService:
             Provider.CODEX: lambda: load_codex_catalog(worker_binary(Provider.CODEX)),
             Provider.GEMINI: lambda: load_gemini_catalog(worker_binary(Provider.GEMINI)),
             Provider.DEEPSEEK: load_deepseek_catalog,
+            Provider.CLAUDE: lambda: load_claude_catalog(worker_binary(Provider.CLAUDE)),
         }
     )
 
@@ -491,6 +497,7 @@ def create_usage() -> UsageService:
             Provider.CODEX: lambda: load_codex_usage(worker_binary(Provider.CODEX)),
             Provider.GEMINI: lambda: load_gemini_usage(worker_binary(Provider.GEMINI)),
             Provider.DEEPSEEK: load_deepseek_usage,
+            Provider.CLAUDE: lambda: load_claude_usage(worker_binary(Provider.CLAUDE)),
         }
     )
 
@@ -504,6 +511,7 @@ def create_runner(usage: UsageService | None = None) -> DobbyRunner:
         review_agents_root=review_agent_assets_root(assets_root),
         codex_binary=worker_binary(Provider.CODEX),
         agy_binary=worker_binary(Provider.GEMINI),
+        claude_binary=worker_binary(Provider.CLAUDE),
         usage=usage,
     )
 
@@ -711,9 +719,12 @@ def _build_server(
         "dobby-subagent-mcp",
         version=__version__,
         instructions=(
-            "Delegate one scoped task to a worker: Codex (codex exec), Gemini (Antigravity agy, macOS only) or "
-            "DeepSeek (its API through codex exec, needs DEEPSEEK_API_KEY), and get a structured result. Every worker call and start_run must name provider and model; "
-            "neither has a default, and list_models shows the current options. Pass the absolute path of the "
+            "Delegate one scoped task to a worker: Codex (codex exec), Gemini (Antigravity agy, macOS only), "
+            "DeepSeek (its API through codex exec, needs DEEPSEEK_API_KEY) or Claude (claude -p), and get a structured "
+            "result. Every provider works from every client, your own brand included: your built-in subagents are "
+            "usually simpler for that brand, so use Dobby for its sandbox, a separate worktree or a result to compare "
+            "with another provider's. Every worker call and start_run must name provider and model, from list_models; "
+            "neither has a default. Pass the absolute path of the "
             "top level of the caller's active git worktree as repo_root on every call except list_models; Dobby "
             "never guesses it. For plan, research, brainstorm or review of files outside a "
             f'repository, pass repo_root="{NO_REPO}" and name them in files or extra_roots; those runs are '
@@ -722,8 +733,8 @@ def _build_server(
             "repository is refused (for work that changes files, copy them into a scratch git repository; run git "
             "init in the user's folder only if they want that). "
             "Use each tool's default timeout_seconds or longer: a short timeout kills the run. Review is direct "
-            "with zero or one lens; two or more canonical lenses fan out to one subagent each (Codex multi-agent "
-            "v2 or Gemini agy subagents; DeepSeek takes one lens at most). Multi-agent start_run defaults to "
+            "with zero or one lens; two or more canonical lenses fan out to one subagent each (codex and gemini "
+            "only). Multi-agent start_run defaults to "
             f"{MULTI_AGENT_REVIEW_TIMEOUT_SECONDS} seconds when timeout_seconds is omitted. For long review, "
             "research, build, validate or reverse_engineer work, prefer start_run plus wait_run, and wait for "
             "each start_run to return its task_id before looking that run up; independent start_run calls may "
@@ -731,30 +742,29 @@ def _build_server(
             "re-call it as wait_run(task_ids=<the returned pending_task_ids>) until that list is empty. To keep "
             "working instead of blocking, a Claude Code caller can schedule get_run polls with /loop or "
             "ScheduleWakeup. get_run and list_runs peek without blocking and recover task ids after a "
-            "caller-side timeout. cancel_run(repo_root, task_id) stops a background run and returns it as "
-            "get_run would, with stop_reason cancelled. A running run accepts no further input. Once a run "
+            "caller-side timeout. cancel_run(repo_root, task_id) stops a background run. "
+            "A running run accepts no further input. Once a run "
             "has finished, continue_run(repo_root, task_id, prompt) starts a background follow-up in its session "
             f"within {RETAINED_SESSION_TTL_SECONDS // 3600} hours. In "
             "multi-agent review_details, manifest_validated proves the evidence is intact and coverage_complete "
             "proves every lens completed; each reviewer gets its scope from Dobby, not from the parent. "
-            "list_models shows each provider's remaining usage limits; a run on a provider whose limit is used "
-            f"up is refused before it starts, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
+            "list_models shows each provider's remaining usage limits; a run whose limit is used "
+            f"up is refused, and one under {LOW_USAGE_PERCENT}% left carries a warning. "
             "Each catalog marks its premium model, which spends usage fastest: use the suggested model for "
             "most work, a faster, cheaper one for routine edits, and the premium one only for the hardest work. "
             f"While any usage window of its provider has under {PREMIUM_USAGE_PERCENT}% left, a premium run is "
             "refused unless allow_premium is set; a continue_run follow-up keeps its run's model and is never "
             "refused for it. "
             "Every worker response's run_usage reports how much of each usage window the run took, in whole "
-            "percents, and the tokens behind it. DeepSeek is prepaid per token instead: list_models shows its "
-            "balance, a run is refused once that is used up, and run_usage.cost_usd estimates each run's price. "
+            "percents, and the tokens behind it. DeepSeek is prepaid per token: list_models shows its balance, and "
+            "run_usage.cost_usd estimates each run's price. "
             "Pass base to review (a git ref such as origin/main, or HEAD for uncommitted changes only) to review "
             "only what changed; every reviewer gets the changed files and a bounded diff from Dobby. "
             # Read-only tools only: two mutating runs in one worktree would
             # each report the other's edits as their own.
             "For a second opinion, start_run the same plan, research, brainstorm or review task once per "
             "provider you want, each with a model from its own catalog, then wait_run(task_ids=[their task_ids]) until "
-            "pending_task_ids is empty and compare the results; it spends each provider's usage, and gemini "
-            "runs only on macOS. "
+            "pending_task_ids is empty and compare the results; it spends each provider's usage. "
             "build (and start_run with tool build) accepts isolation='worktree' to work on a new branch in its "
             "own git worktree instead of the caller's checkout; the result's isolation names the worktree and "
             "branch holding the uncommitted changes."
@@ -776,9 +786,10 @@ def _build_server(
         def check() -> list[str]:
             provider, model = request.provider, request.model
             if follow_up or provider is None or model is None or not catalogs.is_premium(provider, model):
-                return usage.check(request.provider)
+                return usage.check(request.provider, model=model)
             return usage.check(
                 provider,
+                model=model,
                 premium_model=model,
                 alternatives=_non_premium_models(catalogs, provider),
                 allow_premium=allow_premium,
@@ -989,8 +1000,9 @@ def _build_server(
         structured_output=True,
         description=(
             "Review code, read-only. Zero or one lens reviews directly; two or more canonical lenses fan out "
-            "to one specialist subagent per lens (Codex multi-agent v2 or Gemini agy subagents), each given its "
-            "scope by Dobby through its own private agent definition rather than by the orchestrating parent. "
+            "to one specialist subagent per lens (Codex multi-agent v2 or Gemini agy subagents; deepseek and claude "
+            "take one lens at most), each given its scope by Dobby through its own private agent definition rather "
+            "than by the orchestrating parent. "
             "Dobby builds each lens's manifest entry from private Codex session rollouts or agy transcripts "
             "it verifies itself, and returns only verified child findings. In review_details, "
             "manifest_validated proves the evidence is intact and coverage_complete proves every selected lens "
@@ -1206,7 +1218,8 @@ def _build_server(
         structured_output=True,
         description=(
             "List each provider's models, their reasoning efforts and the suggested model, read live from "
-            "`codex debug models`, `agy models` and DeepSeek's API and cached for 10 minutes. Only the newest models are offered; "
+            "`codex debug models`, `agy models`, DeepSeek's API and Claude Code, and cached for 10 minutes. Only the "
+            "newest models are offered; "
             "each model's description says what it is for, and update_hint says when the installed CLI may be too old "
             "for a newer one. usage gives each provider's remaining 5-hour and "
             "weekly limits, or DeepSeek's prepaid balance, read within the last minute; Dobby refuses a run on a "
@@ -1219,7 +1232,8 @@ def _build_server(
     @_report_input_errors
     async def list_models(
         provider: Annotated[
-            str | None, Field(description="`codex`, `gemini` or `deepseek` to list one provider; omit for all.")
+            str | None,
+            Field(description="`codex`, `gemini`, `deepseek` or `claude` to list one provider; omit for all."),
         ] = None,
         repo_root: IgnoredRepoRootParam = None,
     ) -> ModelListResponse:

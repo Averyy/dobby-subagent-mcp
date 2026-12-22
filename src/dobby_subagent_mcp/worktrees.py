@@ -303,9 +303,9 @@ def isolation_overlap(spec: ResolvedInvocation, roots: Iterable[Path]) -> str | 
             continue
         if is_within(root, caller) or is_within(caller, root):
             return (
-                f"Isolation cannot keep the worker out of {caller}: its writable root {root} overlaps it. Use an "
-                "extra root outside the repository, remove that [sandbox_workspace_write] writable_roots entry, "
-                "or build without isolation."
+                f"Isolation cannot keep the worker out of {caller}: its writable root {root} overlaps it. Move the "
+                "checkout out of a temp folder, use an extra root outside the repository, remove that "
+                "[sandbox_workspace_write] writable_roots entry, or build without isolation."
             )
     return None
 

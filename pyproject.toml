@@ -1,7 +1,7 @@
 [project]
 name = "dobby-subagent-mcp"
-version = "0.2.15"
-description = "Local stdio MCP server that delegates scoped tasks to Codex, Gemini (Antigravity) or DeepSeek worker subagents"
+version = "0.3.0"
+description = "Local stdio MCP server that delegates scoped tasks to Codex, Claude, Gemini (Antigravity) or DeepSeek worker subagents"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -72,8 +72,8 @@ asyncio_default_fixture_loop_scope = "function"
 # -n auto runs the suite across every core.
 addopts = ["--strict-markers", "-n", "auto"]
 markers = [
-    "live: tests that exercise a real worker CLI (codex or agy); skipped when it is absent, except that DOBBY_REQUIRE_LIVE=1 fails the skip of any live test not also marked live_auth",
-    "live_auth: live tests that also need a signed-in worker CLI; opt in with DOBBY_RUN_LIVE_V2=1 (Codex), DOBBY_RUN_LIVE_GEMINI=1 (Gemini) or DOBBY_RUN_LIVE_DEEPSEEK=1 (DeepSeek); never run in CI, and DOBBY_REQUIRE_LIVE does not fail their skips",
+    "live: tests that exercise a real worker CLI (codex, agy or claude); skipped when it is absent, except that DOBBY_REQUIRE_LIVE=1 fails the skip of any live test not also marked live_auth",
+    "live_auth: live tests that also need a signed-in worker CLI; opt in with DOBBY_RUN_LIVE_V2=1 (Codex), DOBBY_RUN_LIVE_GEMINI=1 (Gemini), DOBBY_RUN_LIVE_DEEPSEEK=1 (DeepSeek) or DOBBY_RUN_LIVE_CLAUDE=1 (Claude); never run in CI, and DOBBY_REQUIRE_LIVE does not fail their skips",
     "seatbelt: live tests of the macOS sandbox; they run with the suite on a Mac that has codex, and CI, which is Linux only, leaves them out",
 ]
 

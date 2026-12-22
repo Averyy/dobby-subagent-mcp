@@ -2,8 +2,8 @@
 
 Codex reports them through ``codex app-server`` (``account/read``, then
 ``account/rateLimits/read``) for a ChatGPT sign-in; ``agy usage --json``
-reports Gemini's. Both have a 5-hour and a weekly window. DeepSeek is
-prepaid: its API reports the balance left instead. Readings are
+reports Gemini's; Claude Code answers an SDK request that calls no model.
+Each has a 5-hour and a weekly window. DeepSeek is prepaid: its API reports the balance left instead. Readings are
 cached for ``USAGE_TTL_SECONDS``. A run's ``run_usage`` compares the reading its
 check used with a fresh one taken right after its worker exits.
 
@@ -17,23 +17,17 @@ with a warning saying its limits went unchecked.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
-import os
-import selectors
-import signal
-import subprocess
 import sys
-import tempfile
 from threading import Lock
 import time
 
 from dobby_subagent_mcp import deepseek
 from dobby_subagent_mcp._version import __version__
-from dobby_subagent_mcp.catalog import CatalogError, run_catalog_command, tracked_probe
+from dobby_subagent_mcp.catalog import CatalogError, claude_reply, exchange, run_catalog_command
 from dobby_subagent_mcp.errors import InvocationValidationError
 from dobby_subagent_mcp.models import PREMIUM_USAGE_PERCENT, Provider, ProviderUsage, UsageWindow
 
@@ -45,6 +39,8 @@ USAGE_AFTER_RUN_WAIT_SECONDS = 10.0
 # A window with less than this much left draws a warning on every run.
 LOW_USAGE_PERCENT = 10
 _WINDOW_NAMES = {300: "5h", 1440: "daily", 10080: "weekly"}
+_CLAUDE_WINDOW_NAMES = {"session": "5h", "weekly_all": "weekly", "weekly_scoped": "weekly"}
+_CLAUDE_SHARED_LIMITS = ("session", "weekly_all")
 _ACCOUNT_ID = 1
 _LIMITS_ID = 2
 # The app server answers a request only while its stdin stays open: send
@@ -63,8 +59,6 @@ _APP_SERVER_REQUESTS = b"".join(
         {"method": "account/rateLimits/read", "id": _LIMITS_ID},
     )
 )
-# How long the app server gets to exit after its stdin closes before it is killed.
-_APP_SERVER_EXIT_SECONDS = 2.0
 
 
 class UsageError(RuntimeError):
@@ -182,80 +176,24 @@ def parse_agy_usage(payload: str) -> ProviderUsage:
     return ProviderUsage(windows=windows, limit_reached=any(window.remaining_percent == 0 for window in windows))
 
 
-def _json_object(line: bytes) -> dict | None:
+def _app_server_reply_id(message: dict) -> object:
+    reply_id = message.get("id")
+    return reply_id if type(reply_id) is int else None
+
+
+def _app_server_replies(binary: str, timeout: float) -> dict[object, dict]:
+    """The app server's replies to ``account/read`` and ``account/rateLimits/read``, by id."""
     try:
-        message = json.loads(line)
-    except ValueError:
-        return None
-    return message if isinstance(message, dict) else None
-
-
-def _app_server_replies(
-    binary: str, timeout: float, *, clock: Callable[[], float] = time.monotonic
-) -> dict[int, dict]:
-    """The app server's replies to ``account/read`` and ``account/rateLimits/read``, by id.
-
-    Run from a fresh empty directory, never the server's cwd, like the
-    catalog commands. stdin closes once both replies are in, or the time is
-    up; the app server then exits, or is killed with its process group.
-    """
-    wanted = {_ACCOUNT_ID, _LIMITS_ID}
-    replies: dict[int, dict] = {}
-    with tempfile.TemporaryDirectory(prefix="dobby-usage-", ignore_cleanup_errors=True) as neutral:
-        try:
-            process = subprocess.Popen(
-                [binary, "app-server"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                cwd=neutral,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise UsageError(f"Could not run `{binary} app-server`: {exc}") from exc
-        assert process.stdin is not None
-        assert process.stdout is not None
-        with tracked_probe(process):
-            try:
-                process.stdin.write(_APP_SERVER_REQUESTS)
-                process.stdin.flush()
-                deadline = clock() + timeout
-                pending = b""
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
-                    while wanted - replies.keys():
-                        remaining = deadline - clock()
-                        if remaining <= 0:
-                            raise UsageError(f"`codex app-server` did not answer within {timeout:g} seconds")
-                        if not selector.select(remaining):
-                            continue
-                        chunk = os.read(process.stdout.fileno(), 65536)
-                        if not chunk:
-                            raise UsageError("`codex app-server` exited before answering")
-                        *lines, pending = (pending + chunk).split(b"\n")
-                        for line in lines:
-                            message = _json_object(line)
-                            reply_id = message.get("id") if message is not None else None
-                            if type(reply_id) is int and reply_id in wanted:
-                                replies[reply_id] = message
-            except OSError as exc:
-                raise UsageError(f"`codex app-server` failed: {exc}") from exc
-            finally:
-                _stop_app_server(process)
-    return replies
-
-
-def _stop_app_server(process: subprocess.Popen) -> None:
-    with suppress(OSError):
-        process.stdin.close()  # type: ignore[union-attr]
-    try:
-        process.wait(timeout=_APP_SERVER_EXIT_SECONDS)
-    except subprocess.TimeoutExpired:
-        with suppress(OSError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-    with suppress(OSError):
-        process.stdout.close()  # type: ignore[union-attr]
+        return exchange(
+            [binary, "app-server"],
+            _APP_SERVER_REQUESTS,
+            (_ACCOUNT_ID, _LIMITS_ID),
+            _app_server_reply_id,
+            name="codex app-server",
+            timeout=timeout,
+        )
+    except CatalogError as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def load_codex_usage(binary: str) -> ProviderUsage | None:
@@ -288,6 +226,59 @@ def load_deepseek_usage() -> ProviderUsage | None:
         return parse_deepseek_balance(deepseek.get_json("/user/balance"))
     except deepseek.DeepSeekError as exc:
         raise UsageError(str(exc)) from exc
+
+
+def _claude_model_line(display_name: object) -> str | None:
+    """The line of models a name such as ``Fable`` or ``Claude Fable 5.2`` stands for, as model ids spell it."""
+    words = str(display_name or "").lower().split()
+    return next((word for word in words if word.isalpha() and word != "claude"), None)
+
+
+def parse_claude_usage(reply: dict) -> ProviderUsage | None:
+    """Claude's limits from Claude Code's ``get_usage`` reply, or None when the sign-in has none, as an API key.
+
+    A limit that names a model covers that line of models only, such as Fable, and never counts as the provider's.
+    One that covers something else, such as another app, is left out.
+    """
+    if reply.get("rate_limits_available") is not True:
+        return None
+    rate_limits = reply.get("rate_limits")
+    limits = rate_limits.get("limits") if isinstance(rate_limits, dict) else None
+    if not isinstance(limits, list):
+        raise UsageError("Claude Code listed no usage limits")
+    windows = []
+    for limit in limits:
+        if not isinstance(limit, dict):
+            raise UsageError("Claude Code listed an unreadable usage limit")
+        kind, scope, resets_at = str(limit.get("kind")), limit.get("scope"), limit.get("resets_at")
+        model = scope.get("model") if isinstance(scope, dict) else None
+        line = _claude_model_line(model.get("display_name")) if isinstance(model, dict) else None
+        if line is None and kind not in _CLAUDE_SHARED_LIMITS:
+            continue
+        used = limit.get("percent_precise")
+        used = limit.get("percent") if used is None else used
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
+            raise UsageError("Claude Code listed an unreadable usage limit")
+        name = _CLAUDE_WINDOW_NAMES.get(kind, kind)
+        windows.append(
+            UsageWindow(
+                window=f"{name} {line.capitalize()}" if line else name,
+                remaining_percent=min(100, max(0, math.ceil(100 - used))),
+                resets_at=resets_at if isinstance(resets_at, str) else None,
+                model_line=line,
+            )
+        )
+    spent = any(window.remaining_percent == 0 and window.model_line is None for window in windows)
+    return ProviderUsage(windows=windows, limit_reached=spent)
+
+
+def load_claude_usage(binary: str) -> ProviderUsage | None:
+    return parse_claude_usage(claude_reply(binary, "get_usage", timeout=USAGE_COMMAND_TIMEOUT_SECONDS))
+
+
+def _limits(window: UsageWindow, model: str | None) -> bool:
+    """Whether ``window`` limits a run on ``model``: always, unless it covers another line of models only."""
+    return window.model_line is None or (model is not None and window.model_line in model.split("-"))
 
 
 def _resets(window: UsageWindow) -> str:
@@ -366,14 +357,16 @@ class UsageService:
         self,
         provider: Provider,
         *,
+        model: str | None = None,
         premium_model: str | None = None,
         alternatives: Sequence[str] = (),
         allow_premium: bool = False,
     ) -> list[str]:
         """Warnings for a run on ``provider``; an InvocationValidationError when its limit is used up.
 
-        ``premium_model`` names the provider's premium model when the run
-        asks for it: under ``PREMIUM_USAGE_PERCENT`` left in any window, that
+        A window that covers one line of models counts only when ``model`` is
+        of that line. ``premium_model`` names the provider's premium model
+        when the run asks for it: under ``PREMIUM_USAGE_PERCENT`` left in any window, that
         is refused too, pointing at ``alternatives``, unless ``allow_premium``.
         """
         usage = self.get(provider)
@@ -390,23 +383,26 @@ class UsageService:
                 f"{name}'s prepaid balance is used up{left}, so Dobby did not start the run. Top up at "
                 f"{deepseek.TOP_UP_URL} or use another provider."
             )
-        if usage.limit_reached:
+        windows = [window for window in usage.windows if _limits(window, model)]
+        line_spent = any(window.model_line and window.remaining_percent == 0 for window in windows)
+        if usage.limit_reached or line_spent:
+            what, instead = ("", "provider") if usage.limit_reached else (f" for `{model}`", "model or provider")
             resets = "".join(
                 f" The {window.window} limit resets at {window.resets_at}."
-                for window in usage.windows
+                for window in windows
                 if window.remaining_percent == 0 and window.resets_at
             )
             raise InvocationValidationError(
-                f"{name}'s usage limit is used up, so Dobby did not start the run.{resets} Use another "
-                "provider or wait; list_models shows each provider's remaining usage."
+                f"{name}'s usage limit{what} is used up, so Dobby did not start the run.{resets} Use another "
+                f"{instead} or wait; list_models shows each provider's remaining usage."
             )
         warnings = [
             f"{name} has {window.remaining_percent}% of its {window.window} usage limit left{_resets(window)}; "
             "a long run may stop when it runs out."
-            for window in usage.windows
+            for window in windows
             if window.remaining_percent < LOW_USAGE_PERCENT
         ]
-        low = [window for window in usage.windows if window.remaining_percent < PREMIUM_USAGE_PERCENT]
+        low = [window for window in windows if window.remaining_percent < PREMIUM_USAGE_PERCENT]
         if premium_model is None or not low:
             return warnings
         left = " and ".join(f"{window.remaining_percent}% of its {window.window}" for window in low)

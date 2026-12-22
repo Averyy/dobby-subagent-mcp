@@ -13,4 +13,4 @@ Do not:
 - Commit changes to git.
 
 Success:
-- Claude gets a concise validation result with evidence, failed checks if any, and the next useful follow-up.
+- The caller gets a concise validation result with evidence, failed checks if any, and the next useful follow-up.

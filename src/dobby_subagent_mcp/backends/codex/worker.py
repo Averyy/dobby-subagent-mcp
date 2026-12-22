@@ -19,7 +19,7 @@ from dobby_subagent_mcp.backends.base import (
 )
 from dobby_subagent_mcp.backends.codex.command import (
     CONNECTORS_OFF_OVERRIDES,
-    _mcp_disable_overrides,
+    _mcp_server_overrides,
     build_codex_command,
     codex_write_roots,
     repository_roots,
@@ -174,8 +174,7 @@ class CodexWorker:
         return None
 
     def prepare_runtime(self, spec: ResolvedInvocation) -> ChildRuntimeContext:
-        # A no-repo run works in an empty directory of its own runtime.
-        return _prepare_child_runtime(spec.artifacts, workspace=spec.no_repo, copy_sign_in=self.uses_codex_sign_in)
+        return _prepare_child_runtime(spec.artifacts, copy_sign_in=self.uses_codex_sign_in)
 
     def provider_overrides(self, runtime: ChildRuntimeContext) -> Sequence[str]:
         """The ``-c`` values that choose the run's model provider; none leaves it to the user's config."""
@@ -190,7 +189,7 @@ class CodexWorker:
         # servers from it that Dobby could not turn off. The user's own file,
         # not the private copy launch reads, so an error names a file they can
         # fix; the copy differs only in rewritten paths.
-        _mcp_disable_overrides(repository_roots(spec), home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
+        _mcp_server_overrides(repository_roots(spec), home_config_path=None, allowed=TOOL_MCP_SERVERS[spec.tool])
         # From the private scratch directory: never the repository. With the
         # child's environment, so `codex login status` and `codex mcp list`
         # read the private CODEX_HOME the run will use.
@@ -208,7 +207,7 @@ class CodexWorker:
         # The servers of every config layer, for launch to turn off. Listed
         # with the run's own overrides, so the servers Dobby already turns
         # off are not contacted for their OAuth status.
-        known = _mcp_disable_overrides(
+        known = _mcp_server_overrides(
             repository_roots(spec), home_config_path=runtime.home_config_path, allowed=TOOL_MCP_SERVERS[spec.tool]
         )
         runtime.listed_mcp_servers.update(
@@ -260,6 +259,7 @@ class CodexWorker:
             review_agent_config_dir=runtime.codex_home / "dobby-agents",
             scratch_root=runtime.scratch_root,
             listed_mcp_servers=runtime.listed_mcp_servers,
+            mcp_start_dir=runtime.workspace,
             # A continue_run follow-up forks the continued run's session,
             # which the runner restored into this run's private home.
             fork_session_id=spec.follow_up.session_id if spec.follow_up is not None else None,

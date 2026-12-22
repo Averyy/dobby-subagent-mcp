@@ -43,7 +43,7 @@ def _isolation_note(isolation: WorktreeIsolation | None) -> str:
         "- Never use the main checkout's .venv, node_modules or other environments: they run that checkout's "
         "code, not the worktree's.",
         f"- A path under {caller} in the task or the context names the same file under {worktree}.",
-        "- Do not commit: leave your changes uncommitted in the worktree for Claude to review.",
+        "- Do not commit: leave your changes uncommitted in the worktree for the caller to review.",
         "",
     ]
     return "\n".join(lines)
@@ -58,7 +58,7 @@ _NO_REPO_NOTE = "\n".join(
         "No repository:",
         "- There is no repository for this run, and no git history: your current directory is an empty private "
         "scratch directory.",
-        '- Where these instructions say "repository" or "codebase", they mean the files and folders Claude named '
+        '- Where these instructions say "repository" or "codebase", they mean the files and folders the caller named '
         "(the relevant files and the advisory read-only roots), which may be documents rather than code.",
         "- Read AGENTS.md, CLAUDE.md or README.md inside a named folder when present.",
         "- Create and change nothing.",

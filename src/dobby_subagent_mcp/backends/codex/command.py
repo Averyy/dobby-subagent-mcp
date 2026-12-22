@@ -56,6 +56,7 @@ def build_codex_command(
     review_agent_config_dir: Path | None = None,
     scratch_root: Path | None = None,
     listed_mcp_servers: Mapping[str, Mapping[str, object]] | None = None,
+    mcp_start_dir: Path | None = None,
     fork_session_id: str | None = None,
     provider_overrides: Sequence[str] = (),
 ) -> CodexCommand:
@@ -111,11 +112,12 @@ def build_codex_command(
         SECRET_FILTER_OVERRIDE,
         *(part for override in provider_overrides for part in ("-c", override)),
     ]
-    for override in _mcp_disable_overrides(
+    for override in _mcp_server_overrides(
         repository_roots(spec),
         home_config_path=home_config_path,
         allowed=TOOL_MCP_SERVERS[spec.tool],
         listed=listed_mcp_servers,
+        start_in=mcp_start_dir,
     ):
         argv.extend(["-c", override])
     for override in CONNECTORS_OFF_OVERRIDES:
@@ -652,14 +654,15 @@ def repository_roots(spec: ResolvedInvocation) -> list[Path]:
     return [spec.repo_root, spec.isolation.caller_root]
 
 
-def _mcp_disable_overrides(
+def _mcp_server_overrides(
     repo_roots: Path | Sequence[Path],
     *,
     home_config_path: Path | None,
     allowed: tuple[str, ...],
     listed: Mapping[str, Mapping[str, object]] | None = None,
+    start_in: Path | None = None,
 ) -> list[str]:
-    """Turn off every configured MCP server outside ``allowed``, and any that launches Dobby.
+    """Turn off every configured MCP server outside ``allowed``, and any that launches Dobby; place the others.
 
     MCP servers run outside the sandbox, so a server the role does not need
     could act for a read-only worker. Review's allowlist is empty, which also
@@ -693,6 +696,13 @@ def _mcp_disable_overrides(
     server's definition is in a layer ``codex exec`` loads too, so ``enabled``
     alone would do; its effective ``command`` or ``url`` is repeated all the
     same.
+
+    Codex starts a stdio server in its own working directory, the repository,
+    where ``python -m fetchaller.main`` imports the repository's own
+    ``fetchaller`` and runs it outside the sandbox. So each server of
+    ``listed`` that stays on without an absolute ``cwd`` gets ``start_in``, a
+    directory no worker can write. Its entry holds nothing else, so the server
+    is otherwise the one its own config defines.
     """
     home_config = home_config_path or user_codex_config_path()
     roots = [repo_roots] if isinstance(repo_roots, Path) else list(repo_roots)
@@ -721,6 +731,11 @@ def _mcp_disable_overrides(
         if server_name not in allowed or looks_like_dobby_server(server_name, server_config):
             entries.append(f"{_toml_string(server_name)}={{{_disabled_server_fields(server_config)}}}")
             seen.add(server_name)
+    if start_in is not None:
+        for server_name, transport in (listed or {}).items():
+            placed = os.path.isabs(str(transport.get("cwd") or ""))
+            if server_name not in seen and isinstance(transport.get("command"), str) and not placed:
+                entries.append(f"{_toml_string(server_name)}={{cwd={_toml_string(str(start_in))}}}")
 
     return [f"mcp_servers={{{','.join(entries)}}}"] if entries else []
 

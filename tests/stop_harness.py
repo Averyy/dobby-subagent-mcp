@@ -115,6 +115,7 @@ class DobbyServer:
             key: value
             for key, value in os.environ.items()
             if key not in {"VIRTUAL_ENV", "DOBBY_ACTIVE", "XDG_CACHE_HOME", "PYTHONPATH", "AGY_BINARY", "CODEX_BINARY"}
+            and not key.startswith(("CLAUDE", "ANTHROPIC"))
         }
         full_env.update(
             HOME=str(self.home),
@@ -123,6 +124,7 @@ class DobbyServer:
             PYTHONDONTWRITEBYTECODE="1",
             AGY_BINARY=str(bins["agy"]),
             CODEX_BINARY=str(bins["codex"]),
+            CLAUDE_BINARY=str(root / "bin" / "no-claude"),
             CODEX_HOME=str(make_fake_codex_home(root / "codex-home")),
             DOBBY_TEST_RUNTIME_BASE=str(self.runtime_base),
             FAKE_SILENCE="60",

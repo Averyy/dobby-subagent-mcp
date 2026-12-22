@@ -4,13 +4,15 @@
 of killing it outright (SIGTERM, SIGHUP) or cancelling only the main task and
 then hanging on the SDK's stdin reader thread (SIGINT). Shutdown then:
 
-1. SIGKILLs every registered worker's process group, synchronously, from
-   the signal handler itself (only groups Dobby started in their own
-   session, and never one already killed or reaped);
+1. SIGKILLs every registered worker's process group, or SIGTERMs it when
+   the worker has a stop grace, synchronously, from the signal handler
+   itself (only groups Dobby started in their own session, and never one
+   already killed or reaped);
 2. cancels every run task and waits, without cancelling them further, at
    most ``TASK_WAIT_SECONDS`` for their own cancel paths;
-3. finishes whatever a run did not: a final ``stop_reason: cancelled``
-   result naming the reason, and its private runtime removed;
+3. finishes whatever a run did not: its worker group killed, a final
+   ``stop_reason: cancelled`` result naming the reason, and its private
+   runtime removed;
 4. kills catalog CLIs still running in their uncancellable threads, flushes,
    and leaves through ``os._exit``, so the stdin reader thread is never joined.
 

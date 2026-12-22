@@ -315,10 +315,16 @@ def _backstop_kill_process_group(process) -> None:  # type: ignore[no-untyped-de
     _kill_process_group(process)
 
 
-async def _backstop_terminate_process(process) -> None:  # type: ignore[no-untyped-def]
+def _ask_process_group_to_stop(process) -> None:  # type: ignore[no-untyped-def]
+    """SIGTERM to a worker group nothing has stopped yet; never one whose worker was already reaped."""
+    if getattr(process, "returncode", None) is None:
+        _kill_process_group(process, signal.SIGTERM)
+
+
+async def _backstop_terminate_process(
+    process, grace: float = _POST_TIMEOUT_TERMINATE_GRACE_SECONDS
+) -> None:  # type: ignore[no-untyped-def]
     """The SIGTERM-then-SIGKILL escalation, for a worker group nothing has stopped yet."""
     if getattr(process, "returncode", None) is not None or _group_finished(process):
         return
-    await _shielded_terminate_process(
-        process, timeout=_POST_TIMEOUT_TERMINATE_GRACE_SECONDS, kill_process_group=True
-    )
+    await _shielded_terminate_process(process, timeout=grace, kill_process_group=True)

@@ -18,6 +18,7 @@ from dobby_subagent_mcp.fsutil import CONFIG_MAX_BYTES, FileRead, read_regular_f
 from dobby_subagent_mcp.git_commands import GIT_COMMAND_TIMEOUT_SECONDS, git_argv
 from dobby_subagent_mcp.models import (
     DEEPSEEK_SESSIONS_DIRNAME,
+    CLAUDE_SESSIONS_DIRNAME,
     DOBBY_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     NO_REPO,
@@ -648,6 +649,7 @@ def private_runtime_root(task_id: str, *, user_home: Path | None = None, run_dir
         RETAINED_SESSIONS_DIRNAME,
         GEMINI_SESSIONS_DIRNAME,
         DEEPSEEK_SESSIONS_DIRNAME,
+        CLAUDE_SESSIONS_DIRNAME,
         NO_REPO_SESSIONS_DIRNAME,
         NO_REPO_RUNS_DIRNAME,
     ):

@@ -35,3 +35,7 @@
   outside `live` tests; a test of either probe calls it from
   `backends/codex/runtime.py` or puts it back on the worker. The stop fake
   answers all three.
+- No test may reach the installed `claude` or the user's Claude config. An
+  autouse fixture sets an empty `CLAUDE_CONFIG_DIR` and a missing
+  `CLAUDE_BINARY`, and the stop harness does the same for its server.
+  `tests/test_claude.py` runs `tests/fixtures/fake_claude.py` instead.

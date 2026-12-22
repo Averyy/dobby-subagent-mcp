@@ -24,7 +24,8 @@ from dobby_subagent_mcp.backends.codex.command import (
     permission_profile_name,
 )
 from dobby_subagent_mcp.backends.codex.runtime import list_codex_mcp_servers
-from dobby_subagent_mcp.catalog import CatalogService, load_codex_catalog, load_deepseek_catalog
+from dobby_subagent_mcp.binaries import worker_binary
+from dobby_subagent_mcp.catalog import CatalogService, load_claude_catalog, load_codex_catalog, load_deepseek_catalog
 from dobby_subagent_mcp.models import InvocationRequest, Provider, ReviewAgent, RunStatus, ToolName
 from dobby_subagent_mcp.prompts import ReviewAssignment
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
@@ -490,7 +491,7 @@ def _tool_namespaces(prompt_input: list) -> dict[str, list[str]]:
 
 @pytest.mark.live
 async def test_the_installed_codex_lists_servers_dobby_reads_no_file_for(codex_binary: str, tmp_path: Path) -> None:
-    """`codex mcp list --json` reports every server Codex loads, and the table built from it turns them off.
+    """`codex mcp list --json` reports every server Codex loads; the table built from it turns off or places each.
 
     A test cannot write /etc/codex/config.toml or a managed profile, so
     Dobby's own config reading is pointed at an empty file instead: the
@@ -520,6 +521,7 @@ async def test_the_installed_codex_lists_servers_dobby_reads_no_file_for(codex_b
         runner.review_agents_root,
         empty,
         listed_mcp_servers=listed,
+        mcp_start_dir=scratch,
     )
     (mcp_override,) = [value for value in command.argv if value.startswith("mcp_servers=")]
     relisted = subprocess.run(
@@ -533,6 +535,8 @@ async def test_the_installed_codex_lists_servers_dobby_reads_no_file_for(codex_b
     assert relisted.returncode == 0, relisted.stderr
     servers = {server["name"]: server for server in json.loads(relisted.stdout)}
     assert servers["fetchaller"]["enabled"] is True
+    assert servers["fetchaller"]["transport"]["command"] == "fetchaller-bin"
+    assert servers["fetchaller"]["transport"]["cwd"] == str(scratch)
     assert servers["extra.one"]["enabled"] is False
     assert servers["extra.one"]["transport"]["command"] == "extra-bin"
 
@@ -555,7 +559,9 @@ Do not modify any other file. Do not commit.
 """
 
 
-async def check_a_live_follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Provider) -> None:
+async def check_a_live_follow_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Provider, *, model: str | None = None
+) -> None:
     """continue_run forks the kept session: the follow-up knows a nonce only the first turn was told,
     and its build is still denied git metadata and Dobby's run records."""
     import uuid
@@ -564,13 +570,19 @@ async def check_a_live_follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     from dobby_subagent_mcp import server as server_module
 
-    codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
-    assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
-    monkeypatch.setenv("CODEX_BINARY", codex_binary)
+    if provider.runs_codex:
+        codex_binary = os.environ.get("CODEX_BINARY") or shutil.which("codex")
+        assert codex_binary is not None, "CODEX_BINARY or codex on PATH is required"
+        monkeypatch.setenv("CODEX_BINARY", codex_binary)
     catalogs = CatalogService(
-        {Provider.CODEX: lambda: load_codex_catalog(codex_binary), Provider.DEEPSEEK: load_deepseek_catalog}
+        {
+            Provider.CODEX: lambda: load_codex_catalog(worker_binary(Provider.CODEX)),
+            Provider.DEEPSEEK: load_deepseek_catalog,
+            Provider.CLAUDE: lambda: load_claude_catalog(worker_binary(Provider.CLAUDE)),
+        }
     )
-    model = catalogs.get(provider).suggested_model
+    model = model or catalogs.get(provider).suggested_model
+    prompt = FOLLOW_UP_PROMPT if provider.runs_codex else FOLLOW_UP_PROMPT.replace("apply_patch", "Write")
     server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     repo = _fresh_repo(tmp_path)
@@ -591,7 +603,7 @@ async def check_a_live_follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert parent.continuable_until is not None, parent.result
 
     handle = await tools["continue_run"].run(
-        {"repo_root": str(repo), "task_id": first.task_id, "prompt": FOLLOW_UP_PROMPT}, Context()
+        {"repo_root": str(repo), "task_id": first.task_id, "prompt": prompt}, Context()
     )
     lookup = await tools["wait_run"].run(
         {"repo_root": str(repo), "task_id": handle.task_id, "timeout_seconds": 1200}, Context()

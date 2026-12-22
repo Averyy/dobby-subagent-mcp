@@ -177,7 +177,7 @@ def test_a_fifo_in_place_of_either_providers_settings_never_blocks_the_suggestio
     "provider, model, effort, message",
     [
         (None, "test-model", None, "provider is required"),
-        ("claude", "test-model", None, "Unknown provider `claude`"),
+        ("mistral", "test-model", None, "Unknown provider `mistral`"),
         ("codex", None, None, "model is required"),
         ("codex", "gemini-test", None, "Unknown codex model `gemini-test`"),
         ("codex", "test-model", "ultra", "does not support reasoning_effort `ultra`"),

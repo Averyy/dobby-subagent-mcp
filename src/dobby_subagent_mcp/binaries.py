@@ -19,6 +19,8 @@ def worker_binary(provider: Provider) -> str:
     """The CLI that runs the provider: its override variable, then ``PATH``, then where it is usually installed."""
     if provider == Provider.GEMINI:
         variable, name, fallback = "AGY_BINARY", "agy", Path.home() / ".local" / "bin" / "agy"
+    elif provider == Provider.CLAUDE:
+        variable, name, fallback = "CLAUDE_BINARY", "claude", Path.home() / ".local" / "bin" / "claude"
     else:
         variable, name, fallback = "CODEX_BINARY", "codex", Path("/opt/homebrew/bin/codex")
     if override := os.environ.get(variable):

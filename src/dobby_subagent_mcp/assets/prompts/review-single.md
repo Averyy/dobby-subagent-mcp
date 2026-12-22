@@ -13,9 +13,9 @@ Process:
 - This review uses the selected lens directly instead of spawning subagents. Do not call collaboration tools.
 - Stay read-only.
 - Start with at most `{review_named_file_budget}` named files before branching outward.
-- Read at most `{review_additional_file_budget}` additional files beyond Claude's named files unless you already have a concrete candidate issue that requires confirmation.
+- Read at most `{review_additional_file_budget}` additional files beyond the caller's named files unless you already have a concrete candidate issue that requires confirmation.
 - Run at most `{review_shell_command_budget}` shell commands before you either write the result or decide you need one final confirming read.
-- Start from Claude's named files and expand outward only as needed to confirm execution paths, contracts, or risk.
+- Start from the caller's named files and expand outward only as needed to confirm execution paths, contracts, or risk.
 - Start with the named implementation files before opening docs or tests.
 - Do not open `README.md`, repo-local instruction docs, or large test files unless you need them to confirm a specific contract or candidate issue.
 - Do not read git status, git diff, or unrelated tests by default. Only do that after a named file gives you a concrete candidate issue that needs confirmation.
@@ -37,4 +37,4 @@ Do not:
 - Surface internal orchestration or control-flow details in the final JSON.
 
 Success:
-- Claude gets one concise review result for the selected lens without multi-agent overhead.
+- The caller gets one concise review result for the selected lens without multi-agent overhead.

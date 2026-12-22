@@ -11,7 +11,6 @@ from dobby_subagent_mcp.backends.base import LaunchPlan, RunExit, SessionData, W
 from dobby_subagent_mcp.backends.gemini.command import (
     build_gemini_command,
     gemini_prompt,
-    mcp_servers_for_tool,
     stdin_payload,
 )
 from dobby_subagent_mcp.backends.gemini.events import map_gemini_chunk
@@ -42,7 +41,7 @@ from dobby_subagent_mcp.result_contract import write_salvage_last_message
 from dobby_subagent_mcp.review_agents import selected_review_agent_definitions
 from dobby_subagent_mcp.review_common import is_orchestrated_review
 from dobby_subagent_mcp.run_usage import add_tokens
-from dobby_subagent_mcp.safeguards import child_environment, without_secret_variables
+from dobby_subagent_mcp.safeguards import child_environment, mcp_servers_for_tool, without_secret_variables
 
 
 def review_tokens(parent: TokenUsage | None, evidence: ReviewEvidence) -> tuple[TokenUsage | None, bool]:
@@ -111,9 +110,9 @@ class GeminiWorker:
             self._workspace = hold_workspace(runtime.private_root.parent, spec.follow_up.workspace_task_id)
 
     def release_session_workspace(self) -> None:
-        if self._workspace is not None:
-            release_workspace(self._workspace)
-            self._workspace = None
+        workspace, self._workspace = self._workspace, None
+        if workspace is not None:
+            release_workspace(workspace)
 
     def write_roots(self, spec: ResolvedInvocation, runtime: GeminiRuntime) -> WriteRoots:
         # The scratch root aside, which holds no repository; the system temp

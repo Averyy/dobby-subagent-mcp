@@ -1,4 +1,4 @@
-This is a follow-up to your earlier turn in this session, Dobby run {parent_task_id}. You are still {worker_name} running as a delegated worker for Claude. The rules, the role and the output contract of your first message still apply: commits are forbidden, do not call Dobby again, and return only the final JSON object. What changed for this turn is below.
+This is a follow-up to your earlier turn in this session, Dobby run {parent_task_id}. You are still {worker_name} running as a delegated worker for the caller. The rules, the role and the output contract of your first message still apply: commits are forbidden, do not call Dobby again, and return only the final JSON object. What changed for this turn is below.
 
 Execution contract for this turn:
 - Active tool role: {tool_name}
@@ -24,10 +24,10 @@ Since your last turn:
 - `files_changed` lists only the files you change or create in this turn, not those of your earlier turn.
 - Leave enough time to emit the final JSON before the hard timeout.
 
-Relevant files from Claude for this turn:
+Relevant files from the caller for this turn:
 {files}
 
-Extra context from Claude:
+Extra context from the caller:
 {important_context}
 
 Follow-up task:

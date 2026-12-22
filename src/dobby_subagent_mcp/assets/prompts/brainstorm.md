@@ -15,7 +15,7 @@ Do not:
 - If the execution contract says `fetchaller: no`, do not attempt <mcp:fetchaller:*> calls and continue with codebase/local evidence plus other allowed tools.
 
 Success:
-- Claude gets a go or no-go recommendation, the sharpest evidence behind it, MVP scope, open questions, and major risks.
+- The caller gets a go or no-go recommendation, the sharpest evidence behind it, MVP scope, open questions, and major risks.
 
 Brainstorm method:
 - Work through four phases: problem discovery, feasibility, scope definition, recommendation.

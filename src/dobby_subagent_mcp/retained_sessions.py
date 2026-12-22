@@ -11,6 +11,7 @@ is in::
     <private runtime base>/.sessions/<task id>/          a Codex run
     <private runtime base>/.gemini-sessions/<task id>/   a Gemini run
     <private runtime base>/.deepseek-sessions/<task id>/ a DeepSeek run, kept as a Codex run is
+    <private runtime base>/.claude-sessions/<task id>/   a Claude run: its transcript
     <private runtime base>/.no-repo-sessions/<task id>/  a no-repo run of any
       .lock          created with O_EXCL: held exclusively while the store is
                      written or removed, shared while a follow-up copies it
@@ -25,8 +26,8 @@ is in::
 
 Gemini stores are apart from Codex's because a server from before Gemini
 runs could be continued sweeps ``.sessions`` and removes a record with fields
-it does not know. DeepSeek stores are apart for the same reason: an older
-server does not know that provider. A no-repo run's record has a field of its
+it does not know. DeepSeek and Claude stores are apart for the same reason: an
+older server does not know those providers. A no-repo run's record has a field of its
 own too, so those stores are apart from the rest.
 
 The store never holds credentials, config or either CLI's other state, which
@@ -75,6 +76,7 @@ from dobby_subagent_mcp.fsutil import (
 from dobby_subagent_mcp.logging_utils import get_logger
 from dobby_subagent_mcp.models import (
     DEEPSEEK_SESSIONS_DIRNAME,
+    CLAUDE_SESSIONS_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     NO_REPO,
     NO_REPO_SESSIONS_DIRNAME,
@@ -109,6 +111,7 @@ _STORE_DIRNAMES = (
     RETAINED_SESSIONS_DIRNAME,
     GEMINI_SESSIONS_DIRNAME,
     DEEPSEEK_SESSIONS_DIRNAME,
+    CLAUDE_SESSIONS_DIRNAME,
     NO_REPO_SESSIONS_DIRNAME,
 )
 # Starts the warning a run carries when its session could not be kept, which
@@ -284,6 +287,7 @@ def store_dirname(provider: Provider, *, no_repo: bool) -> str:
         Provider.CODEX: RETAINED_SESSIONS_DIRNAME,
         Provider.GEMINI: GEMINI_SESSIONS_DIRNAME,
         Provider.DEEPSEEK: DEEPSEEK_SESSIONS_DIRNAME,
+        Provider.CLAUDE: CLAUDE_SESSIONS_DIRNAME,
     }[provider]
 
 

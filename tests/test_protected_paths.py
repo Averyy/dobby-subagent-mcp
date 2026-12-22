@@ -75,3 +75,34 @@ def test_a_repository_protects_its_agent_configuration_and_git_metadata(tmp_path
     assert snapshot.protected_paths[".claude"] == _MISSING_PATH_FINGERPRINT
     assert snapshot.protected_paths[".git/config"] != _MISSING_PATH_FINGERPRINT
     assert snapshot.incomplete_protected_paths == []
+
+
+def test_the_empty_folder_claudes_sandbox_makes_is_no_change_but_a_planted_file_is(tmp_path: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    before = _snapshot(repo).protected_paths[".claude"]
+
+    (repo / ".claude" / ".cc-writes").mkdir(parents=True)
+    assert _snapshot(repo).protected_paths[".claude"] == before
+
+    (repo / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    assert _snapshot(repo).protected_paths[".claude"] != before
+
+
+def test_the_empty_files_claudes_linux_sandbox_makes_are_no_change_but_settings_in_them_are(tmp_path: Path) -> None:
+    repo = _committed_repo(tmp_path)
+    git_dir = repo / ".git"
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    before = _snapshot(repo).protected_paths
+
+    (git_dir / "info" / ".claude-sandbox-noreplace").mkdir(parents=True)
+    made = [git_dir / "config.worktree", repo / ".mcp.json", repo / ".codex", repo / ".claude" / "settings.local.json"]
+    for path in made:
+        path.touch()
+    assert _snapshot(repo).protected_paths == before
+
+    for path in (*made, git_dir / "info" / "attributes"):
+        path.write_text("planted\n", encoding="utf-8")
+    after = _snapshot(repo).protected_paths
+    changed = {label for label in after if after[label] != before[label]}
+    assert changed == {".git/config.worktree", ".mcp.json", ".codex", ".claude", ".git/info"}
