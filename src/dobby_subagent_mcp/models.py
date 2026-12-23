@@ -566,8 +566,8 @@ class RunUsage(BaseModel):
         description=(
             "True when another run on the same provider in this Dobby server overlapped this one's measurement, so "
             "used_percent includes its use. Only a run that started its worker counts: one that failed its checks "
-            "first used nothing. Use of the account elsewhere, such as another Dobby server or your own Codex or "
-            "agy sessions, is not detected."
+            "first used nothing. Use of the account elsewhere, such as another Dobby server or your own Codex, "
+            "agy or Claude Code sessions, is not detected."
         ),
     )
     tokens: TokenUsage | None = Field(
@@ -788,8 +788,8 @@ class ProviderModels(BaseModel):
     suggested_model: str | None = Field(
         default=None,
         description=(
-            "The model in the user's own CLI settings, else the catalog's first; never an older model, and never "
-            "the premium one while another is offered."
+            "The model in the user's own CLI settings, else the catalog's first, or for claude Claude Code's own "
+            "default; never an older model, and never the premium one while another is offered."
         ),
     )
     models: list[ModelInfo] = Field(default_factory=list)
@@ -812,7 +812,7 @@ class ProviderModels(BaseModel):
         default=None,
         description=(
             "The provider's remaining usage limits, read within the last minute; null when it reports none, "
-            "as for a CLI signed in with an API key. DeepSeek has a balance instead of windows."
+            "as for a CLI signed in with an API key, or Claude Code with CLAUDE_CODE_OAUTH_TOKEN. DeepSeek has a balance instead of windows."
         ),
     )
 

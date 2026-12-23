@@ -556,7 +556,7 @@ def _artifact_name(artifacts: RunArtifacts, path: Path) -> str:
 
 
 def private_runtime_base(user_home: Path | None = None) -> Path:
-    """Where every run's private runtime lives, for both providers.
+    """Where every run's private runtime lives, for every provider.
 
     A per-user cache directory, never system temp: ``agy``'s sandbox can read
     and write system temp, and a runtime holds copied credentials and the

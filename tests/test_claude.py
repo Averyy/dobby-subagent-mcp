@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import sys
 import unicodedata
 
@@ -17,6 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from dobby_subagent_mcp import claude_cli, ownership
 from dobby_subagent_mcp import paths as paths_module
 from dobby_subagent_mcp import server as server_module
+from dobby_subagent_mcp import shutdown
 from dobby_subagent_mcp.backends.claude import command as command_module
 from dobby_subagent_mcp.backends.claude import worker as worker_module
 from dobby_subagent_mcp.backends.claude.command import path_rule
@@ -47,7 +51,7 @@ class World:
     def __init__(self, root: Path, binary: str) -> None:
         self.repo = init_repo(root / "repo")
         self.log = root / "runs.jsonl"
-        server, self.runner, _background = server_module._build_server(
+        server, self.runner, self.background = server_module._build_server(
             catalogs=CatalogService({Provider.CLAUDE: lambda: load_claude_catalog(binary)}), advertise_catalog=False
         )
         self.tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
@@ -154,7 +158,7 @@ async def test_a_run_dobby_stops_by_force_leaves_no_trace(world: World, monkeypa
     async with asyncio.timeout(60):
         while not list(config.glob("projects/*/*.jsonl")):
             await asyncio.sleep(0.02)
-    run = world.runner.stop_run(handle.task_id, "stopped by the test")
+    run = world.runner.active_run(handle.task_id)
 
     assert run is not None and world.runner.finalize_stopped_run(run, "stopped by the test")
 
@@ -164,8 +168,19 @@ async def test_a_run_dobby_stops_by_force_leaves_no_trace(world: World, monkeypa
 
 @pytest.mark.asyncio
 async def test_a_cancelled_run_gets_to_remove_its_sandboxs_files_from_the_repository(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, binary: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Also when ``CLAUDE_BINARY`` is a script that starts Claude as its child, which SIGTERM ends first."""
+    launcher = Path(binary)
+    launcher.write_text(launcher.read_text(encoding="utf-8").replace("exec ", "") + "exit $?\n", encoding="utf-8")
+    mark_stopped = world.runner.mark_stopped
+
+    def and_time_for_a_signalled_launcher_to_go(runs: list, reason: str) -> None:
+        mark_stopped(runs, reason)
+        with suppress(AssertionError):
+            wait_for(lambda: not pid_alive(runs[0].process.pid), 0.5)
+
+    monkeypatch.setattr(world.runner, "mark_stopped", and_time_for_a_signalled_launcher_to_go)
     monkeypatch.setenv("FAKE_HANG", "1")
     handle = await world.call("start_run", tool="build", provider="claude", model=OPUS, prompt="p")
     async with asyncio.timeout(60):
@@ -176,6 +191,41 @@ async def test_a_cancelled_run_gets_to_remove_its_sandboxs_files_from_the_reposi
 
     assert cancelled.stop_reason == "cancelled"
     assert not (world.repo / ".mcp.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_soon_kills_what_ignores_sigterm_in_the_workers_group(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code kills a server half a second after it first asks it to stop, far sooner than the graces here."""
+    kill_worker_groups = world.runner.kill_worker_groups
+
+    def once_claude_removed_its_files(runs: list) -> None:
+        wait_for(lambda: not (world.repo / ".mcp.json").exists(), 10)
+        kill_worker_groups(runs)
+
+    monkeypatch.setattr(world.runner, "kill_worker_groups", once_claude_removed_its_files)
+    monkeypatch.setattr(worker_module, "_STOP_GRACE_SECONDS", 45.0)
+    monkeypatch.setenv("FAKE_HANG", "1")
+    monkeypatch.setenv("FAKE_HELPER", "1")
+    handle = await world.call("start_run", tool="build", provider="claude", model=OPUS, prompt="p")
+    async with asyncio.timeout(60):
+        while not (world.repo / ".mcp.json").exists():
+            await asyncio.sleep(0.02)
+    helper = int((tmp_path / "helper.pid").read_text(encoding="utf-8"))
+    coordinator = shutdown.ShutdownCoordinator(
+        world.runner, world.background, exit_process=lambda _code: None, task_wait_seconds=45, watchdog_seconds=600
+    )
+
+    try:
+        coordinator.request("stopped by the test")
+        await asyncio.wait_for(coordinator.wait(), timeout=20)
+
+        wait_for(lambda: not pid_alive(helper), 10)
+        assert (await world.call("get_run", task_id=handle.task_id)).stop_reason == "cancelled"
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(helper, signal.SIGKILL)
 
 
 @pytest.mark.asyncio

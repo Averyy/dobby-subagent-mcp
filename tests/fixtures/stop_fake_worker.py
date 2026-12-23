@@ -11,6 +11,8 @@ seconds before answering.
 only a SIGKILL stops them. ``FAKE_PROBE_SLEEP`` delays the catalog probes.
 ``FAKE_DETACHED=1`` also starts a process in a session of its own, as Codex
 starts each command, and leaves it running: the state file's ``detached_pid``.
+``FAKE_DETACHED=hidden`` starts it without the run's environment, which macOS
+hides for its own programs, and stops it on SIGTERM, as the real workers do.
 The usage probes report ``FAKE_CODEX_USED_PERCENT`` of Codex's 5-hour window
 used and ``FAKE_GEMINI_REMAINING`` of Gemini's left; the run-usage knobs below
 make each finished worker run use some more.
@@ -354,11 +356,15 @@ CONTINUE_STATE = {
 
 
 IGNORE_TERM = os.environ.get("FAKE_IGNORE_TERM") == "1"
+HIDDEN = os.environ.get("FAKE_DETACHED") == "hidden"
+detached = None
 if IGNORE_TERM:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 else:
     def _on_term(signum, _frame):  # type: ignore[no-untyped-def]
         log(f"worker got {signal.Signals(signum).name}")
+        if HIDDEN and detached is not None:
+            detached.kill()
         os._exit(128 + signum)
 
     signal.signal(signal.SIGTERM, _on_term)
@@ -370,11 +376,11 @@ grandchild = subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
-detached = None
 if os.environ.get("FAKE_DETACHED"):
     # Its command line names nothing of the run: only its environment shows whose it is.
     detached = subprocess.Popen(
         [sys.executable, "-I", "-c", "import time; time.sleep(600)", "stoptest-detached"],
+        env={} if HIDDEN else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

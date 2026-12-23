@@ -15,7 +15,9 @@ Invoked as ``python fake_claude.py <cli args...>`` by a shell wrapper the tests 
 The answer's facts are every ``word:<x>`` in the transcript, so a follow-up shows what it remembers. What it was started
 with goes to ``FAKE_LOG``, one JSON line per run. ``FAKE_RESULT`` (JSON) replaces fields of the final ``result`` event,
 ``FAKE_SERVERS`` (JSON) is the server list of its first event,
-``FAKE_ANSWERED_BY`` names the model that answered, and with ``FAKE_HANG=1`` the worker starts and never answers.
+``FAKE_ANSWERED_BY`` names the model that answered, and with ``FAKE_HANG=1`` the worker starts and never answers. With
+``FAKE_HELPER=1`` too it leaves a helper in its process group that ignores SIGTERM, as an MCP server's can, and writes
+the helper's pid to ``helper.pid`` beside the log.
 """
 
 import json
@@ -55,6 +57,8 @@ def staging_folders() -> list[Path]:
 
 
 def stop_politely(*_: object) -> None:
+    """As slowly as the real Claude Code removes its sandbox's files."""
+    time.sleep(0.13)
     PLACEHOLDER.unlink(missing_ok=True)
     sys.exit(143)
 
@@ -87,6 +91,10 @@ def work() -> None:
     connected = json.loads(os.environ.get("FAKE_SERVERS", "[]"))
     emit({"type": "system", "subtype": "init", "session_id": session, "model": option("--model"), "mcp_servers": connected})
     if os.environ.get("FAKE_HANG") == "1":
+        if os.environ.get("FAKE_HELPER") == "1":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            helper = subprocess.Popen(["/bin/sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            Path(os.environ["FAKE_LOG"]).with_name("helper.pid").write_text(str(helper.pid), encoding="utf-8")
         signal.signal(signal.SIGTERM, stop_politely)
         PLACEHOLDER.touch()
         time.sleep(600)

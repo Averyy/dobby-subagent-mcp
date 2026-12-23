@@ -2,9 +2,10 @@
 
 A live run holds an exclusive ``flock`` on ``<runtime>/.lock`` for its whole
 life. A runtime whose lock can be taken has no live owner: the startup sweep
-kills its worker group only when a live member's command line proves it
-belongs to that run, unlinks the keychain link without following it, removes
-the tree, and turns a placeholder ``result.json`` into a final cancelled one.
+stops only what an environment, or a command line in the worker's group,
+proves to be that run's, unlinks the keychain link without following it,
+removes the tree, and turns a placeholder ``result.json`` into a final
+cancelled one.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from dobby_subagent_mcp.paths import create_run_artifacts, private_runtime_root
 from dobby_subagent_mcp.runner import (
     DobbyRunner,
 )
+from stop_harness import kill_group_quietly, pid_alive, wait_for
 
 
 @pytest.fixture
@@ -206,6 +208,40 @@ def test_a_dead_servers_leftovers_are_killed_and_a_process_that_only_names_the_r
         for process in (leftover, reader):
             process.kill()
             process.wait()
+
+
+def test_a_dead_servers_worker_is_stopped_with_the_commands_only_it_shows_to_be_its_own(
+    home: Path, base: Path, repo: Path
+) -> None:
+    """macOS hides the environment of its own programs, so nothing says whose they are once the worker is gone."""
+    spec = _spec(repo)
+    root = _orphan(home, spec)
+    code = (
+        "import subprocess, sys, time\n"
+        "sleeper = [sys.executable, '-I', '-c', 'import time; time.sleep(600)']\n"
+        "print(subprocess.Popen(sleeper, env={}, stdout=subprocess.DEVNULL, start_new_session=True).pid, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-I", "-c", code, str(spec.artifacts.run_dir / "last_message.txt")],
+        env={**os.environ, RUN_ID_ENV: spec.artifacts.run_dir.name},
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    command = int(worker.stdout.readline())
+    owner = json.loads((root / ownership.OWNER_FILENAME).read_text(encoding="utf-8"))
+    owner["worker_pid"] = owner["worker_pgid"] = worker.pid
+    (root / ownership.OWNER_FILENAME).write_text(json.dumps(owner), encoding="utf-8")
+    try:
+        ownership.sweep_private_runtimes(base)
+
+        assert worker.wait(timeout=10) < 0
+        wait_for(lambda: not pid_alive(command), 10)
+        assert not root.exists()
+    finally:
+        kill_group_quietly(command)
+        worker.kill()
+        worker.communicate()
 
 
 def test_process_table_parsing_skips_malformed_rows(monkeypatch: pytest.MonkeyPatch) -> None:

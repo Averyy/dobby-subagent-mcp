@@ -1,6 +1,6 @@
 """The rollout parser against the codex-cli 0.164+ multi-agent v2 shape.
 
-Dobby requires codex-cli 0.169 or later, whose v2 children run in mode ``v2``.
+Dobby requires codex-cli 0.170 or later, whose v2 children run in mode ``v2``.
 A child is identified by its spawn output, and its start, logged as an
 ``item_completed`` SubAgentActivity item (or a ``sub_agent_activity`` event in
 legacy-history threads), must name the child session. The synthetic writer in

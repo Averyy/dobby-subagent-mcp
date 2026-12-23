@@ -51,9 +51,10 @@ def stop_leftovers(
 
     Call it once the worker's own group, ``killed_group``, has had its
     SIGKILL: its members can still be listed for a moment, and are no
-    leftovers. SIGTERM first and SIGKILL after ``grace``; with no grace
-    SIGKILL at once, as for a cancelled run. Synchronous: one look at the
-    process table when nothing was left.
+    leftovers. The startup sweep calls it before it kills a dead server's
+    group, so there it finds the worker too. SIGTERM first and SIGKILL after
+    ``grace``; with no grace SIGKILL at once, as for a cancelled run.
+    Synchronous: one look at the process table when nothing was left.
     """
     table = _processes()
     if table is None:

@@ -89,7 +89,6 @@ from dobby_subagent_mcp.paths import (
 )
 from dobby_subagent_mcp.process import (
     _POST_TIMEOUT_TERMINATE_GRACE_SECONDS,
-    _ask_process_group_to_stop,
     _backstop_kill_process_group,
     _backstop_terminate_process,
     _create_process_with_deadline,
@@ -177,7 +176,6 @@ class ActiveRun:
     backend: WorkerBackend | None = None
     # The worker's asyncio process, started in its own session.
     process: object | None = None
-    stop_grace_seconds: float = 0.0
     # Why Dobby is stopping the run; the first reason given wins.
     stop_reason: str | None = None
     # The provider's usage as the run's check read it, which its usage measurement compares
@@ -245,27 +243,18 @@ class DobbyRunner:
         with self._active_lock:
             return self._active.get(task_id)
 
-    def stop_run(self, task_id: str, reason: str) -> ActiveRun | None:
-        """Record why a run is being stopped and stop its worker group now; None when not running."""
-        run = self.active_run(task_id)
-        if run is not None:
-            self.stop_runs([run], reason)
-        return run
+    def mark_stopped(self, runs: list[ActiveRun], reason: str) -> None:
+        """Record why each run is about to be cancelled, unless it already is.
 
-    def stop_runs(self, runs: list[ActiveRun], reason: str) -> None:
-        """Record why, and SIGKILL each run's worker group, or SIGTERM it when its worker has a stop grace.
-
-        The run's own cancel path then kills what outlives the grace, or ``finalize_stopped_run`` if that is sooner.
+        Nothing is signalled here. The run's own cancel path asks the whole worker group to exit and waits for it. Asked
+        earlier, a launcher could be gone before that starts, and the worker behind it would be killed at once.
         """
         for run in runs:
             if run.stop_reason is None:
                 run.stop_reason = reason
-            if run.process is not None and run.stop_grace_seconds:
-                _ask_process_group_to_stop(run.process)
-        self.kill_worker_groups([run for run in runs if not run.stop_grace_seconds])
 
     def kill_worker_groups(self, runs: list[ActiveRun]) -> None:
-        """SIGKILL each run's worker group, synchronously; never a reaped or already killed one."""
+        """SIGKILL each run's worker group, synchronously; never one already killed or seen empty."""
         for run in runs:
             if run.process is not None:
                 _backstop_kill_process_group(run.process)
@@ -309,13 +298,17 @@ class DobbyRunner:
         """SIGKILL what a stopped or failed run's worker left outside its group; the warning, or None.
 
         Synchronous, for the paths that cannot await. Nothing to do once
-        ``_launch`` did it for a worker that ended by itself.
+        ``_launch`` did it for a worker that ended by itself. A shutdown's
+        watchdog can overtake a search still waiting for ``ps``, and exits
+        after its own, so only a finished one counts.
         """
         worker = getattr(run.process, "pid", None)
         if run.leftovers_stopped or run.private_root is None or not isinstance(worker, int):
             return None
-        run.leftovers_stopped = True
-        return stop_leftovers(run.private_root, killed_group=worker, grace=0)
+        try:
+            return stop_leftovers(run.private_root, killed_group=worker, grace=0)
+        finally:
+            run.leftovers_stopped = True
 
     def _register_run(self, spec: ResolvedInvocation) -> ActiveRun:
         run = ActiveRun(spec=spec, task=asyncio.current_task())
@@ -334,12 +327,11 @@ class DobbyRunner:
             if self._active.get(run.task_id) is run:
                 del self._active[run.task_id]
 
-    def _record_worker(self, spec: ResolvedInvocation, process, stop_grace_seconds: float) -> None:  # type: ignore[no-untyped-def]
+    def _record_worker(self, spec: ResolvedInvocation, process) -> None:  # type: ignore[no-untyped-def]
         run = self.active_run(spec.artifacts.run_dir.name)
         if run is None:
             return
         with self._active_lock:
-            run.stop_grace_seconds = stop_grace_seconds
             run.process = process
             for other in self._active.values():
                 if other is run or other.spec.provider != spec.provider or other.settled:
@@ -940,7 +932,7 @@ class DobbyRunner:
             # command) cannot hold the run open after it exits: the
             # returncode poll, grace period, and group kill apply.
             process = await _create_process_with_deadline(plan.argv, plan.cwd, env, deadline, start_new_session=True)
-            self._record_worker(spec, process, plan.stop_grace_seconds)
+            self._record_worker(spec, process)
             exit_code, timeout_hit, stall_hit = await _execute_process_with_streaming_logs(
                 process,
                 plan.stdin,
@@ -970,9 +962,8 @@ class DobbyRunner:
             if process is not None:
                 await _backstop_terminate_process(process, stop_grace)
         finally:
-            # Kills the session's group only if nothing above stopped it and
-            # the worker was never reaped: a reaped worker's pid may by now
-            # lead an unrelated group.
+            # Kills the session's group only if nothing above stopped it, also
+            # when only its leader is gone.
             if process is not None:
                 _backstop_kill_process_group(process)
             if self._usage is not None:

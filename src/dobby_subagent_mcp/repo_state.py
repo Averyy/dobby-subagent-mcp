@@ -43,7 +43,7 @@ PROTECTED_TREE_MAX_ENTRIES = 10_000
 # may be editing), subagent memory, its scheduler lock and an empty folder
 # its sandbox makes for every command in `.claude`; git rewrites `info/refs`
 # on every repack, `git gc --auto` included. On Linux that sandbox leaves an
-# empty folder in `info`, and empty files that `_is_empty_file` covers.
+# empty folder in `info`, and empty files that `_is_placeholder` covers.
 _UNCOMPARED_CHILDREN = {".claude": frozenset({"worktrees", "agent-memory", "scheduled_tasks.lock", ".cc-writes"})}
 _UNCOMPARED_GIT_CHILDREN = {"info": frozenset({"refs", ".claude-sandbox-noreplace"})}
 # Finder writes one into any folder it shows.
@@ -292,34 +292,34 @@ def _directory_entries(
         os.close(fd)
 
 
-def _is_empty_file(info: os.stat_result) -> bool:
-    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+def _is_placeholder(info: os.stat_result) -> bool:
+    """An empty file, as Claude Code's Linux sandbox makes, with no second name it could be filled by later."""
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
 
 
 def _tree_metadata(
     path: Path,
     *,
-    skip: Callable[[str], bool] | None = None,
+    skip: Callable[[str, os.stat_result | None], bool] | None = None,
     max_entries: int | None = None,
     descend: bool = True,
-    skip_empty_files: bool = False,
 ) -> tuple[str, bool]:
     """``(fingerprint, complete)`` of ``path`` and everything under it, by metadata alone.
 
     Nothing is read, nothing is followed, and no git runs. A missing path has
     its own fingerprint. ``skip`` takes an entry's path relative to ``path``
-    and leaves it out, with everything under it; a directory that then holds
-    nothing counts as missing, as it configures nothing. The walk lists at most
-    ``max_entries`` entries below ``path``, skipped ones included, in a fixed
-    order, and past that stops and is incomplete; with ``descend`` False
-    only ``path`` itself is recorded. With ``skip_empty_files`` an empty file,
-    ``path`` itself included, counts as missing: it configures nothing.
+    (``.`` for ``path`` itself, which then counts as missing) with its
+    metadata, and leaves it out, with everything under it; a directory that
+    then holds nothing counts as missing, as it configures nothing. The walk
+    lists at most ``max_entries`` entries below ``path``, skipped ones
+    included, in a fixed order, and past that stops and is incomplete; with
+    ``descend`` False only ``path`` itself is recorded.
     """
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return _MISSING_PATH_FINGERPRINT, True
-    if skip_empty_files and _is_empty_file(info):
+    if skip is not None and skip(".", info):
         return _MISSING_PATH_FINGERPRINT, True
     digest = hashlib.sha256(b"tree-metadata\0")
 
@@ -344,9 +344,7 @@ def _tree_metadata(
         subdirectories: list[tuple[str, os.stat_result]] = []
         for name, entry in entries:
             child = f"{relative}/{name}" if relative else name
-            if skip is not None and skip(child):
-                continue
-            if skip_empty_files and entry is not None and _is_empty_file(entry):
+            if skip is not None and skip(child, entry):
                 continue
             add(child, entry)
             compared += 1
@@ -375,17 +373,29 @@ def _tree_metadata_fingerprint(path: Path) -> str:
 @dataclass(frozen=True)
 class _ProtectedPath:
     path: Path
-    # Entries under it, by relative path, that are never compared.
-    skip: Callable[[str], bool] | None = None
+    # What is never compared, for ``_tree_metadata``.
+    skip: Callable[[str, os.stat_result | None], bool]
     # False to record the path alone, never what is under it.
     descend: bool = True
 
 
-def _uncompared(children: frozenset[str] = frozenset()) -> Callable[[str], bool]:
-    """Finder's ``.DS_Store`` at any depth, and ``children`` directly under the protected path."""
+def _uncompared(
+    children: frozenset[str] = frozenset(), *, placeholders: bool = False
+) -> Callable[[str, os.stat_result | None], bool]:
+    """Finder's ``.DS_Store`` at any depth, ``children`` directly under the protected path, and sandbox placeholders.
 
-    def skip(relative: str) -> bool:
-        return relative in children or relative.rpartition("/")[2] == _FINDER_METADATA
+    Claude Code's Linux sandbox keeps those in the repository while a command
+    runs, another session's command included, and an empty ``config.worktree``
+    in each git directory for good. One in place of the protected path itself
+    configures nothing. Under it one can (with ``core.sparseCheckout`` on, an
+    empty ``info/sparse-checkout`` empties the checkout), so there they are
+    left out only with ``placeholders``.
+    """
+
+    def skip(relative: str, entry: os.stat_result | None) -> bool:
+        if relative in children or relative.rpartition("/")[2] == _FINDER_METADATA:
+            return True
+        return (placeholders or relative == ".") and entry is not None and _is_placeholder(entry)
 
     return skip
 
@@ -413,9 +423,9 @@ def _protected_paths(
     write_roots = [*all_roots, *temp_roots]
     protected: dict[Path, _ProtectedPath] = {}
     for root in all_roots:
-        protected.setdefault(root / ".git", _ProtectedPath(root / ".git", descend=False))
+        protected.setdefault(root / ".git", _ProtectedPath(root / ".git", _uncompared(), descend=False))
         for name in PROTECTED_ROOT_ENTRIES:
-            skip = _uncompared(_UNCOMPARED_CHILDREN.get(name, frozenset()))
+            skip = _uncompared(_UNCOMPARED_CHILDREN.get(name, frozenset()), placeholders=name == ".claude")
             protected.setdefault(root / name, _ProtectedPath(root / name, skip))
         for git_dir in git_directories(root) or ():
             for name in PROTECTED_GIT_ENTRIES:
@@ -425,7 +435,7 @@ def _protected_paths(
     found = git_paths(all_roots, write_roots)
     for path in found.worktree_entries:
         if not within_any(path, walked):
-            protected.setdefault(path, _ProtectedPath(path, descend=False))
+            protected.setdefault(path, _ProtectedPath(path, _uncompared(), descend=False))
     for path in found.code:
         if not within_any(path, walked) and not any(is_within(root, path) for root in write_roots):
             protected.setdefault(path, _ProtectedPath(path, _uncompared()))
@@ -440,12 +450,7 @@ def _protected_paths(
 def _protected_path_fingerprints(
     repo_root: Path, roots: Sequence[Path], temp_roots: Sequence[Path] = ()
 ) -> tuple[dict[str, str], list[str]]:
-    """``(fingerprint by label, labels whose walk stopped at its bound)`` for ``_protected_paths``.
-
-    Empty files are left out: Claude Code's Linux sandbox keeps them in the
-    repository while a command runs, another session's command included, and
-    an empty ``config.worktree`` in each git directory for good.
-    """
+    """``(fingerprint by label, labels whose walk stopped at its bound)`` for ``_protected_paths``."""
     fingerprints: dict[str, str] = {}
     incomplete: list[str] = []
     for label, protected in _protected_paths(repo_root, roots, temp_roots).items():
@@ -454,7 +459,6 @@ def _protected_path_fingerprints(
             skip=protected.skip,
             max_entries=PROTECTED_TREE_MAX_ENTRIES,
             descend=protected.descend,
-            skip_empty_files=True,
         )
         fingerprints[label] = fingerprint
         if not complete:

@@ -2,14 +2,23 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## 0.3.1 - 2026-12-22
+
+- Fixed: on macOS, stopping a run could leave the command it was running behind, such as an `xcodebuild`, a `grep` or a `sleep`. `cancel_run` and a server shutdown killed Codex, DeepSeek and Gemini workers at once, and macOS hides from Dobby which run such a program belongs to. Every worker is now asked to exit first, and stops its own commands. So is one whose Dobby server was killed outright, when the next one starts.
+- Fixed: when Claude Code closed during a Claude run, a helper process of that worker that ignored the request to exit was still running after Dobby was gone. Claude Code gives an MCP server half a second to stop, and Dobby waited longer than that for the worker. It now kills what is left of it after 0.3 seconds.
+- Fixed: a cancelled Claude run could leave empty files in the repository on Linux when `CLAUDE_BINARY` is a script that starts Claude Code.
+- Fixed: on a busy Mac, a process that a worker had left in the background could survive a server shutdown, even when the client waited for it.
+- Security: an empty file added to git's `hooks` or `info` folder, or to `.gemini`, `.codex` or `.agents`, counts as a protected-file change again. 0.3.0 ignored every empty file, but an empty `info/sparse-checkout`, for one, empties a checkout that has `core.sparseCheckout` on. Workers cannot normally write there; this check is the second line of defence.
+- The README, reference and tool descriptions were checked against the code for all four providers, and corrected.
+
 ## 0.3.0 - 2026-12-22
 
 - New provider `claude`: Claude models through headless Claude Code (`claude -p`), so Codex or any other MCP client can start Claude workers. All seven worker tools, background runs, isolated builds, runs without a repository and `continue_run` work. It needs Claude Code 2.1.341 or newer, signed in, or `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` where Dobby starts. It runs on macOS and Linux, where its sandbox needs `bubblewrap` and `socat`; on Linux it was tested without a real sign-in.
-- `list_models` shows Claude's models and usage windows. Opus is suggested unless your Claude Code settings name another model, and Fable is the premium one. A weekly limit that covers Fable alone stops only Fable runs, and appears as a window with the new field `model_line`.
+- `list_models` shows Claude's models and usage windows. The suggested model is the one your Claude Code settings name, else Claude Code's own default for your plan, and Fable is the premium one. A weekly limit that covers Fable alone stops only Fable runs, and appears as a window with the new field `model_line`.
 - A `claude` run uses your Claude Code sign-in, but none of your settings, hooks, plugins, skills or `CLAUDE.md` files, and removes its session files from your Claude folder when it ends. `danger` is refused, and `review` takes one lens at most.
 - The README explains how to set Dobby up in Codex, and when a worker of your own client's brand is worth it.
 - Fixed: empty files, and an empty `.claude` folder, that Claude Code makes while it works no longer count as a protected-file change. A Claude Code session of your own in the same repository could fail another worker's run that way.
-- Security: Codex and DeepSeek workers started the MCP servers their role keeps in the repository, outside the sandbox. A server registered as `python -m fetchaller.main`, say, then ran a `fetchaller` package the repository held, as you. These servers now start in an empty private folder, unless your config gives one an absolute `cwd`. Gemini workers were not affected.
+- Security: Codex and DeepSeek workers started the MCP servers their role keeps in the repository, outside the sandbox. A server registered as `python -m fetchaller.main`, say, then ran a `fetchaller` package the repository held, as you. These servers now start in an empty private folder, unless your config gives one an absolute `cwd`, or only a trusted repository's own `.codex/config.toml` defines it. Gemini workers were not affected.
 
 ## 0.2.15 - 2026-12-21
 

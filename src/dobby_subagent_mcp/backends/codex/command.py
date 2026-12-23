@@ -364,9 +364,9 @@ def _codex_config_path(value: str, base: Path) -> Path:
 # already holds (codex-rs/config/src/merge.rs), so every other key there would
 # survive and could break or loosen the rollout checks. Each key below exists
 # in codex-cli 0.169's MultiAgentV2ConfigToml (codex-rs/features/src/
-# feature_configs.rs), which denies unknown fields: a key added only later,
-# such as 0.171's interrupt_at_item_boundary or 0.174's
-# expose_spawn_agent_service_tier, would stop 0.169 from starting.
+# feature_configs.rs), which denies unknown fields: a key added after the
+# minimum version, such as 0.171's interrupt_at_item_boundary or 0.174's
+# expose_spawn_agent_service_tier, would stop that version from starting.
 _MULTI_AGENT_V2_PINS: tuple[tuple[str, str], ...] = (
     # The namespace the rollout validator attributes root calls by.
     ("features.multi_agent_v2.tool_namespace", '"collaboration"'),

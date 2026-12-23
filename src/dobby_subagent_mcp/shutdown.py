@@ -4,21 +4,25 @@
 of killing it outright (SIGTERM, SIGHUP) or cancelling only the main task and
 then hanging on the SDK's stdin reader thread (SIGINT). Shutdown then:
 
-1. SIGKILLs every registered worker's process group, or SIGTERMs it when
-   the worker has a stop grace, synchronously, from the signal handler
-   itself (only groups Dobby started in their own session, and never one
-   already killed or reaped);
-2. cancels every run task and waits, without cancelling them further, at
-   most ``TASK_WAIT_SECONDS`` for their own cancel paths;
+1. cancels every run task. Each run's own cancel path asks its worker's
+   process group to exit, so the worker stops its own commands, which Dobby
+   cannot always find;
+2. waits for those paths, without cancelling them further, at most
+   ``TASK_WAIT_SECONDS``;
 3. finishes whatever a run did not: its worker group killed, a final
    ``stop_reason: cancelled`` result naming the reason, and its private
    runtime removed;
 4. kills catalog CLIs still running in their uncancellable threads, flushes,
    and leaves through ``os._exit``, so the stdin reader thread is never joined.
 
-A watchdog thread does the same cleanup synchronously and exits if the
-asynchronous path has not finished after ``WATCHDOG_SECONDS``. Requesting a
-shutdown again is a no-op, so a repeated signal is harmless.
+Meanwhile a watchdog thread SIGKILLs what is left of every worker group after
+``WORKER_GRACE_SECONDS`` (only groups Dobby started in their own session, and
+never one already killed or seen empty). Claude Code kills an MCP server half
+a second after it first asks it to stop, no worker may outlive its own, and
+one run's clean-up can hold the event loop for longer than that. The thread
+also does the whole cleanup synchronously and exits if the asynchronous path
+has not finished after ``WATCHDOG_SECONDS``. Requesting a shutdown again is a
+no-op, so a repeated signal is harmless.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
     from dobby_subagent_mcp.runner import ActiveRun, DobbyRunner
 
 
+WORKER_GRACE_SECONDS = 0.3
 TASK_WAIT_SECONDS = 1.5
 WATCHDOG_SECONDS = 3.0
 # How long the watchdog waits for the loop thread to let go of a run it is
@@ -98,7 +103,7 @@ class ShutdownCoordinator:
             runs.setdefault(run.task_id, run)
         self._runs = list(runs.values())
         self._logger.warning("Shutting down: %s; stopping %d run(s)", reason, len(self._runs))
-        self._runner.stop_runs(self._runs, reason)
+        self._runner.mark_stopped(self._runs, reason)
         self._task = asyncio.get_running_loop().create_task(self._shutdown(), name="dobby-shutdown")
         self.stop_requested.set()
 
@@ -139,7 +144,11 @@ class ShutdownCoordinator:
             self._kill_probes()
 
     def _watchdog(self) -> None:
-        if self.finished.wait(self._watchdog_seconds):
+        grace = min(WORKER_GRACE_SECONDS, self._watchdog_seconds)
+        if self.finished.wait(grace):
+            return
+        self._runner.kill_worker_groups(self._runs)
+        if self.finished.wait(self._watchdog_seconds - grace):
             return
         self._logger.error(
             "Shutdown did not finish within %.1fs; cleaning up from the watchdog", self._watchdog_seconds

@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 import dobby_subagent_mcp.runner as runner_module
-from dobby_subagent_mcp import shutdown
+from dobby_subagent_mcp import background_runs, shutdown
 from dobby_subagent_mcp.background_runs import BackgroundRunManager
 from dobby_subagent_mcp.models import InvocationRequest, RunStatus, ToolName
 from dobby_subagent_mcp.review_agents import review_agent_assets_root
@@ -100,7 +100,7 @@ async def test_a_shutdown_with_no_wait_left_finalizes_without_waiting(monkeypatc
         def active_runs(self) -> list[_Run]:
             return [_Run()]
 
-        def stop_runs(self, runs, reason) -> None:  # type: ignore[no-untyped-def]
+        def mark_stopped(self, runs, reason) -> None:  # type: ignore[no-untyped-def]
             pass
 
         def kill_worker_groups(self, runs) -> None:  # type: ignore[no-untyped-def]
@@ -275,6 +275,112 @@ async def test_a_process_that_left_the_workers_group_is_stopped_when_the_run_end
     assert response.status == RunStatus.SUCCESS
     wait_for(lambda: not pid_alive(detached), 5)
     assert any(str(detached) in warning for warning in response.warnings), response.warnings
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_kills_the_other_workers_while_one_runs_clean_up_holds_the_loop() -> None:
+    """Listing processes and removing a scratch folder can take longer than the half second Claude Code gives a server."""
+    killed = threading.Event()
+    in_time: list[bool] = []
+
+    async def cleans_up_on_the_loop() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            in_time.append(killed.wait(10))
+
+    first = asyncio.create_task(cleans_up_on_the_loop())
+    await asyncio.sleep(0)
+
+    class _Run:
+        task = first
+        task_id = "run"
+
+    class _Runner:
+        def active_runs(self) -> list[_Run]:
+            return [_Run()]
+
+        def mark_stopped(self, runs, reason) -> None:  # type: ignore[no-untyped-def]
+            pass
+
+        def kill_worker_groups(self, runs) -> None:  # type: ignore[no-untyped-def]
+            killed.set()
+
+        def finalize_stopped_run(self, run, reason, *, lock_timeout=-1) -> bool:  # type: ignore[no-untyped-def]
+            return True
+
+    class _Background:
+        def pending_runs(self) -> list:
+            return []
+
+    coordinator = shutdown.ShutdownCoordinator(
+        _Runner(), _Background(), exit_process=_Exit(), watchdog_seconds=600, kill_probes=lambda: None
+    )
+    coordinator.request("Dobby server stopped (SIGTERM)", 143)
+    await asyncio.wait_for(coordinator.wait(), timeout=20)
+
+    assert in_time == [True]
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_asks_the_worker_first_so_it_stops_the_commands_dobby_cannot_find(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS hides the environment of its own programs, ``xcodebuild`` included, and only that says whose they are."""
+    repo, runner, background, groups = world
+    monkeypatch.setattr(runner_module, "_POST_TIMEOUT_TERMINATE_GRACE_SECONDS", 30.0)
+    monkeypatch.setattr(background_runs, "_CANCEL_RUN_WAIT_SECONDS", 30.0)
+    monkeypatch.setenv("FAKE_DETACHED", "hidden")
+    request = InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-fake", prompt="p")
+    spec = runner.prepare(ToolName.PLAN, request)
+    background.start(spec)
+    async with asyncio.timeout(60):
+        while (state := worker_state(spec.artifacts.run_dir)) is None:
+            await asyncio.sleep(0.02)
+    groups.extend((state["pgid"], state["detached_pid"]))
+
+    cancelled = await background.cancel(repo, spec.artifacts.run_dir.name)
+
+    assert cancelled.stop_reason == "cancelled"
+    wait_for(lambda: not pid_alive(state["detached_pid"]), 5)
+
+
+@pytest.mark.asyncio
+async def test_a_finalize_that_overtakes_a_runs_own_slow_search_stops_its_leftovers_itself(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As the watchdog does, which then exits: what it leaves running has no runtime left to be found by."""
+    repo, runner, background, groups = world
+    monkeypatch.setenv("FAKE_DETACHED", "1")
+    request = InvocationRequest(repo_root=str(repo), provider="codex", model="gpt-fake", prompt="p")
+    spec = runner.prepare(ToolName.PLAN, request)
+    handle = background.start(spec)
+    async with asyncio.timeout(60):
+        while (state := worker_state(spec.artifacts.run_dir)) is None:
+            await asyncio.sleep(0.02)
+    groups.extend((state["pgid"], state["detached_pid"]))
+    run = runner.active_run(handle.task_id)
+    searching, overtaken = threading.Event(), threading.Event()
+    stop_leftovers = runner_module.stop_leftovers
+    stopped: list[bool] = []
+
+    def slow_on_the_loop(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if threading.current_thread() is threading.main_thread():
+            searching.set()
+            overtaken.wait(30)
+        return stop_leftovers(*args, **kwargs)
+
+    def overtake() -> None:
+        if searching.wait(30) and runner.finalize_stopped_run(run, "stopped by the test", lock_timeout=5):
+            with suppress(AssertionError):
+                stopped.append(wait_for(lambda: not pid_alive(state["detached_pid"]), 5))
+        overtaken.set()
+
+    monkeypatch.setattr(runner_module, "stop_leftovers", slow_on_the_loop)
+    threading.Thread(target=overtake, daemon=True).start()
+    await background.cancel(repo, handle.task_id)
+
+    assert stopped == [True]
 
 
 def test_sigterm_stops_a_background_codex_run_and_leaves_nothing_behind(tmp_path: Path) -> None:

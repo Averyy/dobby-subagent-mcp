@@ -106,3 +106,20 @@ def test_the_empty_files_claudes_linux_sandbox_makes_are_no_change_but_settings_
     after = _snapshot(repo).protected_paths
     changed = {label for label in after if after[label] != before[label]}
     assert changed == {".git/config.worktree", ".mcp.json", ".codex", ".claude", ".git/info"}
+
+
+def test_an_empty_file_that_does_something_is_a_change(tmp_path: Path) -> None:
+    """A hook, patterns that empty the checkout, variables that hide the user's own, and a file with a second name."""
+    repo = _committed_repo(tmp_path)
+    git_dir = repo / ".git"
+    (git_dir / "info").mkdir(exist_ok=True)
+    before = _snapshot(repo).protected_paths
+
+    (repo / ".gemini").mkdir()
+    for path in (git_dir / "hooks" / "push-to-checkout", git_dir / "info" / "sparse-checkout", repo / ".gemini" / ".env"):
+        path.touch()
+    (repo / "notes.txt").touch()
+    (repo / ".mcp.json").hardlink_to(repo / "notes.txt")
+
+    after = _snapshot(repo).protected_paths
+    assert {label for label in after if after[label] != before[label]} == {".git/hooks", ".git/info", ".gemini", ".mcp.json"}

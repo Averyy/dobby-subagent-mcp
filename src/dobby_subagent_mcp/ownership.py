@@ -7,17 +7,19 @@ directory, the server pid and, once started, the worker's pid and process
 group. The lock dies with the server, however it dies, so a runtime whose
 lock can be taken has no live owner.
 
-A server sweeps the base on startup, in a thread. An orphan's worker group is
-killed only when a live member's command line names the run's own runtime or
-run directory, which a reused pid cannot; what left that group is found by its
-environment (see ``leftovers``). What a Claude run left in the user's Claude
-config is removed by its session id, which is the task id's UUID. The
-keychain link is unlinked first, the tree is removed without following links, and a placeholder
-``result.json`` becomes a final cancelled result, but only in a directory
-shaped like the run's own run directory. A runtime without a lock file is
-never deleted: it is skipped while young and only reported when old. One with
-a lock but no ``owner.json`` yet is skipped while young, without taking the
-lock, because its claim may still be in progress.
+A server sweeps the base on startup, in a thread. An orphan's processes are
+found by their environment (see ``leftovers``), asked to exit and killed after
+a grace. That comes first: a worker that outlived its server still shows which
+commands are its own, and gets to stop them. Whatever is left of its group is
+then killed, only when a live member's command line names the run's own runtime
+or run directory, which a reused pid cannot. What a Claude run left in the
+user's Claude config is removed by its session id, which is the task id's
+UUID. Then the keychain link is unlinked, the tree is removed without
+following links, and a placeholder ``result.json`` becomes a final cancelled
+result, but only in a directory shaped like the run's own run directory. A runtime without a lock file is never deleted: it is
+skipped while young and only reported when old. One with a lock but no
+``owner.json`` yet is skipped while young, without taking the lock, because
+its claim may still be in progress.
 
 A no-repo run's records are in ``<base>/.no-repo-runs`` rather than in a
 repository (see ``no_repo_runs``); the sweep marks an orphan's placeholder
@@ -215,7 +217,7 @@ def remove_private_runtime(root: Path) -> OSError | None:
 
 
 def cleanup_private_runtime(path: Path, logger: logging.Logger | None = None) -> str | None:
-    """Remove a run's private runtime (either provider's); the issue to report when that failed.
+    """Remove a run's private runtime (any provider's); the issue to report when that failed.
 
     The runtime holds copied credentials and session data, so a failure here
     fails the run.
@@ -563,12 +565,12 @@ def _clean_orphan(root: Path, report: SweepReport, logger: logging.Logger) -> No
         return
     owner = _read_owner(root)
     run_dir = _owner_run_dir(owner, root)
-    unlink_keychain_link(root)
-    _kill_proven_group(owner, root, run_dir, report, logger)
     if owner.get("worker_pid") is not None:
-        leftovers = stop_leftovers(root, grace=0)
+        leftovers = stop_leftovers(root)
         if leftovers is not None:
             logger.warning("%s: %s", root, leftovers)
+    _kill_proven_group(owner, root, run_dir, report, logger)
+    unlink_keychain_link(root)
     # Before the removal: until the tree (its lock last) is gone, a sweeper
     # that dies here leaves an orphan the next sweep finishes.
     with suppress(ValueError, OSError):

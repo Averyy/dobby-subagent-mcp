@@ -54,14 +54,14 @@ Any MCP client can use any of them: Claude Code can start Codex workers, and [Co
 ## Requirements
 
 - Python 3.12+ and `uv`.
-- A git worktree as the target. The read-only tools can also work [without a repository](#without-a-repository).
+- git 2.36 or newer, and a git worktree as the target. The read-only tools can also work [without a repository](#without-a-repository).
 - For each provider you use:
   - **Codex:** `codex-cli` 0.170.0 or newer, signed in with file-based credentials (the default) or `CODEX_API_KEY`. Keyring and in-memory credentials are refused.
   - **Gemini:** macOS and `agy` 1.5.24 or newer, signed in; [follow-ups](#follow-ups) need 1.5.25.
   - **DeepSeek:** `codex-cli` 0.179.0 or newer, and `DEEPSEEK_API_KEY` set in the environment Dobby starts in (see [DeepSeek setup](#deepseek-setup)). No ChatGPT sign-in is needed.
   - **Claude:** Claude Code 2.1.341 or newer, signed in (`claude auth login`), or `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` set in the environment Dobby starts in. On Linux its sandbox needs `bubblewrap` and `socat`; where the sandbox cannot start, the run fails.
 
-Codex loads a project's own `.codex` config only for trusted projects. To enable it, run `codex exec --trust` in the repository once. Dobby warns when project config was skipped and never grants trust.
+Codex loads a project's own `.codex` config only for trusted projects. To enable it, run `codex exec --trust` in the repository once: it saves the trust, then stops because it has no prompt. Dobby warns when project config was skipped and never grants trust.
 
 ### DeepSeek setup
 
@@ -172,17 +172,16 @@ Every provider works from every client, its own brand included. Your client's bu
 
 `list_models` reads the catalogs live from each CLI, and DeepSeek's from its API, and offers only the newest models, so most new models need no Dobby update:
 
-- **Codex:** Sol for everyday work, Luna (cheapest) for routine edits, Astra for the hardest. Codex lists a new model only to a CLI new enough to run it, so keep `codex-cli` up to date; `update_hint` says when yours looks too old.
+- **Codex:** Sol for everyday work, Terra for visual understanding and computer use, Luna (cheapest) for routine edits, Astra for the hardest. Codex lists a new model only to a CLI new enough to run it, so keep `codex-cli` up to date; `update_hint` says when yours looks too old.
 - **Gemini:** Hydrogen (fastest, cheapest) for routine work, Neon for complex multi-file work, Carbon (slowest) for audits and deep research.
 - **DeepSeek:** `deepseek-flash` only, a low-cost model for everyday coding and research. DeepSeek points that name at its newest Flash release by itself, so Dobby follows it without an update. Other DeepSeek models, such as `deepseek-v4-pro`, are refused before a run starts. Flash has no built-in web search; use the fetchaller MCP server for web research. It can miss things and still report a full answer, so check its findings on anything important.
-
 - **Claude:** Opus for everyday and complex work, Sonnet for simpler tasks, Haiku (fastest) for quick answers and routine edits, Fable for the hardest.
 
 Astra, Carbon and Fable are their providers' premium models, marked `premium` in `list_models`: they spend usage fastest, and none is suggested while another model is offered. Higher effort is slower and uses more quota.
 
 ### Usage limits
 
-DeepSeek has no usage windows; see [DeepSeek balance and cost](#deepseek-balance-and-cost) below. For Codex, Gemini and Claude, `list_models` reports what is left of the 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. While any window has under 10% left, the premium model is refused unless the call sets `allow_premium`, and the error names the cheaper models; any other model runs with a warning. A `continue_run` follow-up keeps its run's model and is never refused for it. An API-key sign-in reports no limits. Claude can also have a weekly window for Fable alone, which limits only Fable runs. At Claude's limit a run is refused even if your account has extra usage turned on, because continuing would be billed.
+DeepSeek has no usage windows; see [DeepSeek balance and cost](#deepseek-balance-and-cost) below. For Codex, Gemini and Claude, `list_models` reports what is left of the 5-hour and weekly windows. Readings are cached for a minute. A provider whose limit is used up is refused before any worker starts. While any window has under 10% left, the premium model is refused unless the call sets `allow_premium`, and the error names the cheaper models; any other model runs with a warning. A `continue_run` follow-up keeps its run's model and is never refused for it. A sign-in by API key, or to Claude by `CLAUDE_CODE_OAUTH_TOKEN`, reports no limits, so Dobby cannot refuse a run at one. Claude can also have a weekly window for Fable alone, which limits only Fable runs. At Claude's limit a run is refused even if your account has extra usage turned on, because continuing would be billed.
 
 Each result's `run_usage` gives the percentage points of each window the run took and its token counts. It is usage, not money, except for DeepSeek. Subscriptions report whole percents, so short runs often show 0. The reading after a run is waited for at most 10 seconds, and other use of the account in that time counts too.
 
@@ -230,7 +229,7 @@ Any other folder that is not a git repository is refused. To change files there,
 
 Lenses: `generalist` (default), `security`, `performance`, `architecture`, `correctness`, `ux`, `regression`. Zero or one runs directly. Two or more run one subagent each, normally with `timeout_seconds=1200`; Dobby builds the findings from each subagent's own session records. `deepseek` and `claude` take one lens at most: for more, run one review per lens, or use `codex` or `gemini`.
 
-With `base` (`origin/main`, a branch, a commit, or `HEAD` for uncommitted changes) the review covers what changed since it, including untracked files. Dobby never fetches. The limit is 1000 files and 128 KiB of diff (32 KiB per file); the reviewer reads anything left out directly.
+With `base` (`origin/main`, a branch, a commit, or `HEAD` for uncommitted changes) the review covers what changed since it, including untracked files. Dobby never fetches. A change of more than 1000 files fails the run; narrow it with `files`. The diff holds at most 128 KiB, 32 KiB per file, and the reviewer reads what it leaves out directly.
 
 ### Background runs
 
@@ -266,8 +265,8 @@ Run files are in `<repo_root>/.dobby/runs/<task-id>/`, including `result.json` a
 ## Safety
 
 - Read-only tools cannot write. Workspace-write tools can write the repository and extra roots, but not git metadata, `.dobby/`, `.codex/`, `.agents/`, `.claude/`, `.gemini/` or `.mcp.json`. `danger=true` removes the sandbox.
-- No tool commits. A run that moves `HEAD` fails.
-- A change to git config, git hooks or agent config during a mutating run fails it, including your own edits made meanwhile.
+- No tool commits. A mutating run that moves `HEAD` fails.
+- A change to git config, git hooks or agent config during a mutating run fails it, including your own edits made meanwhile. With `danger=true` it only warns.
 - Workers get only these MCP servers: fetchaller for `plan`, `research`, `brainstorm` and `build`; fetchaller and ghidra for `reverse_engineer`; none for `validate` and `review`.
 - Each Codex, DeepSeek or Gemini run uses a private copy of the CLI's home, removed afterwards. A Claude run uses your own Claude Code sign-in, but none of your settings, hooks, plugins, skills or `CLAUDE.md` files, and removes its session files from your Claude folder afterwards. Sessions kept for follow-ups hold no credentials. A DeepSeek run never receives your ChatGPT sign-in, and its shell commands do not see `DEEPSEEK_API_KEY`.
 - A hook that runs repository code (for example `lint-staged`) will run a worker's edits at your next commit.
@@ -286,6 +285,7 @@ Tests marked `live` need a real CLI. Those marked `live_auth` need a signed-in o
 ```bash
 DOBBY_RUN_LIVE_V2=1 uv run pytest -n 0 -m live tests/test_live_codex_v2.py tests/test_live_codex_build.py
 DOBBY_RUN_LIVE_GEMINI=1 uv run pytest -n 0 -m live tests/test_live_gemini.py
+DOBBY_RUN_LIVE_DEEPSEEK=1 uv run pytest -n 0 -m live tests/test_live_deepseek.py
 DOBBY_RUN_LIVE_CLAUDE=1 uv run pytest -n 0 -m live tests/test_live_claude.py
 ```
 

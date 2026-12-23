@@ -304,21 +304,15 @@ def _kill_process_group(process, sig: int = signal.SIGKILL) -> bool:  # type: ig
 
 
 def _backstop_kill_process_group(process) -> None:  # type: ignore[no-untyped-def]
-    """Kill a worker group nothing has stopped yet; never one whose worker was already reaped.
+    """Kill a worker group nothing has stopped yet, also when only its leader is gone.
 
     For the runners' ``finally`` blocks and for shutdown. The streaming
-    helper normally finishes the group itself; a reaped worker's pid may
-    by now lead an unrelated group.
+    helper normally finishes the group itself, and marks it so once it was
+    killed or seen empty. Until then the members that outlive the leader
+    keep its number in use, so no other group can have it.
     """
-    if getattr(process, "returncode", None) is not None:
-        return
-    _kill_process_group(process)
-
-
-def _ask_process_group_to_stop(process) -> None:  # type: ignore[no-untyped-def]
-    """SIGTERM to a worker group nothing has stopped yet; never one whose worker was already reaped."""
-    if getattr(process, "returncode", None) is None:
-        _kill_process_group(process, signal.SIGTERM)
+    if getattr(process, "returncode", None) is None or _kill_process_group(process, 0):
+        _kill_process_group(process)
 
 
 async def _backstop_terminate_process(

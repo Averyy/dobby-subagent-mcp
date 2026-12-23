@@ -247,7 +247,7 @@ StartPointParam = Annotated[
     ),
 ]
 
-TaskIdParam = Annotated[str, Field(description="A task_id returned by start_run or listed by list_runs.")]
+TaskIdParam = Annotated[str, Field(description="A task_id returned by start_run or continue_run, or listed by list_runs.")]
 
 ContinuedTaskIdParam = Annotated[
     str,
@@ -1315,15 +1315,15 @@ def _build_server(
         name="cancel_run",
         structured_output=True,
         description=(
-            "Cancel a background run this server started with start_run: kills its worker and everything "
-            "the worker started, writes a final result with status error and stop_reason cancelled, removes "
+            "Cancel a background run this server started with start_run or continue_run: stops its worker and "
+            "everything the worker started, writes a final result with status error and stop_reason cancelled, removes "
             "its private runtime, and returns the run as get_run would. Cancelling an unknown or already "
             "finished run changes nothing and says so in warnings."
         ),
     )
     @_report_input_errors
     async def cancel_run(
-        task_id: Annotated[str, Field(description="The task_id start_run returned for the run to stop.")],
+        task_id: Annotated[str, Field(description="The task_id start_run or continue_run returned for the run to stop.")],
         repo_root: RepoRootParam,
         ctx: Context | None = None,
     ) -> RunLookupResponse:

@@ -361,9 +361,9 @@ class BackgroundRunManager:
     async def cancel(self, repo_root: RepoRef, task_id: str) -> RunLookupResponse:
         """Stop a background run this server started, and return it as get_run would.
 
-        The worker group is SIGKILLed at once, or asked to exit first when
-        the worker has a stop grace. The run's task is cancelled and given a
-        bounded, uncancellable wait to write its final cancelled result and
+        The run's task is cancelled, which asks its worker group to exit and
+        kills what is left of it after a grace. It gets a bounded,
+        uncancellable wait to do that, write its final cancelled result and
         remove its private runtime; whatever it did not finish is then done
         here. Unknown and finished runs are a no-op with a warning.
         """
@@ -376,9 +376,8 @@ class BackgroundRunManager:
                 else f"cancel_run: run {task_id} is not a live background run of this server; nothing was cancelled."
             )
             return lookup.model_copy(update={"warnings": [*lookup.warnings, note]})
-        run = self._runner.stop_run(task_id, CANCEL_RUN_REASON) or ActiveRun(
-            spec=entry.spec, task=entry.task, stop_reason=CANCEL_RUN_REASON
-        )
+        run = self._runner.active_run(task_id) or ActiveRun(spec=entry.spec, task=entry.task)
+        self._runner.mark_stopped([run], CANCEL_RUN_REASON)
         entry.task.cancel()
         caller_cancel: asyncio.CancelledError | None = None
         try:
