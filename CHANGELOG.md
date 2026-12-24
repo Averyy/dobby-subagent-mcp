@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
-## Unreleased
+## 0.3.2 - 2026-12-24
 
 - Fixed: on a very busy machine Dobby could take longer to start than the 30 seconds Claude Code allows, and then showed as failed. It no longer waits for the providers' model lists before it answers, and no longer builds its server twice. The README says how to raise the limit for a machine that is busier still.
 - The server instructions no longer list the model options; `list_models` does. Claude Code cut most of that list off anyway.

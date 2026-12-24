@@ -37,7 +37,6 @@ Open:
 
 ## Other open items
 
-- Dobby answers `initialize` only once its model lists are in, or after 10 seconds. Codex does not wait for an optional server, so its first turn can miss Dobby's tools. Answering at once would fix that, but the instructions could then no longer list the model options.
 - A process a worker leaves outside its process group is found by the environment it inherited (`leftovers.py`), which macOS hides for Apple's own programs. One made of nothing else (a `zsh` loop around `sleep`) still outlives its run there. Recording the worker's descendants while it runs would catch it.
 - `.dobby/runs/` is swept only when a run ends in that repository, so one Dobby is no longer used in keeps its last logs.
 - Codex: the Ghidra socket directories `reverse_engineer` mounts are writable roots; read access may be enough.
@@ -119,5 +118,5 @@ Every rollout check assumes the read-only-sandboxed parent Codex process cannot 
 ## Tooling
 
 - Nothing runs the test suite on Linux since GitHub CI was removed, though the Codex, DeepSeek and Claude providers support it. A local Linux container could.
-- `_reject_unknown_tool_arguments` (`server.py`) reaches into `server._tool_manager`, `tool.fn_metadata.arg_model` and `tool.parameters`. The SDK exposes no public hook for `extra="forbid"` (python-sdk #3067), and dropping the guard would silently restore whole-repo runs from a misspelled `files`. A compatible 2.x release could change those internals and break `create_server()` at import; the latest-dependency run in `docs/internals/release.md` exercises exactly this path. Revisit if the SDK adds a supported hook.
+- `_reject_unknown_tool_arguments` (`server.py`) reaches into `server._tool_manager`, `tool.fn_metadata.arg_model` and `tool.parameters`. The SDK exposes no public hook for `extra="forbid"` (python-sdk #3067), and dropping the guard would silently restore whole-repo runs from a misspelled `files`. A compatible 2.x release could change those internals and break `create_server()`; the latest-dependency run in `docs/internals/release.md` exercises exactly this path. Revisit if the SDK adds a supported hook.
 - Consider widening the ruff rule selection (import sorting, `UP`, `SIM`, `ASYNC`) in a dedicated change. `ASYNC240`/`ASYNC221` report ~130 findings that need individual judgement about which blocking calls are deliberate.
