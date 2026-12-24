@@ -38,7 +38,7 @@ from dobby_subagent_mcp.server import create_runner
 
 @pytest.fixture(autouse=True)
 def _platform_is_supported(monkeypatch: pytest.MonkeyPatch):
-    """These runner flows also run on Linux CI; the platform check has its own tests."""
+    """These runner flows also run on Linux; the platform check has its own tests."""
     monkeypatch.setattr(gemini_worker_module, "ensure_gemini_platform", lambda: None)
 
 

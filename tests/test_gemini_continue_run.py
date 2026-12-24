@@ -97,7 +97,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FAKE_SILENCE", "0")
     monkeypatch.setenv("FAKE_CONVERSATION_ID", CONVERSATION)
     monkeypatch.setenv("FAKE_AGY_TURN_USAGE", json.dumps(FIRST_TURN))
-    # These flows also run on Linux CI; the platform check has its own tests.
+    # These flows also run on Linux; the platform check has its own tests.
     monkeypatch.setattr(gemini_worker_module, "ensure_gemini_platform", lambda: None)
     repo = init_repo(tmp_path / "repo")
     server, runner, background = server_module._build_server(advertise_catalog=False)

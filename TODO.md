@@ -19,7 +19,7 @@ Open:
 - Toolchains other than uv and git (cargo, rustup, npm, Go) are untested under the sandbox.
 - Seeded MCP servers run outside the sandbox with the user's real `HOME`. fetchaller has no live Gemini test, and Ghidra on Gemini is untested.
 - One child shell write was refused by an unexplained "pre-tool hook" security policy that ended the child's turn.
-- No `live_agy` CI lane. Gemini live tests are `live_auth` and run only locally with `DOBBY_RUN_LIVE_GEMINI=1`.
+- Gemini live tests are all `live_auth`: they need a signed-in `agy` and run only with `DOBBY_RUN_LIVE_GEMINI=1`.
 - No captured `agy` stream or transcript corpus is checked in; Gemini tests use hand-built streams.
 - `agy` 1.5.24 quarantines a 0-byte or truncated JSON file left by an interrupted write. Where the quarantined copy goes is unverified: if it lands in `brain/`, a review interrupted mid-write would fail its "unexpected `brain/` entry" check and lose every finding.
 - `--print-timeout` could end a run that reaches its deadline with a clean `result` event (status, usage, conversation id) before Dobby's own kill. Untested with `--input-format stream-json`.
@@ -29,7 +29,7 @@ Open:
 ## Claude backend: open items
 
 - Multi-lens review. It needs one subagent per lens and evidence that each ran as assigned, like Codex's rollouts or `agy`'s transcripts. Until then a caller runs one review per lens.
-- Linux was checked by hand, once (see `docs/internals/claude-code.md`). A real sign-in, x86-64 and a distribution that restricts user namespaces are untested. That check needs no credentials, so it could become a CI lane like `live-codex-flags`.
+- Linux was checked by hand, once (see `docs/internals/claude-code.md`). A real sign-in, x86-64 and a distribution that restricts user namespaces are untested. That check needs no credentials, so it could run in a local Linux container.
 - On Linux a `.claude.json` that is replaced while a command runs becomes readable to that command. Only denying the whole folder would hold, and that is the user's home.
 - `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` were tried only with dummies against a stand-in for the API, never with a real one.
 - `reverse_engineer` with a program open in Ghidra is untested.
@@ -118,5 +118,6 @@ Every rollout check assumes the read-only-sandboxed parent Codex process cannot 
 
 ## Tooling
 
-- `_reject_unknown_tool_arguments` (`server.py`) reaches into `server._tool_manager`, `tool.fn_metadata.arg_model` and `tool.parameters`. The SDK exposes no public hook for `extra="forbid"` (python-sdk #3067), and dropping the guard would silently restore whole-repo runs from a misspelled `files`. A compatible 2.x release could change those internals and break `create_server()` at import; the latest-dependency CI lane exercises exactly this path. Revisit if the SDK adds a supported hook.
+- Nothing runs the test suite on Linux since GitHub CI was removed, though the Codex, DeepSeek and Claude providers support it. A local Linux container could.
+- `_reject_unknown_tool_arguments` (`server.py`) reaches into `server._tool_manager`, `tool.fn_metadata.arg_model` and `tool.parameters`. The SDK exposes no public hook for `extra="forbid"` (python-sdk #3067), and dropping the guard would silently restore whole-repo runs from a misspelled `files`. A compatible 2.x release could change those internals and break `create_server()` at import; the latest-dependency run in `docs/internals/release.md` exercises exactly this path. Revisit if the SDK adds a supported hook.
 - Consider widening the ruff rule selection (import sorting, `UP`, `SIM`, `ASYNC`) in a dedicated change. `ASYNC240`/`ASYNC221` report ~130 findings that need individual judgement about which blocking calls are deliberate.
