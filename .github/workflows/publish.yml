@@ -5,63 +5,7 @@ on:
     tags: ["v*"]
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Verify release tag matches package version
-        run: uv run python scripts/check_release_tag.py "$GITHUB_REF_NAME"
-
-      - name: Install dependencies
-        run: uv sync --group dev
-
-      - name: Run tests
-        run: uv run pytest
-
-  live-codex-flags:
-    # Shipping a release with upstream codex flag drift is exactly the failure
-    # the live tests exist to catch, and the plain `test` job above runs on a
-    # runner with no codex installed — there the live tests skip. This lane
-    # installs the latest published codex CLI and makes those skips illegal,
-    # so a release can never be gated by checks that silently did not run.
-    # See ci.yml's lane of the same name for the install and pinning rationale.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Install dependencies
-        run: uv sync --group dev
-
-      - name: Install the latest codex CLI
-        run: npm install -g @openai/codex@latest
-
-      - name: Report the codex version under test
-        run: codex --version
-
-      - name: Run live flag tests
-        env:
-          DOBBY_REQUIRE_LIVE: "1"
-        run: uv run pytest -m "live and not live_auth and not seatbelt" -rs
-
   publish:
-    needs: [test, live-codex-flags]
     runs-on: ubuntu-latest
     permissions:
       contents: read

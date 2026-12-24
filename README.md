@@ -9,7 +9,6 @@
 
 <p align="center">
   <a href="https://pypi.org/project/dobby-subagent-mcp/"><img src="https://img.shields.io/pypi/v/dobby-subagent-mcp?color=brightgreen&label=PyPI" alt="Latest version on PyPI"></a>
-  <a href="https://github.com/Averyy/dobby-subagent-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Averyy/dobby-subagent-mcp/ci.yml?branch=main&label=tests" alt="Test status"></a>
   <a href="https://github.com/Averyy/dobby-subagent-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen" alt="MIT license"></a>
 </p>
 

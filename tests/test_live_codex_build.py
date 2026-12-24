@@ -2,7 +2,7 @@
 
 The authenticated build run is opt-in (``DOBBY_RUN_LIVE_V2=1``), like
 ``test_live_codex_v2.py``. The parse and MCP listing checks need no sign-in
-and run in CI's live lane against the latest codex-cli.
+and run in the live lane against the latest codex-cli.
 """
 
 from __future__ import annotations

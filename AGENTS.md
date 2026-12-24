@@ -8,7 +8,7 @@ Dobby (`dobby-subagent-mcp`) is a stdio MCP server that hands scoped tasks to th
 - Preserve unrelated worktree changes. The repository may intentionally be dirty while Dobby reviews it.
 - Run the focused tests for changed code, then `uv run pytest` before handing off a runtime change. Lint with `uvx ruff check src tests scripts`.
 - Keep `README.md`, `docs/reference.md`, `llms.txt`, MCP tool and parameter descriptions, schemas, prompts, and tests synchronized when changing a public request or response contract. `llms.txt` is for callers: what to pass and what comes back, not internals.
-- The default environment is Python 3.12; check process-handling changes on the newest 3.13 and 3.14 too (CI runs 3.12 through 3.15).
+- The default environment is Python 3.12; check process-handling changes on the newest 3.13 and 3.14 too, since there is no GitHub CI to do it.
 
 ## Read before changing
 
@@ -58,4 +58,4 @@ The server's own instructions and tool descriptions are the reference. The point
 ## Release verification
 
 - Run `uv run pytest`, the authenticated live suites for a new CLI baseline, and `uv build`, then check over stdio that the wheel advertises its own version. Steps in `docs/internals/release.md`.
-- Tag releases exactly as `v<project.version>`, and only after CI is green.
+- Tag releases exactly as `v<project.version>`, and only after the local release checks in `docs/internals/release.md` pass: the tag publishes to PyPI without running a test. There is no GitHub CI, to save Actions usage; never add it back.

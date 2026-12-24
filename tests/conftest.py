@@ -64,7 +64,7 @@ needs_enforced_permissions = pytest.mark.skipif(
 def _live_lane_required() -> bool:
     """True when the environment demands the live codex tests actually run.
 
-    CI's live lane sets ``DOBBY_REQUIRE_LIVE=1``. The lane exists because the
+    The live lane sets ``DOBBY_REQUIRE_LIVE=1``. The lane exists because the
     ``--full-auto`` regression hid behind exactly one behaviour: tests that
     validate against the real codex CLI skipping when the CLI is absent, while
     the suite still reports green. Under this flag, "codex is missing" is a
@@ -78,7 +78,7 @@ def codex_binary() -> str:
     """The real codex CLI, resolved at test time.
 
     Without ``DOBBY_REQUIRE_LIVE=1`` (a contributor's machine), a missing
-    binary skips the test exactly as before. With it (CI's live lane), a
+    binary skips the test exactly as before. With it (the live lane), a
     missing binary is a hard failure — an uninstalled or unlocatable codex
     must never masquerade as a green lane. A binary that resolves but does
     not run correctly fails the test in both modes via the subprocess call.

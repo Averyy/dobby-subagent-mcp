@@ -23,7 +23,7 @@ from dobby_subagent_mcp.server import create_runner
 
 # danger is only exposed on the mutating tools, so only those combinations
 # exist to test; generating the impossible ones just to skip them would leave
-# skips in the CI live lane, where any skip of a live test is a failure.
+# skips in the live lane, where any skip of a live test is a failure.
 _DANGER_TOOLS = (ToolName.BUILD, ToolName.REVERSE_ENGINEER)
 _FLAG_CASES = [(tool, False) for tool in ToolName] + [
     (tool, True) for tool in _DANGER_TOOLS
