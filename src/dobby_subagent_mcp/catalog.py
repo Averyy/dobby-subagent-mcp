@@ -36,10 +36,6 @@ from dobby_subagent_mcp.paths import parse_toml_config, read_user_config, user_c
 CATALOG_TTL_SECONDS = 600.0
 CATALOG_COMMAND_TIMEOUT_SECONDS = 30.0
 EXCHANGE_EXIT_SECONDS = 2.0
-# How long server startup waits for the catalogs it advertises in its
-# instructions. A provider still loading is named as such; its load finishes
-# in the background and fills the cache list_models reads.
-STARTUP_CATALOG_TIMEOUT_SECONDS = 10.0
 _GEMINI_LINE_RE = re.compile(r"^(?P<slug>[a-z0-9][a-z0-9.\-]*)\s+(?P<label>\S.*?)\s*$")
 _GEMINI_EFFORT_SUFFIX_RE = re.compile(r"^(?P<family>.+)-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$")
 _GEMINI_LABEL_EFFORT_RE = re.compile(r"^(?P<name>.*?)\s*\([^()]*\)$")
@@ -701,38 +697,12 @@ class CatalogService:
     def describe(self) -> str:
         return "\n".join(self._describe_one(provider) for provider in self.providers)
 
-    def describe_at_startup(self, timeout_seconds: float = STARTUP_CATALOG_TIMEOUT_SECONDS) -> str:
-        """Describe every provider, loading all of them at once for at most ``timeout_seconds``.
-
-        A provider not ready by then is named as still loading, with a pointer
-        to list_models; its load carries on in a daemon thread and fills the
-        cache.
-        """
-        described: dict[Provider, str] = {}
-        guard = Lock()
-
-        def load(provider: Provider) -> None:
-            line = self._describe_one(provider)
-            with guard:
-                described[provider] = line
-
-        threads = [
-            Thread(target=load, args=(provider,), name=f"dobby-catalog-{provider.value}", daemon=True)
-            for provider in self.providers
-        ]
-        for thread in threads:
-            thread.start()
-        deadline = time.monotonic() + timeout_seconds
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        with guard:
-            return "\n".join(
-                described.get(
-                    provider,
-                    f"{provider.value}: still loading when the server started; call list_models for its options",
-                )
-                for provider in self.providers
-            )
+    def load_in_background(self) -> None:
+        """Start loading every provider, each in its own daemon thread, and return at once."""
+        for provider in self.providers:
+            Thread(
+                target=self._describe_one, args=(provider,), name=f"dobby-catalog-{provider.value}", daemon=True
+            ).start()
 
     def resolve_provider(self, provider: str, *, show_options: bool) -> Provider:
         """The configured provider named ``provider``, or a validation error saying why not."""

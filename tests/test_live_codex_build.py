@@ -583,7 +583,7 @@ async def check_a_live_follow_up(
     )
     model = model or catalogs.get(provider).suggested_model
     prompt = FOLLOW_UP_PROMPT if provider.runs_codex else FOLLOW_UP_PROMPT.replace("apply_patch", "Write")
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     repo = _fresh_repo(tmp_path)
     nonce = uuid.uuid4().hex

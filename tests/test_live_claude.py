@@ -42,7 +42,7 @@ async def test_a_live_claude_follow_up_remembers_its_session_and_keeps_its_sandb
 @pytest.mark.asyncio
 async def test_a_live_run_without_a_repository_reads_its_file_and_can_be_continued(tmp_path: Path) -> None:
     catalogs = CatalogService({Provider.CLAUDE: lambda: load_claude_catalog(worker_binary(Provider.CLAUDE))})
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     note = tmp_path / "note.txt"
     note.write_text("The harbour code is 7319.\n", encoding="utf-8")

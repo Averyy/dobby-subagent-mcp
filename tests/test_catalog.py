@@ -236,25 +236,27 @@ def test_a_running_catalog_probe_is_killed_on_shutdown() -> None:
     catalog_module.kill_catalog_probes()
 
 
-# ------------------------------------------------------- startup description
+# --------------------------------------------------------------- startup
 
 
-def _one_model(provider: Provider) -> Catalog:
-    return Catalog(provider, (ModelOption(f"{provider.value}-m", ("medium",), ""),), f"{provider.value}-m")
-
-
-def test_startup_loads_catalogs_concurrently() -> None:
-    # Each loader waits for the other to start: serial loading would break the barrier.
-    barrier = threading.Barrier(2, timeout=5)
+def test_startup_serves_while_the_catalogs_load_side_by_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    serving = threading.Event()
+    side_by_side = threading.Barrier(2, timeout=5)
+    served_first: list[bool] = []
 
     def load(provider: Provider):
         def loader() -> Catalog:
-            barrier.wait()
-            return _one_model(provider)
+            side_by_side.wait()
+            served_first.append(serving.wait(timeout=5))
+            return Catalog(provider, (ModelOption("m", ("medium",), ""),), "m")
         return loader
 
     service = CatalogService({p: load(p) for p in (Provider.CODEX, Provider.GEMINI)})
+    monkeypatch.setattr(server_module, "create_catalogs", lambda: service)
+    monkeypatch.setattr(server_module, "start_startup_sweep", lambda base: None)
+    monkeypatch.setattr(server_module, "serve_stdio", lambda *_args: serving.set())
 
-    described = service.describe_at_startup(5.0)
+    server_module.main()
 
-    assert described == "codex: codex-m (suggested) [medium]\ngemini: gemini-m (suggested) [medium]"
+    assert [service.get(p).provider for p in service.providers] == [Provider.CODEX, Provider.GEMINI]
+    assert served_first == [True, True]

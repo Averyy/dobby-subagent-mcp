@@ -315,7 +315,7 @@ async def test_live_follow_ups_resume_their_own_conversation_and_never_see_each_
     monkeypatch.setenv("AGY_BINARY", binary)
     catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
     model = catalogs.get(Provider.GEMINI).suggested_model
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     repo = _repo(tmp_path)
     first_nonce, second_nonce = uuid.uuid4().hex, uuid.uuid4().hex
@@ -407,7 +407,7 @@ async def test_live_no_repo_run_reads_the_file_it_names_alone_and_so_do_its_foll
     monkeypatch.setenv("AGY_BINARY", binary)
     catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
     model = catalogs.get(Provider.GEMINI).suggested_model
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     plan, private = notes_outside_temp / "plan.md", notes_outside_temp / "private.md"
     before = _folder_state(notes_outside_temp)
@@ -479,7 +479,7 @@ async def test_live_build_follow_ups_run_commands_in_the_first_runs_workspace(
     monkeypatch.setenv("AGY_BINARY", binary)
     catalogs = CatalogService({Provider.GEMINI: lambda: load_gemini_catalog(binary)})
     model = catalogs.get(Provider.GEMINI).suggested_model
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     repo = _repo(tmp_path)
 

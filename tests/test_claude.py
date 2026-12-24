@@ -52,7 +52,7 @@ class World:
         self.repo = init_repo(root / "repo")
         self.log = root / "runs.jsonl"
         server, self.runner, self.background = server_module._build_server(
-            catalogs=CatalogService({Provider.CLAUDE: lambda: load_claude_catalog(binary)}), advertise_catalog=False
+            catalogs=CatalogService({Provider.CLAUDE: lambda: load_claude_catalog(binary)})
         )
         self.tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
 

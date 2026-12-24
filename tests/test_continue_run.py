@@ -79,7 +79,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FAKE_SILENCE", "0")
     monkeypatch.setenv("FAKE_SESSION_ID", SESSION)
     repo = init_repo(tmp_path / "repo")
-    server, runner, background = server_module._build_server(advertise_catalog=False)
+    server, runner, background = server_module._build_server()
     created = World(repo, {tool.name: tool for tool in server._tool_manager.list_tools()}, runner, background)
     yield created
     for pgid in created.groups:

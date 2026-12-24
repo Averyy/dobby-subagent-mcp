@@ -90,7 +90,7 @@ async def test_authenticated_codex_no_repo_run_and_its_follow_up(
     monkeypatch.setenv("CODEX_BINARY", codex_binary)
     catalogs = CatalogService({Provider.CODEX: lambda: load_codex_catalog(codex_binary)})
     model = catalogs.get(Provider.CODEX).suggested_model
-    server, _runner, _background = server_module._build_server(catalogs=catalogs, advertise_catalog=False)
+    server, _runner, _background = server_module._build_server(catalogs=catalogs)
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     notes = _notes(tmp_path)
     before = _folder_state(notes)

@@ -4,8 +4,7 @@ Mirrors conftest's in-process containment for a server subprocess: the
 private runtime base is ``DOBBY_TEST_RUNTIME_BASE`` (never the user's cache
 directory), and that base is exempt from the system-temp refusal because on
 Linux pytest's own temp tree lives under /tmp. Everything else is the real
-``main``. ``DOBBY_TEST_STARTUP_CATALOG_TIMEOUT`` shortens how long startup
-waits for the model catalogs.
+``main``.
 """
 
 from __future__ import annotations
@@ -32,6 +31,4 @@ def _is_inside_temp(path: Path) -> bool:
 
 paths.private_runtime_base = _runtime_base
 paths.is_inside_temp = _is_inside_temp
-if "DOBBY_TEST_STARTUP_CATALOG_TIMEOUT" in os.environ:
-    server.STARTUP_CATALOG_TIMEOUT_SECONDS = float(os.environ["DOBBY_TEST_STARTUP_CATALOG_TIMEOUT"])
 server.main()

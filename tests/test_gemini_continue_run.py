@@ -100,7 +100,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # These flows also run on Linux; the platform check has its own tests.
     monkeypatch.setattr(gemini_worker_module, "ensure_gemini_platform", lambda: None)
     repo = init_repo(tmp_path / "repo")
-    server, runner, background = server_module._build_server(advertise_catalog=False)
+    server, runner, background = server_module._build_server()
     created = World(
         repo, home.resolve(), {tool.name: tool for tool in server._tool_manager.list_tools()}, runner, background
     )

@@ -15,7 +15,6 @@ from dobby_subagent_mcp._version import __version__
 from dobby_subagent_mcp.background_runs import BackgroundRunManager
 from dobby_subagent_mcp.binaries import worker_binary
 from dobby_subagent_mcp.catalog import (
-    STARTUP_CATALOG_TIMEOUT_SECONDS,
     CatalogError,
     CatalogService,
     is_premium,
@@ -686,34 +685,21 @@ def create_server(
     *,
     catalogs: CatalogService | None = None,
     usage: UsageService | None = None,
-    advertise_catalog: bool = False,
 ) -> MCPServer:
-    """Build the server.
-
-    ``advertise_catalog`` reads the live catalogs now, concurrently and for at
-    most ``STARTUP_CATALOG_TIMEOUT_SECONDS``, so the options appear in the
-    server instructions. It runs worker CLIs, so only ``main`` asks for it.
-    """
-    return _build_server(catalogs=catalogs, usage=usage, advertise_catalog=advertise_catalog)[0]
+    """Build the server."""
+    return _build_server(catalogs=catalogs, usage=usage)[0]
 
 
 def _build_server(
     *,
     catalogs: CatalogService | None = None,
     usage: UsageService | None = None,
-    advertise_catalog: bool,
 ) -> tuple[MCPServer, DobbyRunner, BackgroundRunManager]:
     """The server, with the runner and background-run manager that shutdown needs to stop its runs."""
     catalogs = catalogs or create_catalogs()
     # Before the runner, which reads it to measure each run's usage.
     usage = usage or create_usage()
     runner = create_runner(usage)
-    options = (
-        " Model options when this server started (list_models is current):\n"
-        + catalogs.describe_at_startup(STARTUP_CATALOG_TIMEOUT_SECONDS)
-        if advertise_catalog
-        else ""
-    )
     background_runs = BackgroundRunManager(runner)
     server = MCPServer(
         "dobby-subagent-mcp",
@@ -768,8 +754,7 @@ def _build_server(
             "build (and start_run with tool build) accepts isolation='worktree' to work on a new branch in its "
             "own git worktree instead of the caller's checkout; the result's isolation names the worktree and "
             "branch holding the uncommitted changes."
-        )
-        + options,
+        ),
     )
 
     async def _launchable(
@@ -1354,14 +1339,13 @@ def _build_server(
     return server, runner, background_runs
 
 
-app = create_server()
-
-
 def main() -> None:
     # Orphans of servers that died without cleaning up, in the background so
     # initialize never waits for it.
     start_startup_sweep(paths_module.private_runtime_base())
-    server, runner, background_runs = _build_server(advertise_catalog=True)
+    catalogs = create_catalogs()
+    server, runner, background_runs = _build_server(catalogs=catalogs)
+    catalogs.load_in_background()
     serve_stdio(server, runner, background_runs)
 
 

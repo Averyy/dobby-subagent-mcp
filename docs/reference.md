@@ -21,7 +21,7 @@ Codex lists a new model only to a CLI new enough to run it. An older CLI keeps o
 
 Codex's `ultra` effort is not offered. It runs at `xhigh` and hands parts of the task to subagents of the model's own choosing, which a multi-agent review's evidence check rejects as unexpected children; `max` gives one worker the most reasoning. Nor is `persistent`, which Astra lists since 6.3: it keeps working on one request for hours, past any Dobby timeout. Any other level Codex adds stays out until Dobby supports it.
 
-A missing or invalid choice fails before any worker starts, and the error lists the valid options. The server instructions list the options as of startup; a catalog not loaded within 10 seconds is named as still loading.
+A missing or invalid choice fails before any worker starts, and the error lists the valid options. Dobby starts loading the catalogs as it starts, without waiting for them, so a first call made right away can take a few seconds longer. The server instructions do not list the options; `list_models` does.
 
 Every provider works from every client, its own brand included. Your client's built-in subagents are usually simpler for its own brand. Dobby is worth it there for the sandbox, a build in a separate worktree, or a result to compare with another provider's.
 

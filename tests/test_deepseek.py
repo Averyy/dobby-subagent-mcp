@@ -161,7 +161,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FAKE_SESSION_ID", SESSION)
     monkeypatch.setenv("FAKE_ROLLOUT_TOKENS", json.dumps(RUN_TOKENS))
     server, _runner, _background = server_module._build_server(
-        catalogs=CatalogService({Provider.DEEPSEEK: load_deepseek_catalog}), advertise_catalog=False
+        catalogs=CatalogService({Provider.DEEPSEEK: load_deepseek_catalog})
     )
     repo = init_repo(tmp_path / "repo")
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}

@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Dobby Subagent MCP are recorded here.
 
+## Unreleased
+
+- Fixed: on a very busy machine Dobby could take longer to start than the 30 seconds Claude Code allows, and then showed as failed. It no longer waits for the providers' model lists before it answers, and no longer builds its server twice. The README says how to raise the limit for a machine that is busier still.
+- The server instructions no longer list the model options; `list_models` does. Claude Code cut most of that list off anyway.
+
 ## 0.3.1 - 2026-12-22
 
 - Fixed: on macOS, stopping a run could leave the command it was running behind, such as an `xcodebuild`, a `grep` or a `sleep`. `cancel_run` and a server shutdown killed Codex, DeepSeek and Gemini workers at once, and macOS hides from Dobby which run such a program belongs to. Every worker is now asked to exit first, and stops its own commands. So is one whose Dobby server was killed outright, when the next one starts.

@@ -90,6 +90,8 @@ or run it without installing, with `uvx dobby-subagent-mcp`. Register it with yo
 
 From a checkout, use `"command": "uv"` with `"args": ["--project", "/ABSOLUTE/PATH/TO/dobby-subagent-mcp", "run", "dobby-subagent-mcp"]`. Remove any registration of the pre-0.2.0 server first: it does not honour the recursion guard.
 
+Claude Code gives a server 30 seconds to start. If Dobby shows as failed on a very busy machine, reconnect it from `/mcp`, or raise the limit with `"MCP_TIMEOUT": "120000"` (milliseconds) under `env` in `~/.claude/settings.json`. It applies to every MCP server.
+
 ### From Codex
 
 Codex reads MCP servers from `~/.codex/config.toml`:
@@ -109,7 +111,7 @@ approval_mode = "approve"
 - **`tool_timeout_sec`:** Codex gives up on a tool call after 300 seconds unless you raise this, and many runs take longer.
 - **`approval_mode`:** Codex asks before each call to a tool you have not approved. Add a table for every tool you want it to use without asking, or approve them all with `default_tools_approval_mode = "approve"` under `[mcp_servers.dobby]`. Include `wait_run`: without it Codex can only poll, and a background run is cancelled when the Codex session that started it ends.
 - **`env_vars`:** Codex passes Dobby only the variables you name. Add `env_vars = ["DEEPSEEK_API_KEY"]` under `[mcp_servers.dobby]` for DeepSeek, or the Claude sign-in variable if you use one. A normal Claude Code sign-in needs nothing here.
-- **Tools missing from the first turn:** Codex does not wait for a server that starts slowly. Dobby reads each provider's model list first, which normally takes about 3 seconds and is soon enough. On a busy machine it can take longer, and a `codex exec` run then goes without Dobby. Setting `required = true` and `startup_timeout_sec = 60` under `[mcp_servers.dobby]` makes Codex wait, but it then refuses to start if Dobby cannot.
+- **Tools missing from the first turn:** Codex does not wait for a server that starts slowly. On a busy machine Dobby can take too long to load, and a `codex exec` run then goes without it. Setting `required = true` and `startup_timeout_sec = 60` under `[mcp_servers.dobby]` makes Codex wait, but it then refuses to start if Dobby cannot.
 
 ### CLAUDE.md snippet
 
